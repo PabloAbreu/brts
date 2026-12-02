@@ -45,11 +45,23 @@ public class DiscShrinkDescriptor {
 	/** Optional preferences keyed by five-digit playlist ID; null fields inherit the global preference. */
 	private Map<String, PlaylistPreferences> playlists;
 
+	/**
+	 * Language preferences for one playlist. Null fields inherit the corresponding global preference.
+	 */
 	@Getter
 	@Setter
 	@NoArgsConstructor
 	public static class PlaylistPreferences {
+		/**
+		 * ISO 639-2 audio language codes to retain, or null to inherit the global preference. An empty list retains
+		 * only tracks with unknown or undetermined language; those tracks are always retained.
+		 */
 		private List<String> audioLanguages;
+
+		/**
+		 * ISO 639-2 subtitle language codes to retain, or null to inherit the global preference. An empty list retains
+		 * only tracks with unknown or undetermined language; those tracks are always retained.
+		 */
 		private List<String> subtitleLanguages;
 	}
 }
