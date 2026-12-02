@@ -35,11 +35,15 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -47,6 +51,65 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class EncoderProcessRunnerTest {
+
+	@Test
+	void progressIsRateLimitedAcrossChannelsUsingMonotonicTime() {
+		AtomicLong clock = new AtomicLong();
+		List<String> updates = new ArrayList<>();
+		var progress = new EncoderProcessRunner.ProgressReporter(Duration.ofSeconds(10), clock::get, updates::add);
+		progress(progress, "stdout", "encoder initialized");
+		progress(progress, "stdout", "\u001b[39m[ 1.0%] \u001b[33m123 frames: 25.30 fps, 1234 kb/s");
+		clock.set(TimeUnit.SECONDS.toNanos(9));
+		progress(progress, "stderr", "frame= 456 fps=27 time=00:00:20.00");
+		clock.set(TimeUnit.SECONDS.toNanos(10));
+		progress(progress, "stderr", "frame= 457 fps=27 time=00:00:21.00");
+		assertEquals(2, updates.size());
+		assertTrue(updates.get(0).contains("stdout: [ 1.0%] 123 frames:"));
+		assertFalse(updates.get(0).contains("\u001b"));
+		assertTrue(updates.get(1).contains("stderr: frame= 457"));
+	}
+
+	private static void progress(EncoderProcessRunner.ProgressReporter progress, String channel, String text) {
+		byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+		progress.accept(channel, bytes, bytes.length, false);
+	}
+
+	@Test
+	void forwardsCarriageReturnAndNewlineProgressFromBothStreamsBeforeProcessExit() throws Exception {
+		Process process = completed(0, "\u001b[39m120 frames: 24.00 fps, 2000 kb/s\r",
+				"frame= 240 fps=24 time=00:00:10.00\nVBV underflow\n");
+		CountDownLatch received = new CountDownLatch(2);
+		List<String> updates = Collections.synchronizedList(new ArrayList<>());
+		AtomicLong clock = new AtomicLong();
+		var progress = new EncoderProcessRunner.ProgressReporter(Duration.ofSeconds(10),
+				() -> clock.getAndAdd(TimeUnit.SECONDS.toNanos(10)), update -> {
+					updates.add(update);
+					received.countDown();
+				});
+		when(process.waitFor(anyLong(), any(TimeUnit.class)))
+				.thenAnswer(invocation -> received.await(3, TimeUnit.SECONDS));
+		List<String> warnings = new EncoderProcessRunner(command -> process).run(List.of("fake"), Duration.ofSeconds(5),
+				progress);
+		assertEquals(2, updates.size());
+		assertTrue(updates.stream().anyMatch(update -> update.contains("stdout: 120 frames:")));
+		assertTrue(updates.stream().anyMatch(update -> update.contains("stderr: frame=")));
+		assertEquals(1, warnings.size());
+		assertTrue(warnings.getFirst().contains("VBV underflow"));
+	}
+
+	@Test
+	void progressAtEofIsBoundedAndFailureRetainsDiagnostics() throws Exception {
+		String text = "frame= 99 fps=1 " + "x".repeat(5000);
+		Process process = completed(1, text, "");
+		List<String> updates = new ArrayList<>();
+		var progress = new EncoderProcessRunner.ProgressReporter(Duration.ofSeconds(1), updates::add);
+		IOException failure = assertThrows(IOException.class,
+				() -> new EncoderProcessRunner(command -> process).run(List.of("fake"), null, progress));
+		assertEquals(1, updates.size());
+		assertTrue(updates.getFirst().endsWith("[line truncated]"));
+		assertTrue(updates.getFirst().length() < 4200);
+		assertTrue(failure.getMessage().contains(text));
+	}
 
 	@Test
 	void successUsesImmutableTokenizedArgumentsAndDrainsBothChannels() throws Exception {

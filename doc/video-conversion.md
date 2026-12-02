@@ -101,6 +101,7 @@ declares these keys:
 | `brts.video.converter.nvencc.binary` | `NVEncC` |
 | `brts.video.converter.vceencc.binary` | `VCEEncC` |
 | `brts.video.converter.qsvencc.binary` | `QSVEncC` |
+| `brts.video.converter.progress.interval.seconds` | `10` |
 
 Explicit request values win. Otherwise use `BrtsFileConfig`'s existing file,
 environment and system-property precedence. Executable names resolve on PATH;
@@ -109,6 +110,14 @@ the converter never switches engines or invokes another executable to preprocess
 Standalone low-level consumers must declare keys in a loaded configuration file:
 `BrtsFileConfig` applies environment/system overrides only to already loaded keys.
 There are no implicit bitrate or quality defaults.
+
+When DEBUG logging is enabled (for example with `brtsd`), recognizable FFmpeg
+and hardware-encoder progress lines from stdout or stderr are logged as they
+arrive, including the input and engine. The first update is immediate; subsequent
+updates are limited across both streams to the configured interval in positive
+whole seconds. Invalid values fall back to 10 seconds. Normal `brts` runs do not
+show these DEBUG updates. Progress depends on what the encoder emits and may not
+include a percentage or an estimated completion time.
 
 ## Supported progressive target subset
 

@@ -34,6 +34,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 
 /**
  * Shell-free encoder execution with a shared 32 KiB byte tail, 4 KiB line excerpts and at most 100 warnings. A
@@ -69,6 +72,11 @@ final class EncoderProcessRunner {
 
 	/** Runs tokenized arguments without shell expansion. Null timeout means no execution time limit. */
 	List<String> run(List<String> command, Duration timeout) throws IOException {
+		return run(command, timeout, null);
+	}
+
+	/** The optional progress reporter is shared by the stdout and stderr readers. */
+	List<String> run(List<String> command, Duration timeout, ProgressReporter progress) throws IOException {
 		List<String> arguments = List.copyOf(Objects.requireNonNull(command, "command"));
 		if (arguments.isEmpty() || arguments.getFirst().isBlank()) {
 			throw new IllegalArgumentException("Encoder command must contain a nonblank executable");
@@ -91,8 +99,8 @@ final class EncoderProcessRunner {
 			}
 			process = Objects.requireNonNull(launcher.start(arguments), "Launcher returned null process");
 			collectDescendants(process, descendants);
-			readers.add(startReader(process.getInputStream(), "stdout", diagnostics, readerError));
-			readers.add(startReader(process.getErrorStream(), "stderr", diagnostics, readerError));
+			readers.add(startReader(process.getInputStream(), "stdout", diagnostics, readerError, progress));
+			readers.add(startReader(process.getErrorStream(), "stderr", diagnostics, readerError, progress));
 			process.getOutputStream().close();
 			while (true) {
 				collectDescendants(process, descendants);
@@ -162,9 +170,9 @@ final class EncoderProcessRunner {
 	}
 
 	private static Thread startReader(InputStream stream, String channel, Diagnostics diagnostics,
-			AtomicReference<IOException> error) {
+			AtomicReference<IOException> error, ProgressReporter progress) {
 		return Thread.ofVirtual().name("brts-encoder-" + channel).start(() -> {
-			LineCapture line = new LineCapture(channel, diagnostics);
+			LineCapture line = new LineCapture(channel, diagnostics, progress);
 			try (InputStream input = stream) {
 				byte[] chunk = new byte[2048];
 				int length;
@@ -306,6 +314,7 @@ final class EncoderProcessRunner {
 	private static final class LineCapture {
 		private final String channel;
 		private final Diagnostics diagnostics;
+		private final ProgressReporter progress;
 		private final byte[] excerpt = new byte[LINE_BYTES];
 		private final StringBuilder window = new StringBuilder(64);
 		private int length;
@@ -314,9 +323,10 @@ final class EncoderProcessRunner {
 		private boolean vbv;
 		private boolean underflow;
 
-		LineCapture(String channel, Diagnostics diagnostics) {
+		LineCapture(String channel, Diagnostics diagnostics, ProgressReporter progress) {
 			this.channel = channel;
 			this.diagnostics = diagnostics;
+			this.progress = progress;
 		}
 
 		void accept(byte value) {
@@ -347,12 +357,56 @@ final class EncoderProcessRunner {
 			if (changed || (vbv && underflow)) {
 				diagnostics.warn(channel, excerpt, length, truncated);
 			}
+			if (progress != null && length > 0) {
+				progress.accept(channel, excerpt, length, truncated);
+			}
 			length = 0;
 			truncated = false;
 			changed = false;
 			vbv = false;
 			underflow = false;
 			window.setLength(0);
+		}
+	}
+
+	/** Recognizes FFmpeg and Rigaya status lines; the first update is immediate, then globally rate-limited. */
+	static final class ProgressReporter {
+		private static final Pattern STATUS = Pattern
+				.compile("(?i)(?:\\bframe\\s*=\\s*\\d+|\\b\\d+\\s+frames\\s*:\\s*[\\d.]+\\s*fps\\b)");
+		private static final Pattern ANSI_CONTROL = Pattern.compile("\\x1b\\[[0-?]*[ -/]*[@-~]");
+		private final long intervalNanos;
+		private final LongSupplier clock;
+		private final Consumer<String> consumer;
+		private boolean reported;
+		private long lastReported;
+
+		ProgressReporter(Duration interval, Consumer<String> consumer) {
+			this(interval, System::nanoTime, consumer);
+		}
+
+		ProgressReporter(Duration interval, LongSupplier clock, Consumer<String> consumer) {
+			Objects.requireNonNull(interval, "interval");
+			if (interval.isNegative() || interval.isZero()) {
+				throw new IllegalArgumentException("Progress interval must be positive");
+			}
+			this.intervalNanos = interval.toNanos();
+			this.clock = Objects.requireNonNull(clock, "clock");
+			this.consumer = Objects.requireNonNull(consumer, "consumer");
+		}
+
+		synchronized void accept(String channel, byte[] excerpt, int length, boolean truncated) {
+			String line = ANSI_CONTROL.matcher(new String(excerpt, 0, length, StandardCharsets.UTF_8)).replaceAll("")
+					.strip();
+			if (!STATUS.matcher(line).find()) {
+				return;
+			}
+			long now = clock.getAsLong();
+			if (reported && now - lastReported < intervalNanos) {
+				return;
+			}
+			reported = true;
+			lastReported = now;
+			consumer.accept(channel + ": " + line + (truncated ? " [line truncated]" : ""));
 		}
 	}
 }
