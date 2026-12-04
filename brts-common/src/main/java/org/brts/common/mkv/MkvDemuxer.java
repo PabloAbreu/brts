@@ -24,6 +24,7 @@
 package org.brts.common.mkv;
 
 import org.brts.common.utils.AnnexBUtils;
+import org.brts.common.utils.BrtsFileConfig;
 import org.brts.common.utils.StringUtils;
 import org.ebml.io.FileDataSource;
 import org.ebml.matroska.MatroskaFile;
@@ -31,6 +32,7 @@ import org.ebml.matroska.MatroskaFileFrame;
 import org.ebml.matroska.MatroskaFileTrack;
 
 import java.io.BufferedOutputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
@@ -61,6 +63,7 @@ public class MkvDemuxer implements EsDemuxer {
 
 	private static final byte[] ANNEX_B_START_CODE = { 0x00, 0x00, 0x00, 0x01 };
 	private static final long SRT_FALLBACK_DURATION_MS = 2_000L;
+	private static final String ASS_CRLF_PROPERTY = "brts.mkv.demuxer.ass.crlf";
 
 	/**
 	 * Demuxes all tracks from the given MKV file into separate ES files.
@@ -85,6 +88,7 @@ public class MkvDemuxer implements EsDemuxer {
 	 */
 	public Map<Integer, Path> demux(Path mkvPath, Path outputDir, Set<Integer> trackFilter) throws IOException {
 		Files.createDirectories(outputDir);
+		boolean assCrlf = BrtsFileConfig.getInstance().parseBooleanProperty(ASS_CRLF_PROPERTY, false);
 		Map<Integer, Path> result = new LinkedHashMap<>();
 		Map<Integer, PendingSrtCue> pendingSrtCues = new HashMap<>();
 		Map<Integer, Integer> srtCueCounter = new HashMap<>();
@@ -133,6 +137,9 @@ public class MkvDemuxer implements EsDemuxer {
 					Path outFile = outputDir.resolve("track_" + trackNo + "." + ext);
 					result.put(trackNo, outFile);
 					OutputStream os = new BufferedOutputStream(Files.newOutputStream(outFile), 1 << 16);
+					if (assCrlf && "S_TEXT/ASS".equals(t.getCodecID())) {
+						os = new CrlfOutputStream(os);
+					}
 					outputs.put(trackNo, os);
 
 					// For H.264 tracks, write SPS/PPS from codec private data first
@@ -249,6 +256,40 @@ public class MkvDemuxer implements EsDemuxer {
 	}
 
 	private static final byte[] SSA_DIALOGUE = "Dialogue: ".getBytes();
+
+	/** Normalizes LF, CRLF and lone CR without altering other UTF-8 bytes, including across writes. */
+	static final class CrlfOutputStream extends FilterOutputStream {
+		private boolean previousCr;
+
+		CrlfOutputStream(OutputStream output) {
+			super(output);
+		}
+
+		@Override
+		public void write(int value) throws IOException {
+			int b = value & 0xff;
+			if (b == '\r') {
+				out.write('\r');
+				out.write('\n');
+			} else if (b == '\n') {
+				if (!previousCr) {
+					out.write('\r');
+					out.write('\n');
+				}
+			} else {
+				out.write(b);
+			}
+			previousCr = b == '\r';
+		}
+
+		@Override
+		public void write(byte[] bytes, int offset, int length) throws IOException {
+			Objects.checkFromIndexSize(offset, length, bytes.length);
+			for (int i = offset; i < offset + length; i++) {
+				write(bytes[i]);
+			}
+		}
+	}
 
 	private void writeSrtCue(OutputStream os, int cueNumber, long startMs, long endMs, String text, Long nextStartMs)
 			throws IOException {

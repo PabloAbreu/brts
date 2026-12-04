@@ -35,6 +35,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -47,19 +49,8 @@ import org.brts.common.utils.TsMuxerUtils;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * MKV demuxer implementation backed by the external tsMuxeR CLI. This class does not work as is.
- *
- * There is an unsolved issue with tsMuxeR where it will fail to demux text subtitles because it cannot find the font
- * specified in the demux meta file. This is a known bug: it seems it misinterprets the font name/family. It works only
- * when font family == font name == font file name.
- *
- * https://github.com/justdan96/tsMuxer/issues/459
- *
- * https://github.com/justdan96/tsMuxer/issues/170
- *
- * Another (related) issue is that tsMuxer does not actually demux text subtitles: it just converts them to PGS
- * subtitles, which is not exactly what we want here.
- *
+ * MKV demuxer backed by tsMuxeR 4 or later. Text subtitles are kept in their original text format instead of being
+ * rendered to PGS.
  */
 @Slf4j
 public class TsMuxerDemuxer implements EsDemuxer {
@@ -67,6 +58,8 @@ public class TsMuxerDemuxer implements EsDemuxer {
 	private static final String TSMUXER_TIMEOUT_MS = "brts.mkv.tsmuxer.timeout.ms";
 
 	private static final long DEFAULT_TIMEOUT_MS = 120_000L;
+
+	private static final Pattern TRACK_TOKEN = Pattern.compile("(?i)(?:^|[^a-z0-9])track[_-]?(\\d+)(?=[^0-9]|$)");
 
 	@Override
 	public Map<Integer, Path> demux(Path sourcePath, Path outputDir) throws IOException {
@@ -89,15 +82,15 @@ public class TsMuxerDemuxer implements EsDemuxer {
 		Path workDir = Files.createTempDirectory(outputDir, ".tsmuxer_demux_");
 		try {
 			String tsmuxerBinary = TsMuxerUtils.resolveTsMuxeRBinary();
+			TsMuxerUtils.requireVersion4OrLater(tsmuxerBinary);
 			long timeoutMs = resolveTimeoutMs();
-			SubtitleMeta subtitleMeta = resolveSubtitleMeta(tracksByNumber.values());
 
 			Path rawOutputDir = Files.createDirectories(workDir.resolve("raw_demux"));
 			Path metaFile = workDir.resolve("demux.meta");
-			Files.writeString(metaFile, buildDemuxMeta(sourcePath, tracksByNumber.values(), subtitleMeta));
+			Files.writeString(metaFile, buildDemuxMeta(sourcePath, tracksByNumber.values()));
 
 			runTsMuxerDemux(tsmuxerBinary, metaFile, rawOutputDir, timeoutMs);
-			Map<Integer, Path> mappedRaw = mapRawOutputsToTracks(rawOutputDir, metaFile, tracksByNumber);
+			Map<Integer, Path> mappedRaw = mapRawOutputsToTracks(rawOutputDir, metaFile, tracksByNumber, tsmuxerBinary);
 
 			Map<Integer, Path> demuxed = new LinkedHashMap<>();
 			for (Map.Entry<Integer, SourceMediaInfo.SourceTrack> entry : tracksByNumber.entrySet()) {
@@ -165,8 +158,8 @@ public class TsMuxerDemuxer implements EsDemuxer {
 		}
 	}
 
-	private static Map<Integer, Path> mapRawOutputsToTracks(Path rawOutputDir, Path metaFile,
-			Map<Integer, SourceMediaInfo.SourceTrack> tracksByNumber) throws IOException {
+	static Map<Integer, Path> mapRawOutputsToTracks(Path rawOutputDir, Path metaFile,
+			Map<Integer, SourceMediaInfo.SourceTrack> tracksByNumber, String binary) throws IOException {
 		List<Path> available = new ArrayList<>(listDemuxedOutputs(rawOutputDir, metaFile));
 		if (available.isEmpty()) {
 			throw new IOException(
@@ -178,10 +171,25 @@ public class TsMuxerDemuxer implements EsDemuxer {
 
 		for (Map.Entry<Integer, SourceMediaInfo.SourceTrack> entry : tracksByNumber.entrySet()) {
 			int trackNo = entry.getKey();
-			Path match = available.stream().filter(p -> !used.contains(p))
-					.filter(p -> fileNameContainsTrackNumberToken(p.getFileName().toString(), trackNo)).findFirst()
-					.orElse(null);
-			if (match != null) {
+			boolean text = entry.getValue().getCodingType() == StreamCodingType.TEXT_SUBTITLE;
+			if (text && !isSupportedTextFormat(entry.getValue().getSubtitleFormat())) {
+				throw new IOException("Unsupported text subtitle format for track " + trackNo + ": "
+						+ entry.getValue().getSubtitleFormat() + " (tsMuxeR: " + binary + ")");
+			}
+			List<Path> matches = available.stream().filter(p -> !used.contains(p))
+					.filter(p -> fileNameContainsTrackNumberToken(p.getFileName().toString(), trackNo))
+					.collect(Collectors.toList());
+			if (text && matches.size() > 1) {
+				throw new IOException("Ambiguous tsMuxeR outputs for text track " + trackNo + ": " + matches
+						+ " (tsMuxeR: " + binary + ")");
+			}
+			if (!matches.isEmpty()) {
+				Path match = matches.get(0);
+				if (text && !extensionOf(match).equalsIgnoreCase(extensionForTrack(entry.getValue()))) {
+					throw new IOException("Unexpected tsMuxeR output for text track " + trackNo + ": expected ."
+							+ extensionForTrack(entry.getValue()) + " but found " + match.getFileName() + " (tsMuxeR: "
+							+ binary + ")");
+				}
 				mapped.put(trackNo, match);
 				used.add(match);
 			}
@@ -203,10 +211,13 @@ public class TsMuxerDemuxer implements EsDemuxer {
 					.filter(p -> extensionOf(p).equalsIgnoreCase(ext)).sorted(Comparator.comparing(Path::toString))
 					.collect(Collectors.toList());
 
-			if (candidates.size() != trackNos.size()) {
+			boolean hasText = trackNos.stream()
+					.anyMatch(n -> tracksByNumber.get(n).getCodingType() == StreamCodingType.TEXT_SUBTITLE);
+			if (candidates.size() != trackNos.size() || (hasText && trackNos.size() != 1)) {
 				throw new IOException("Cannot map tsMuxeR outputs for extension '" + ext + "': expected "
 						+ trackNos.size() + " file(s) for tracks " + trackNos + " but found " + candidates.size()
-						+ " candidate(s): " + candidates.stream().map(Path::getFileName).collect(Collectors.toList()));
+						+ " candidate(s): " + candidates.stream().map(Path::getFileName).collect(Collectors.toList())
+						+ (hasText ? "; text outputs must be unambiguous (tsMuxeR: " + binary + ")" : ""));
 			}
 
 			for (int i = 0; i < trackNos.size(); i++) {
@@ -226,38 +237,28 @@ public class TsMuxerDemuxer implements EsDemuxer {
 		return mapped;
 	}
 
-	private static String buildDemuxMeta(Path sourcePath, Collection<SourceMediaInfo.SourceTrack> tracks,
-			SubtitleMeta subtitleMeta) {
+	static String buildDemuxMeta(Path sourcePath, Collection<SourceMediaInfo.SourceTrack> tracks) {
 		StringBuilder meta = new StringBuilder(
 				"MUXOPT --no-pcr-on-video-pid --new-audio-pes --demux --vbr --vbv-len=500");
 		for (SourceMediaInfo.SourceTrack track : tracks) {
 			meta.append('\n');
-			meta.append(buildMetaTrackLine(sourcePath, track, subtitleMeta));
+			meta.append(buildMetaTrackLine(sourcePath, track));
 		}
 		String metaContent = meta.toString();
 		log.debug("tsMuxeR demux meta file content:\n{}", metaContent);
 		return metaContent;
 	}
 
-	private static String buildMetaTrackLine(Path sourcePath, SourceMediaInfo.SourceTrack track,
-			SubtitleMeta subtitleMeta) {
+	private static String buildMetaTrackLine(Path sourcePath, SourceMediaInfo.SourceTrack track) {
 		StringBuilder line = new StringBuilder();
-		line.append(TsMuxerUtils.tsmuxerCodecFor(track));
+		line.append(track.getCodingType() == StreamCodingType.TEXT_SUBTITLE ? "S_TEXT/UTF8"
+				: TsMuxerUtils.tsmuxerCodecFor(track));
 		line.append(", \"").append(sourcePath.toAbsolutePath()).append("\"");
 
 		if (track.getCodingType() == StreamCodingType.TEXT_SUBTITLE) {
-			if (subtitleMeta == null) {
-				throw new IllegalStateException("subtitle metadata is required for text subtitle demux");
-			}
-			line.append(", font-name=\"").append(subtitleMeta.fontName).append("\"");
-			line.append(", font-size=").append(subtitleMeta.fontSize);
-			line.append(", font-color=").append(subtitleMeta.fontColorHex);
-			line.append(", bottom-offset=").append(subtitleMeta.bottomOffset);
-			line.append(", font-border=").append(subtitleMeta.fontBorder);
-			line.append(", text-align=").append(subtitleMeta.textAlign);
-			line.append(", video-width=").append(subtitleMeta.videoWidth);
-			line.append(", video-height=").append(subtitleMeta.videoHeight);
-			line.append(", fps=").append(formatFps(subtitleMeta.fps));
+			line.append(", keep-text");
+		} else if (track.getCodingType() == StreamCodingType.PRESENTATION_GRAPHICS) {
+			line.append(", no-forced-track");
 		}
 
 		line.append(", track=").append(track.getTrackNumber());
@@ -266,49 +267,13 @@ public class TsMuxerDemuxer implements EsDemuxer {
 		return line.toString();
 	}
 
-	private static SubtitleMeta resolveSubtitleMeta(Collection<SourceMediaInfo.SourceTrack> tracks) throws IOException {
-		boolean hasTextSubtitle = tracks.stream().anyMatch(t -> t.getCodingType() == StreamCodingType.TEXT_SUBTITLE);
-		if (!hasTextSubtitle) {
-			return null;
-		}
-
-		SourceMediaInfo.SourceTrack videoTrack = tracks.stream()
-				.filter(t -> t.getCodingType() != null && t.getCodingType().isVideo()).findFirst().orElse(null);
-		if (videoTrack == null || videoTrack.getWidthPixels() == null || videoTrack.getHeightPixels() == null
-				|| videoTrack.getFrameRateFps() == null || videoTrack.getFrameRateFps() <= 0) {
-			throw new IOException(
-					"Cannot build mandatory tsMuxeR text subtitle metadata: missing video width/height/fps from first selected video track");
-		}
-
-		BrtsFileConfig config = BrtsFileConfig.getInstance();
-		String fontName = config.propertyOrDefault("pgs.render.fontName", "SansSerif");
-		int fontSize = config.parseIntProperty("pgs.render.fontSize", 48);
-		String fontColorHex = config.parseColorProperty("pgs.render.fontColor", "0xffffffff");
-		int fontBorder = Math.max(1, Math.round(config.parseFloatProperty("pgs.render.outlineWidth", 3.0f)));
-		double verticalRatio = config.parseDoubleProperty("pgs.render.verticalPositionRatio", 0.90d);
-		int bottomOffset = deriveBottomOffset(videoTrack.getHeightPixels(), verticalRatio);
-
-		return new SubtitleMeta(videoTrack.getWidthPixels(), videoTrack.getHeightPixels(), videoTrack.getFrameRateFps(),
-				fontName, fontSize, fontColorHex, fontBorder, bottomOffset, "center");
-	}
-
-	private static int deriveBottomOffset(int videoHeight, double verticalRatio) {
-		double clamped = Math.max(0.0d, Math.min(1.0d, verticalRatio));
-		int offset = (int) Math.round((1.0d - clamped) * videoHeight);
-		return Math.max(0, Math.min(videoHeight - 1, offset));
-	}
-
-	private static String formatFps(double fps) {
-		if (Math.abs(fps - Math.rint(fps)) < 0.0001d) {
-			return Integer.toString((int) Math.rint(fps));
-		}
-		String formatted = String.format(Locale.ROOT, "%.3f", fps);
-		return formatted.replaceAll("0+$", "").replaceAll("\\.$", "");
-	}
-
 	private static boolean fileNameContainsTrackNumberToken(String fileName, int trackNo) {
-		String lower = fileName.toLowerCase(Locale.ROOT);
-		return lower.matches(".*(^|[^0-9])track[_-]?" + trackNo + "([^0-9]|$).*");
+		Matcher matcher = TRACK_TOKEN.matcher(fileName);
+		String lastTrack = null;
+		while (matcher.find()) {
+			lastTrack = matcher.group(1);
+		}
+		return Integer.toString(trackNo).equals(lastTrack);
 	}
 
 	private static String extensionOf(Path path) {
@@ -317,8 +282,9 @@ public class TsMuxerDemuxer implements EsDemuxer {
 		return idx >= 0 ? name.substring(idx + 1) : "";
 	}
 
-	private record SubtitleMeta(int videoWidth, int videoHeight, double fps, String fontName, int fontSize,
-			String fontColorHex, int fontBorder, int bottomOffset, String textAlign) {
+	private static boolean isSupportedTextFormat(String format) {
+		return format != null
+				&& (format.equalsIgnoreCase("srt") || format.equalsIgnoreCase("ass") || format.equalsIgnoreCase("ssa"));
 	}
 
 	private static String extensionForTrack(SourceMediaInfo.SourceTrack track) {
@@ -326,7 +292,7 @@ public class TsMuxerDemuxer implements EsDemuxer {
 			return "bin";
 		}
 		if (track.getCodingType() == StreamCodingType.TEXT_SUBTITLE && track.getSubtitleFormat() != null) {
-			String format = track.getSubtitleFormat().toLowerCase();
+			String format = track.getSubtitleFormat().toLowerCase(Locale.ROOT);
 			if ("ass".equals(format) || "ssa".equals(format) || "srt".equals(format)) {
 				return format;
 			}

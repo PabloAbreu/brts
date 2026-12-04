@@ -24,6 +24,13 @@
 package org.brts.common.utils;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.brts.common.mkv.SourceMediaInfo;
 import org.brts.common.model.StreamCodingType;
@@ -33,6 +40,60 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class TsMuxerUtils {
 	public static final String TSMUXER_BINARY = "tsmuxer.binary";
+	private static final Pattern VERSION_BANNER = Pattern
+			.compile("(?im)^tsMuxeR\\s+version\\s+(\\d+)\\.(\\d+)\\.(\\d+)(?=\\s|[-+.(]|$)");
+	private static final long VERSION_TIMEOUT_MS = 5_000L;
+	private static final Set<Path> VERIFIED_DEMUX_BINARIES = new HashSet<>();
+
+	/** Verify the configured executable supports text-preserving MKV demux. */
+	public static synchronized void requireVersion4OrLater(String binary) throws IOException {
+		Path path = Path.of(binary).toAbsolutePath().normalize();
+		if (VERIFIED_DEMUX_BINARIES.contains(path)) {
+			return;
+		}
+		String requirement = "tsMuxeR 4.0.0 or later is required for MKV demux; check tsmuxer.binary (" + path + ")";
+		Process process;
+		try {
+			process = new ProcessBuilder(path.toString(), "--help").start();
+		} catch (IOException e) {
+			throw new IOException(requirement + ": cannot start version check", e);
+		}
+		ProcessUtils.StringStreamGobbler stdout = new ProcessUtils.StringStreamGobbler(process.getInputStream());
+		ProcessUtils.StringStreamGobbler stderr = new ProcessUtils.StringStreamGobbler(process.getErrorStream());
+		stdout.setDaemon(true);
+		stderr.setDaemon(true);
+		stdout.start();
+		stderr.start();
+		try {
+			if (!process.waitFor(VERSION_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+				process.destroyForcibly();
+				throw new IOException(requirement + ": version check timed out");
+			}
+			stdout.join(VERSION_TIMEOUT_MS);
+			stderr.join(VERSION_TIMEOUT_MS);
+			if (stdout.isAlive() || stderr.isAlive()) {
+				throw new IOException(requirement + ": version output could not be read");
+			}
+			if (process.exitValue() != 0) {
+				throw new IOException(requirement + ": version check exited " + process.exitValue() + "; stderr: "
+						+ stderr.getOutput());
+			}
+			Matcher matcher = VERSION_BANNER.matcher(stdout.getOutput());
+			if (!matcher.find()) {
+				throw new IOException(requirement + ": no valid version banner in stdout");
+			}
+			String major = matcher.group(1).replaceFirst("^0+(?!$)", "");
+			if (major.length() == 1 && major.charAt(0) < '4') {
+				throw new IOException(requirement + ": detected version " + matcher.group(1) + "." + matcher.group(2)
+						+ "." + matcher.group(3));
+			}
+			VERIFIED_DEMUX_BINARIES.add(path);
+		} catch (InterruptedException e) {
+			process.destroyForcibly();
+			Thread.currentThread().interrupt();
+			throw new IOException(requirement + ": version check interrupted", e);
+		}
+	}
 
 	public static String resolveTsMuxeRBinary() {
 		String error = "";
