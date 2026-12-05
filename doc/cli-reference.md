@@ -85,6 +85,12 @@ not a size guarantee: oversize output fails before publication, with no automati
 reduces supported main-title M2TS clips to fit the limit. `--output` must be a separate,
 nonexistent or empty directory. Every regular file in the final output tree counts toward
 `--target-bytes`; the command reports an overrun and keeps the generated output for examination.
+After surveying all clips and playlists, the command rejects an unreachable target before copying
+or reducing any files if unchanged clips and other reserved disc files exceed the limit, or consume
+the entire limit while nonempty reducible clips still need space. The error includes the fixed-byte
+budget and reasons for keeping clips unchanged; the output directory may be created but remains
+empty. This preflight does not predict minimum encoded video sizes, so final size validation still
+applies to conversion failures or reductions that exceed their budgets.
 The source is not modified. `--engine` accepts the same engines as `low m2ts-shrink`; when omitted,
 the configured `brts.video.converter.engine` is used.
 

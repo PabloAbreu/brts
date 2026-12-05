@@ -124,4 +124,17 @@ class DiscShrinkPlannerTest {
 		assertThat(plan.fixedBytes()).isEqualTo(200);
 		assertThat(plan.allocatedClipBytes()).isEqualTo(400);
 	}
+
+	@Test
+	void reservesUnchangedBytesOnceWhenNoBudgetRemains() {
+		Clip fixed = new Clip("00001", 1000, List.of(), false, false);
+		Clip reducible = new Clip("00002", 2000, List.of(), false, true);
+		for (long target : List.of(1000L, 1100L)) {
+			var plan = planner.plan(new DiscShrinkDescriptor(), List.of(), List.of(fixed, reducible), 100, target);
+			assertThat(plan.fixedBytes()).isEqualTo(1100);
+			assertThat(plan.clips().get("00001").targetBytes()).isEqualTo(1000);
+			assertThat(plan.clips().get("00002").targetBytes()).isZero();
+			assertThat(plan.allocatedClipBytes()).isZero();
+		}
+	}
 }

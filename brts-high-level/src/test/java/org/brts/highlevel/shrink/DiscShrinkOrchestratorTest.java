@@ -40,6 +40,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
@@ -62,6 +63,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class DiscShrinkOrchestratorTest {
 
@@ -83,7 +90,7 @@ class DiscShrinkOrchestratorTest {
 	}
 
 	@Test
-	void retainsOutputAndReportsHardLimitOverrun(@TempDir Path temp) throws Exception {
+	void rejectsFixedFilesOverBudgetBeforeCopying(@TempDir Path temp) throws Exception {
 		Files.createDirectories(temp.resolve("source/BDMV/STREAM"));
 		Files.createDirectories(temp.resolve("source/BDMV/PLAYLIST"));
 		Files.writeString(temp.resolve("source/BDMV/index.bdmv"), "larger than cap");
@@ -91,10 +98,62 @@ class DiscShrinkOrchestratorTest {
 
 		assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
 		}).shrink(temp.resolve("source"), output, new DiscShrinkDescriptor(), 1, Engine.FFMPEG))
-				.isInstanceOf(java.io.IOException.class).hasMessageContaining("output retained")
-				.hasMessageContaining("actual=15, limit=1, excess=14 bytes").hasMessageContaining("failed reductions=0")
-				.hasMessageContaining("planned fixed=15 bytes");
-		assertThat(output.resolve("BDMV/index.bdmv")).exists();
+				.isInstanceOf(IOException.class).hasMessageContaining("unreachable before copying or reduction")
+				.hasMessageContaining("planned fixed=15 bytes, limit=1 bytes, excess=14 bytes")
+				.hasMessageContaining("no files were copied or reduced");
+		assertThat(output).isEmptyDirectory();
+	}
+
+	@Test
+	void acceptsFixedOnlyDiscExactlyAtLimit(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		var result = new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("No conversion expected");
+		}, (root, id) -> metadata(root, 0)).shrink(source, temp.resolve("output"), new DiscShrinkDescriptor(),
+				Files.size(source.resolve("BDMV/STREAM/00001.m2ts"))
+						+ Files.size(source.resolve("BDMV/CLIPINF/00001.clpi")),
+				Engine.FFMPEG);
+		assertThat(result.withinLimit()).isTrue();
+		assertThat(result.actualBytes()).isEqualTo(result.targetBytes());
+		assertOriginalPair(source, temp.resolve("output"));
+	}
+
+	@ParameterizedTest
+	@ValueSource(longs = { 0, 1 })
+	void rejectsMixedDiscAfterSurveyWithoutStartingWork(long shortfall, @TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Files.copy(source.resolve("BDMV/STREAM/00001.m2ts"), source.resolve("BDMV/STREAM/00002.m2ts"));
+		Files.copy(source.resolve("BDMV/CLIPINF/00001.clpi"), source.resolve("BDMV/CLIPINF/00002.clpi"));
+		Path output = temp.resolve("output");
+		long fixedBytes = Files.size(source.resolve("BDMV/STREAM/00001.m2ts"))
+				+ 2 * Files.size(source.resolve("BDMV/CLIPINF/00001.clpi"));
+		List<String> surveyed = new ArrayList<>();
+		try (var resolvers = mockConstruction(M2tsShrinkInputResolver.class);
+				var caches = mockConstruction(M2tsShrinkCache.class);
+				var converters = mockConstruction(BatchWholeM2tsConverter.class)) {
+			assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
+				throw new AssertionError("No batch execution expected");
+			}, (root, id) -> {
+				surveyed.add(id);
+				return metadata(root, id, 900_000, ClipInfo.APPLICATION_TYPE_MOVIE, id.equals("00001"));
+			}).shrink(source, output, new DiscShrinkDescriptor(), fixedBytes - shortfall, Engine.FFMPEG))
+					.isInstanceOf(IOException.class).hasMessageContaining("unreachable before copying or reduction")
+					.hasMessageContaining("planned fixed=" + fixedBytes + " bytes, limit=" + (fixedBytes - shortfall))
+					.hasMessageContaining(
+							shortfall == 0 ? "no bytes remain for nonempty reducible clips" : "excess=1 bytes")
+					.hasMessageContaining("nonempty reducible clips=1")
+					.hasMessageContaining("Clip 00001.m2ts (15 bytes): unsupported clip topology")
+					.hasMessageContaining("ATC-delta preservation unsupported");
+			assertThat(surveyed).containsExactly("00001", "00002");
+			assertThat(resolvers.constructed()).isEmpty();
+			assertThat(caches.constructed()).isEmpty();
+			assertThat(converters.constructed()).isEmpty();
+		}
+		assertThat(output).isEmptyDirectory();
+		assertThat(source.resolve("BDMV/STREAM/00001.m2ts")).hasContent("original stream");
+		assertThat(source.resolve("BDMV/STREAM/00002.m2ts")).hasContent("original stream");
+		assertThat(source.resolve("BDMV/CLIPINF/00001.clpi")).hasContent("original clpi");
+		assertThat(source.resolve("BDMV/CLIPINF/00002.clpi")).hasContent("original clpi");
 	}
 
 	@ParameterizedTest
@@ -132,6 +191,93 @@ class DiscShrinkOrchestratorTest {
 		assertOriginalPair(source, output);
 		assertThat(result.withinLimit()).isTrue();
 		assertThat(result.diagnostics()).anyMatch(s -> s.contains("00001") && s.contains("without reduction"));
+	}
+
+	@Test
+	void logsEveryUnsupportedTopologyCondition(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		var base = metadata(source, 0);
+		var inventory = new M2tsShrinkInventory(base.inventory().m2tsPath(), base.inventory().clpiPath(),
+				base.inventory().sourceBytes(), 0,
+				List.of(new M2tsShrinkInventory.Track(0x1012, StreamCodingType.VC1, null, null, 0),
+						new M2tsShrinkInventory.Track(0x1013, StreamCodingType.MPEG2_VIDEO, null, null, 0),
+						new M2tsShrinkInventory.Track(0x1400, StreamCodingType.INTERACTIVE_GRAPHICS, null, null, 0),
+						new M2tsShrinkInventory.Track(0x1101, null, null, null, 0)));
+		var menu = new M2tsStreamInfo();
+		menu.setPid(0x1400);
+		menu.setCodingType(StreamCodingType.INTERACTIVE_GRAPHICS);
+		menu.setStreamTypeByte(0x91);
+		var unknown = new M2tsStreamInfo();
+		unknown.setPid(0x1101);
+		unknown.setStreamTypeByte(0xab);
+		base.info().setStreams(List.of(menu, unknown));
+		base.info().setProgramPidMap(Map.of(1, 0x100, 2, 0x101));
+		var metadata = new M2tsShrinkInputResolver.Metadata(inventory, base.info(), ClipInfo.APPLICATION_TYPE_MOVIE + 1,
+				true);
+
+		List<String> messages = shrinkAndCaptureDebug(source, temp.resolve("output"), metadata);
+		assertOriginalPair(source, temp.resolve("output"));
+		assertThat(messages).anySatisfy(s -> assertThat(s).contains("00001.m2ts", "unsupported CLPI application type"))
+				.anySatisfy(s -> assertThat(s).contains("00001.m2ts", "ATC-delta"))
+				.anySatisfy(s -> assertThat(s).contains("00001.m2ts", "duration", "0 ticks"))
+				.anySatisfy(s -> assertThat(s).contains("00001.m2ts", "missing primary", "0x1011"))
+				.anySatisfy(s -> assertThat(s).contains("00001.m2ts", "one retained video stream", "found 2"))
+				.anySatisfy(s -> assertThat(s).contains("inventory PID 0x1012", "unsupported stream type VC1"))
+				.anySatisfy(s -> assertThat(s).contains("inventory PID 0x1013", "unsupported stream type MPEG2_VIDEO"))
+				.anySatisfy(s -> assertThat(s).contains("inventory PID 0x1400", "menu stream", "INTERACTIVE_GRAPHICS"))
+				.anySatisfy(s -> assertThat(s).contains("inventory PID 0x1101", "unsupported stream type unknown"))
+				.anySatisfy(s -> assertThat(s).contains("PMT PID 0x1400", "menu stream", "INTERACTIVE_GRAPHICS"))
+				.anySatisfy(s -> assertThat(s).contains("PMT PID 0x1101", "unsupported stream type unknown", "0xab"))
+				.anySatisfy(s -> assertThat(s).contains("00001.m2ts", "multiple programs", "2 programs"));
+	}
+
+	@Test
+	void logsMissingPmtStreams(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		var metadata = metadata(source, 900_000);
+		metadata.info().setStreams(null);
+		List<String> messages = shrinkAndCaptureDebug(source, temp.resolve("output"), metadata);
+		assertOriginalPair(source, temp.resolve("output"));
+		assertThat(messages).anySatisfy(s -> assertThat(s).contains("00001.m2ts", "PMT stream metadata is missing"));
+	}
+
+	@Test
+	void acceptsHevcDolbyVisionCompanionAsOneRetainedVideo(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		var base = metadata(source, 900_000);
+		var inventory = new M2tsShrinkInventory(base.inventory().m2tsPath(), base.inventory().clpiPath(),
+				base.inventory().sourceBytes(), base.inventory().duration90k(),
+				List.of(new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H265_HEVC, null, null, 0),
+						new M2tsShrinkInventory.Track(0x1015, StreamCodingType.H265_HEVC, null, null, 0)));
+		var metadata = new M2tsShrinkInputResolver.Metadata(inventory, base.info(), ClipInfo.APPLICATION_TYPE_MOVIE,
+				false);
+		var result = new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("Clip already fits its budget");
+		}, (root, id) -> metadata).shrink(source, temp.resolve("output"), new DiscShrinkDescriptor(), 10_000,
+				Engine.FFMPEG);
+		assertOriginalPair(source, temp.resolve("output"));
+		assertThat(result.diagnostics()).noneMatch(s -> s.contains("unsupported clip topology"));
+	}
+
+	private static List<String> shrinkAndCaptureDebug(Path source, Path output,
+			M2tsShrinkInputResolver.Metadata metadata) throws IOException {
+		Logger logger = (Logger) LoggerFactory.getLogger(DiscShrinkOrchestrator.class);
+		Level previousLevel = logger.getLevel();
+		var appender = new ListAppender<ILoggingEvent>();
+		appender.start();
+		logger.addAppender(appender);
+		logger.setLevel(Level.DEBUG);
+		try {
+			new DiscShrinkOrchestrator(path -> {
+				throw new AssertionError("Unsupported clips must not be converted");
+			}, (root, id) -> metadata).shrink(source, output, new DiscShrinkDescriptor(), 10_000, Engine.FFMPEG);
+			return appender.list.stream().filter(event -> event.getLevel() == Level.DEBUG)
+					.map(ILoggingEvent::getFormattedMessage).toList();
+		} finally {
+			logger.detachAppender(appender);
+			logger.setLevel(previousLevel);
+			appender.stop();
+		}
 	}
 
 	@Test
@@ -323,7 +469,7 @@ class DiscShrinkOrchestratorTest {
 	}
 
 	@Test
-	void finalOverrunIncludesDiscoveryDiagnostics(@TempDir Path temp) throws Exception {
+	void earlyRejectionIncludesDiscoveryDiagnostics(@TempDir Path temp) throws Exception {
 		Path source = sourcePair(temp);
 		Path output = temp.resolve("output");
 		assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
@@ -331,9 +477,39 @@ class DiscShrinkOrchestratorTest {
 		}, (root, id) -> {
 			throw new IOException("Unreadable CLPI");
 		}).shrink(source, output, new DiscShrinkDescriptor(), 20, Engine.FFMPEG)).isInstanceOf(IOException.class)
-				.hasMessageContaining("failed reductions=0")
+				.hasMessageContaining("unreachable before copying or reduction")
 				.hasMessageContaining("Clip 00001 was kept unchanged because discovery failed: Unreadable CLPI");
-		assertOriginalPair(source, output);
+		assertThat(output).isEmptyDirectory();
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1, 2 })
+	void rejectsProtectedClipsBeforeCopying(int protection, @TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		if (protection == 0) {
+			writeIgsPlaylist(source, PlayItemStream.STREAM_TYPE_IN_MUX);
+		} else if (protection == 1) {
+			Files.writeString(source.resolve("BDMV/PLAYLIST/00010.mpls"), "unreadable playlist");
+		}
+		long fixedBytes = 0;
+		try (var files = Files.walk(source)) {
+			for (Path file : files.filter(Files::isRegularFile).toList()) {
+				fixedBytes += Files.size(file);
+			}
+		}
+		long limit = fixedBytes - 1;
+		assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("Protected clips must not be converted");
+		}, (root, id) -> metadata(root, id, 900_000,
+				protection == 2 ? ClipInfo.APPLICATION_TYPE_MOVIE + 1 : ClipInfo.APPLICATION_TYPE_MOVIE, false))
+				.shrink(source, output, new DiscShrinkDescriptor(), limit, Engine.FFMPEG))
+				.isInstanceOf(IOException.class).hasMessageContaining("planned fixed=" + fixedBytes + " bytes")
+				.hasMessageContaining("excess=1 bytes")
+				.hasMessageContaining(protection == 0 ? "embedded IGS"
+						: protection == 1 ? "Playlist 00010 could not be read" : "non-movie CLPI application type")
+				.hasMessageContaining("Clip 00001.m2ts (15 bytes)");
+		assertThat(output).isEmptyDirectory();
 	}
 
 	@Test

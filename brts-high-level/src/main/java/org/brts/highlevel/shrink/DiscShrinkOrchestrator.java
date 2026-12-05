@@ -131,13 +131,14 @@ public final class DiscShrinkOrchestrator {
 						clipPlan.note());
 			}
 		}
+		plan.clips().values().stream().filter(p -> !p.reducible())
+				.sorted(Comparator.comparing(DiscShrinkPlanner.ClipPlan::clipId)).forEach(p -> diagnostics
+						.add("Clip " + p.clipId() + ".m2ts (" + p.sourceBytes() + " bytes): " + p.note()));
+		validateFeasibility(plan, diagnostics);
 		log.info("Copying unchanged files to {}", destination);
 		copyTree(source, destination, reducibleIds);
 		log.info("Finished copying unchanged files");
 
-		plan.clips().values().stream().filter(p -> !p.reducible())
-				.sorted(Comparator.comparing(DiscShrinkPlanner.ClipPlan::clipId))
-				.forEach(p -> diagnostics.add("Clip " + p.clipId() + ": " + p.note()));
 		Set<String> changedClips = new HashSet<>();
 		List<String> failedClips = new ArrayList<>();
 		Map<String, Set<Integer>> keptPids = new HashMap<>();
@@ -228,6 +229,23 @@ public final class DiscShrinkOrchestrator {
 							: "\nDisc shrink diagnostics:\n - " + String.join("\n - ", diagnostics)));
 		}
 		return result;
+	}
+
+	private static void validateFeasibility(DiscShrinkPlanner.Plan plan, List<String> diagnostics) throws IOException {
+		long nonemptyReducibleClips = plan.clips().values().stream().filter(p -> p.reducible() && p.sourceBytes() > 0)
+				.count();
+		if (plan.fixedBytes() < plan.targetBytes()
+				|| (plan.fixedBytes() == plan.targetBytes() && nonemptyReducibleClips == 0)) {
+			return;
+		}
+		throw new IOException("Disc shrink target is unreachable before copying or reduction: planned fixed="
+				+ plan.fixedBytes() + " bytes, limit=" + plan.targetBytes() + " bytes"
+				+ (plan.fixedBytes() > plan.targetBytes()
+						? ", excess=" + (plan.fixedBytes() - plan.targetBytes()) + " bytes"
+						: "; no bytes remain for nonempty reducible clips")
+				+ "; nonempty reducible clips=" + nonemptyReducibleClips
+				+ "; no files were copied or reduced; output directory remains empty"
+				+ (diagnostics.isEmpty() ? "" : "\nDisc shrink diagnostics:\n - " + String.join("\n - ", diagnostics)));
 	}
 
 	private static String failureReason(Throwable failure) {
@@ -327,9 +345,19 @@ public final class DiscShrinkOrchestrator {
 				diagnostics.add("Clip " + clipId + ": non-movie CLPI application type " + clipMetadata.applicationType()
 						+ " unsupported; copied unchanged");
 			}
-			boolean supported = !unreadablePlaylist && supportedTopology(clipMetadata);
+			boolean supported = supportedTopology(clipMetadata);
+			if (unreadablePlaylist) {
+				log.debug("Clip {}: an unreadable playlist prevents reduction", clipId);
+				supported = false;
+			}
 			boolean hasIgs = embeddedIgs.contains(clipId) || subPathIgs.contains(clipId)
 					|| tracks.stream().anyMatch(t -> t.codingType() != null && t.codingType().isMenu());
+			if (embeddedIgs.contains(clipId)) {
+				log.debug("Clip {}: playlist references an embedded menu stream", clipId);
+			}
+			if (subPathIgs.contains(clipId)) {
+				log.debug("Clip {}: playlist references this clip as a menu SubPath", clipId);
+			}
 			List<DiscShrinkPlanner.Stream> streams = tracks.stream()
 					.map(t -> new DiscShrinkPlanner.Stream(t.pid(),
 							t.codingType() != null && t.codingType().isAudio() ? DiscShrinkPlanner.StreamKind.AUDIO
@@ -357,19 +385,73 @@ public final class DiscShrinkOrchestrator {
 
 	private static boolean supportedTopology(M2tsShrinkInputResolver.Metadata metadata) {
 		var tracks = metadata.inventory().tracks();
+		Path clip = metadata.inventory().m2tsPath();
+		boolean supported = true;
+		if (metadata.applicationType() != ClipInfo.APPLICATION_TYPE_MOVIE) {
+			log.debug("Clip {}: unsupported CLPI application type {} (expected movie type {})", clip,
+					metadata.applicationType(), ClipInfo.APPLICATION_TYPE_MOVIE);
+			supported = false;
+		}
+		if (metadata.atcDelta()) {
+			log.debug("Clip {}: ATC-delta preservation is unsupported", clip);
+			supported = false;
+		}
+		if (metadata.inventory().duration90k() <= 0) {
+			log.debug("Clip {}: invalid or unknown duration ({} ticks at 90 kHz)", clip,
+					metadata.inventory().duration90k());
+			supported = false;
+		}
 		long videos = retainedVideoTracks(tracks).size();
 		boolean primary = tracks.stream().anyMatch(t -> t.pid() == 0x1011
 				&& (t.codingType() == StreamCodingType.H264_AVC || t.codingType() == StreamCodingType.H265_HEVC));
-		return metadata.applicationType() == ClipInfo.APPLICATION_TYPE_MOVIE && !metadata.atcDelta()
-				&& metadata.inventory().duration90k() > 0 && primary && videos == 1
-				&& tracks.stream()
-						.allMatch(t -> t.codingType() != null && !t.codingType().isMenu()
-								&& M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(t.codingType()))
-				&& metadata.info().getStreams() != null
-				&& metadata.info().getStreams().stream()
-						.allMatch(s -> s.getCodingType() != null && !s.getCodingType().isMenu()
-								&& M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(s.getCodingType()))
-				&& (metadata.info().getProgramPidMap() == null || metadata.info().getProgramPidMap().size() <= 1);
+		if (!primary) {
+			log.debug("Clip {}: missing primary AVC/HEVC video at PID 0x1011", clip);
+			supported = false;
+		}
+		if (videos != 1) {
+			log.debug("Clip {}: expected one retained video stream, found {} (Dolby Vision companion excluded)", clip,
+					videos);
+			supported = false;
+		}
+		for (var track : tracks) {
+			var type = track.codingType();
+			if (type != null && type.isMenu()) {
+				log.debug("Clip {}: inventory PID 0x{} is a menu stream ({})", clip, Integer.toHexString(track.pid()),
+						type);
+				supported = false;
+			}
+			if (type == null || !M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(type)) {
+				log.debug("Clip {}: inventory PID 0x{} has unsupported stream type {}", clip,
+						Integer.toHexString(track.pid()), type == null ? "unknown" : type);
+				supported = false;
+			}
+		}
+		var streams = metadata.info().getStreams();
+		if (streams == null) {
+			log.debug("Clip {}: PMT stream metadata is missing", clip);
+			supported = false;
+		} else {
+			for (var stream : streams) {
+				var type = stream.getCodingType();
+				if (type != null && type.isMenu()) {
+					log.debug("Clip {}: PMT PID 0x{} is a menu stream ({})", clip, Integer.toHexString(stream.getPid()),
+							type);
+					supported = false;
+				}
+				if (type == null || !M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(type)) {
+					log.debug("Clip {}: PMT PID 0x{} has unsupported stream type {} (stream_type byte 0x{})", clip,
+							Integer.toHexString(stream.getPid()), type == null ? "unknown" : type,
+							Integer.toHexString(stream.getStreamTypeByte()));
+					supported = false;
+				}
+			}
+		}
+		var programs = metadata.info().getProgramPidMap();
+		if (programs != null && programs.size() > 1) {
+			log.debug("Clip {}: multiple programs are unsupported ({} programs: {})", clip, programs.size(), programs);
+			supported = false;
+		}
+		return supported;
 	}
 
 	/**
