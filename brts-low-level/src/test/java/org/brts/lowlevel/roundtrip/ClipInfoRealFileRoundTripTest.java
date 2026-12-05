@@ -26,10 +26,12 @@ package org.brts.lowlevel.roundtrip;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.brts.common.test.sampledata.RequiresSamples;
@@ -105,7 +107,14 @@ class ClipInfoRealFileRoundTripTest {
 
 		for (Path file : sampleFiles) {
 			ClipInfo first = parser.parse(file);
-			ClipInfo second = writeAndReparse(first);
+			ByteArrayOutputStream out = new ByteArrayOutputStream();
+			writer.write(first, out);
+			byte[] written = out.toByteArray();
+			ClipInfo second = parser.parse(new ByteArrayInputStream(written));
+			assertThat(sequenceBytes(written)).as("SequenceInfo bytes for %s", file.getFileName())
+					.isEqualTo(sequenceBytes(Files.readAllBytes(file)));
+			assertThat(second.getAtcSequences()).as("ATC/STC sequences for %s", file.getFileName())
+					.usingRecursiveComparison().isEqualTo(first.getAtcSequences());
 
 			assertThat(second.getClipStreamType()).as("clipStreamType for %s", file.getFileName())
 					.isEqualTo(first.getClipStreamType());
@@ -128,6 +137,12 @@ class ClipInfoRealFileRoundTripTest {
 	// -------------------------------------------------------------------------
 	// Helpers
 	// -------------------------------------------------------------------------
+
+	private byte[] sequenceBytes(byte[] bytes) {
+		ByteBuffer buffer = ByteBuffer.wrap(bytes);
+		int start = buffer.getInt(8);
+		return Arrays.copyOfRange(bytes, start, start + 4 + buffer.getInt(start));
+	}
 
 	private ClipInfo writeAndReparse(ClipInfo model) throws IOException {
 		ByteArrayOutputStream out = new ByteArrayOutputStream();

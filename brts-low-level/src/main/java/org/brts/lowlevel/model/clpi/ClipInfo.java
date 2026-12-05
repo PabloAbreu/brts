@@ -79,14 +79,45 @@ public class ClipInfo {
 	/** Total number of 192-byte source packets in the clip. */
 	private long numSourcePackets;
 
-	/** Total length of the clip in 90 kHz ticks. */
+	/**
+	 * Legacy timing summary in 90 kHz ticks. For parsed clips this is normally the span from the first STC start to the
+	 * last STC end; if that span is negative, it is the sum of the unsigned 32-bit STC durations. For discontinuous
+	 * clocks, consult {@link #atcSequences} for the individual boundaries.
+	 */
 	private Timestamp duration;
 
-	/** TS-recording start PTS. */
+	/** TS-recording start PTS, or the first parsed STC start (90 kHz). */
 	private Timestamp tsRecordingStartPts;
 
-	/** TS-recording end PTS. */
+	/** TS-recording end PTS, or the last parsed STC end (90 kHz). */
 	private Timestamp tsRecordingEndPts;
+
+	/**
+	 * ATC sequences in file order. When non-null this is authoritative for writing, including an empty list; when null
+	 * the writer synthesizes the legacy single sequence from the recording start/end timestamps.
+	 */
+	private List<AtcSequence> atcSequences;
+
+	/** One ATC sequence and its ordered STC sequences. */
+	@Getter
+	@Setter
+	public static class AtcSequence {
+		/** Unsigned 32-bit source packet number at the start of the ATC sequence. */
+		private long spnAtcStart;
+		/** Unsigned 8-bit STC ID of the first sequence. */
+		private int offsetStcId;
+		private List<StcSequence> stcSequences;
+	}
+
+	/** One STC sequence; presentation times are unsigned 32-bit values in the 45 kHz clock domain. */
+	@Getter
+	@Setter
+	public static class StcSequence {
+		private int pcrPid;
+		private long spnStcStart;
+		private long presentationStartTime45kHz;
+		private long presentationEndTime45kHz;
+	}
 
 	/** All program tracks (video, audio, PG, IG). */
 	private List<ClipStream> streams;
