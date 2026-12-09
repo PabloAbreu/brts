@@ -85,6 +85,8 @@ public class SubPath {
 		 */
 		private long syncStartPtsTicks;
 
+		/** STC sequence referenced by this SubPlayItem. */
+		private int refToStcId = 0;
 	}
 
 }

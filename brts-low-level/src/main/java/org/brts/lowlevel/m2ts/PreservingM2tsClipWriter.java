@@ -125,29 +125,10 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 		// Resolve the required backend before expensive validation. Never invoke the fallback factory.
 		String binary = TsMuxerUtils.resolveTsMuxeRBinary();
 		M2tsInfo sourceInfo = cache == null ? new M2tsParser().parse(source) : cache.manifest().info();
-		ClipInfo originalClpi = new ClipInfoParser().parse(sourceClpi);
-		// Why this workflow rejects clips with ATC deltas
-		// There are three concrete limitations:
-
-		// 1/ BRTS reads only the flag, not its associated records.
-		// ClipInfoParser skips the remainder of the ClipInfo section, including that
-		// additional information: ClipInfoParser.java:117-132.
-
-		// 2/ The sequence structure is flattened.
-		// The parser reads ATC/STC sequences but retains only the first presentation
-		// start and last presentation end—not their identities, boundaries or
-		// relationships: ClipInfoParser.java:157-194.
-
-		// 3/ The writer produces a simplified replacement.
-		// It writes no ATC-delta records and emits exactly one ATC sequence and one STC
-		// sequence: ClipInfoWriter.java:122-162.
-
-		// Meanwhile, tsMuxeR creates a new packet-delivery schedule.
-		// PreservationTransportNormalizer shifts that generated ATS/PCR schedule by a constant,
-		// it does not reconstruct the source’s inter-clip arrival-clock relationships:
-		// (see PreservationTransportNormalizer)
-		require(originalClpi.getApplicationType() == ClipInfo.APPLICATION_TYPE_MOVIE && !originalClpi.isAtcDelta(),
-				"Only movie clips without ATC deltas are supported");
+		ClipInfo originalClpi = AtcDeltaPreservation.validate(sourceClpi, sourceInfo.getPcrPid());
+		if (originalClpi.isAtcDelta())
+			log.warn("ATC-delta clip {}: seamless playback is experimental; inter-clip arrival-clock relationships "
+					+ "are not validated or reconstructed", sourceClpi);
 		M2tsTimingManifest manifest = cache == null ? M2tsTiming.read(manifestPath) : cache.timing();
 		SourceFingerprint.verify(source, descriptor.getSourceM2tsSha256());
 		SourceFingerprint.verify(sourceClpi, descriptor.getSourceClpiSha256());
@@ -259,6 +240,8 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 				generatedInfo.getPcrPid(), generatedPids).normalize(generated, normalized);
 		validateSize(normalized, descriptor.getMaximumOutputBytes());
 		M2tsInfo finalInfo = new M2tsParser().parse(normalized);
+		if (originalClpi.isAtcDelta())
+			require(finalInfo.getPcrPid() == sourceInfo.getPcrPid(), "Final ATC-delta M2TS PCR PID changed");
 		// trace geometries
 		log.debug("Source geometry: {}", sourceGeometry);
 		var finalGeometry = PreservationVideoGeometry.read(normalized, video.getPid(), video.getStreamTypeByte());
@@ -331,11 +314,11 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 						+ ", output=" + clipBoundsDiagnostic(clip));
 		// All output access-unit PTS were independently proved identical above. Preserve
 		// the validated playlist contract, not the regenerator's duration convention.
-		// These fields are also the model's SequenceInfo presentation_start/end_time;
-		// there is no separate SequenceInfo bounds object to update.
+		// For ATC-delta clips the authoritative native SequenceInfo is copied below.
 		clip.setTsRecordingStartPts(originalClpi.getTsRecordingStartPts());
 		clip.setTsRecordingEndPts(originalClpi.getTsRecordingEndPts());
 		clip.setDuration(originalClpi.getDuration());
+		AtcDeltaPreservation.copy(originalClpi, clip);
 		validateClip(originalClpi, clip, retained);
 		Path normalizedClpi = stage.resolve("normalized.clpi");
 		try (OutputStream out = Files.newOutputStream(normalizedClpi)) {
@@ -343,6 +326,18 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 		}
 		ClipInfo reread = new ClipInfoParser().parse(normalizedClpi);
 		validateClip(originalClpi, reread, retained);
+		if (originalClpi.isAtcDelta()) {
+			AtcDeltaPreservation.validateTableBytes(sourceClpi, normalizedClpi);
+			var sourceArrival = AtcDeltaPreservation.arrivalBounds(source);
+			var outputArrival = AtcDeltaPreservation.arrivalBounds(normalized);
+			log.warn("Experimental ATC clip {}: first/last packet ATS at 27 MHz (mod 2^30): source={}/{}, output={}/{}",
+					descriptor.getOutputName(), sourceArrival.first27MHz(), sourceArrival.last27MHz(),
+					outputArrival.first27MHz(), outputArrival.last27MHz());
+			for (var delta : originalClpi.getAtcDeltas())
+				log.warn(
+						"Experimental ATC edge {} -> {}.{}: original delta={} retained unchanged; boundary continuity is unverified",
+						descriptor.getOutputName(), delta.getFileId(), delta.getFileCode(), delta.getDelta());
+		}
 		// Stage data must reach storage before any public directory entries are created.
 		force(normalized);
 		force(normalizedClpi);
@@ -665,6 +660,7 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 	}
 
 	static void validateClip(ClipInfo original, ClipInfo output, Set<Integer> retained) throws IOException {
+		AtcDeltaPreservation.validateOutput(original, output);
 		require(output.getStreams() != null && output.getStreams().size() == retained.size(),
 				"CLPI stream count differs: expected=" + retained.size() + ", output="
 						+ (output.getStreams() == null ? "null" : output.getStreams().size()) + ", retainedPids="

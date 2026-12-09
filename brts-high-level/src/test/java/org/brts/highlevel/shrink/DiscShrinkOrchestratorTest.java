@@ -143,7 +143,7 @@ class DiscShrinkOrchestratorTest {
 							shortfall == 0 ? "no bytes remain for nonempty reducible clips" : "excess=1 bytes")
 					.hasMessageContaining("nonempty reducible clips=1")
 					.hasMessageContaining("Clip 00001.m2ts (15 bytes): unsupported clip topology")
-					.hasMessageContaining("ATC-delta preservation unsupported");
+					.hasMessageContaining("ATC-delta seamless reconstruction unsupported");
 			assertThat(surveyed).containsExactly("00001", "00002");
 			assertThat(resolvers.constructed()).isEmpty();
 			assertThat(caches.constructed()).isEmpty();
@@ -346,8 +346,8 @@ class DiscShrinkOrchestratorTest {
 					eq(Engine.FFMPEG));
 			assertThat(output.resolve("BDMV/STREAM/00002.m2ts")).hasContent("reduced");
 			assertThat(result.withinLimit()).isTrue();
-			assertThat(result.diagnostics()).anyMatch(s -> s.contains("Clip 00001")
-					&& s.contains(atcDelta ? "ATC-delta preservation unsupported" : "non-movie CLPI application type"));
+			assertThat(result.diagnostics()).anyMatch(s -> s.contains("Clip 00001") && s.contains(
+					atcDelta ? "ATC-delta seamless reconstruction unsupported" : "non-movie CLPI application type"));
 		}
 	}
 

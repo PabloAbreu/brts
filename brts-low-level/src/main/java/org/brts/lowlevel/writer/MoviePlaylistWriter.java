@@ -128,7 +128,7 @@ public class MoviePlaylistWriter implements BlurayFileWriter<MoviePlaylist> {
 		w.writeAscii("M2TS"); // codec_id
 		w.writePadding(1); // reserved + is_multi_angle
 		w.writeByte(item.getConnectionCondition() & 0x0F);
-		w.writeByte(0); // stc_id
+		w.writeByte(item.getRefToStcId() & 0xFF);
 
 		w.writeInt(item.getInTimeTicks());
 		w.writeInt(item.getOutTimeTicks());
@@ -238,7 +238,7 @@ public class MoviePlaylistWriter implements BlurayFileWriter<MoviePlaylist> {
 			// next bits 27 reserved 4 ConnectionCondition 1 IsMultiClipEntries 8 RefToSTCID
 			ws.writePadding(3);
 			ws.writeByte(spi.getConnectionCondition() << 1); // ConnectionCondition
-			ws.writeByte(0); // RefToSTCID
+			ws.writeByte(spi.getRefToStcId() & 0xFF); // RefToSTCID
 
 			ws.writeInt(spi.getInTimeTicks());
 			ws.writeInt(spi.getOutTimeTicks());

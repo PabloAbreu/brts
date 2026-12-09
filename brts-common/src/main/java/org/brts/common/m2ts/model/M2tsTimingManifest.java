@@ -36,30 +36,48 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  * for each SUP record, including wrap epochs. Offsets are byte offsets in the output file. Optional sourceSha256 binds
  * the extraction to all original transport bytes. Version 2 includes counts of every source transport PID, not just
  * extracted elementary streams; version 3 adds optional video entry-point scan results for each extracted video PID.
- * Version 4 uses compact JSON with one-letter properties on repeated timing records, without legacy-name aliases.
+ * Version 4 uses compact JSON with one-letter properties on repeated timing records, without legacy-name aliases;
+ * version 5 adds transport-wide ATS sequence boundaries.
  */
 public record M2tsTimingManifest(int version, String sourcePath, long sourceSize, Long firstPcr90k,
-		List<StreamTiming> streams, String sourceSha256, Map<Integer, Long> sourcePacketCounts) {
+		List<StreamTiming> streams, String sourceSha256, Map<Integer, Long> sourcePacketCounts,
+		List<AtcSequenceTiming> atcSequences) {
 
 	public M2tsTimingManifest {
 		sourcePacketCounts = sourcePacketCounts == null ? Map.of() : Map.copyOf(sourcePacketCounts);
+		atcSequences = atcSequences == null ? List.of() : List.copyOf(atcSequences);
+	}
+
+	/** Backward-compatible constructor for manifests without ATS sequence timing. */
+	public M2tsTimingManifest(int version, String sourcePath, long sourceSize, Long firstPcr90k,
+			List<StreamTiming> streams, String sourceSha256, Map<Integer, Long> sourcePacketCounts) {
+		this(version, sourcePath, sourceSize, firstPcr90k, streams, sourceSha256, sourcePacketCounts, List.of());
 	}
 
 	/** Backward-compatible constructor for manifests without all-PID packet counts. */
 	public M2tsTimingManifest(int version, String sourcePath, long sourceSize, Long firstPcr90k,
 			List<StreamTiming> streams, String sourceSha256) {
-		this(version, sourcePath, sourceSize, firstPcr90k, streams, sourceSha256, Map.of());
+		this(version, sourcePath, sourceSize, firstPcr90k, streams, sourceSha256, Map.of(), List.of());
 	}
 
 	/** Backward-compatible constructor for legacy manifests without source identity. */
 	public M2tsTimingManifest(int version, String sourcePath, long sourceSize, Long firstPcr90k,
 			List<StreamTiming> streams) {
-		this(version, sourcePath, sourceSize, firstPcr90k, streams, null);
+		this(version, sourcePath, sourceSize, firstPcr90k, streams, null, Map.of(), List.of());
 	}
 
 	public static final String FILE_NAME = "timing.json";
 
-	public static final int CURRENT_VERSION = 4;
+	public static final int CURRENT_VERSION = 5;
+
+	/** One transport-wide ATC run, bounded by packet/ATS samples at its start and end. Extended ATS resets per run. */
+	public record AtcSequenceTiming(@JsonProperty(value = "s", required = true) long startSpn,
+			@JsonProperty(value = "a", required = true) long startAts30,
+			@JsonProperty(value = "u", required = true) long startAts27MHz,
+			@JsonProperty(value = "e", required = true) long endSpn,
+			@JsonProperty(value = "b", required = true) long endAts30,
+			@JsonProperty(value = "v", required = true) long endAts27MHz) {
+	}
 
 	/**
 	 * PES offsets for raw ES; for SUP, use segment offsets to locate complete records. The first PTS and DTS are the

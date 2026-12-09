@@ -43,6 +43,7 @@ import java.util.Set;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
+import org.brts.common.m2ts.model.M2tsTimingManifest.AtcSequenceTiming;
 import org.brts.common.m2ts.model.M2tsTimingManifest.PesTiming;
 import org.brts.common.m2ts.model.M2tsTimingManifest.SegmentTiming;
 import org.brts.common.m2ts.model.M2tsTimingManifest.StreamTiming;
@@ -51,17 +52,27 @@ import org.brts.common.utils.Extensions;
 
 import lombok.extern.slf4j.Slf4j;
 
-/** Strict extraction path. Deliberately separate from the permissive, legacy raw demuxer. */
+/**
+ * Strict extraction path. Deliberately separate from the permissive, legacy raw demuxer.
+ *
+ * Can also extract ATS timing information, for diagnostic purposes.
+ */
 @Slf4j
 final class TimingPreservingExtractor {
 	private final Map<Integer, Stream> streams = new LinkedHashMap<>();
 	private final Map<Integer, Long> sourcePacketCounts = new LinkedHashMap<>();
+	private final List<AtcSequenceTiming> atcSequences = new ArrayList<>();
+	private AtsSequenceBuilder currentAtc;
+	private long previousAts30 = -1;
+	private long atsWrapOffset;
 	private Long clockReference;
 	private Long firstPcr;
 	private Long lastPcr;
+	private boolean parseAts;
 
 	M2tsTimingManifest extract(Path source, M2tsInfo info, Path outputDir, Set<Integer> filter,
-			String expectedSourceSha256) throws IOException {
+			String expectedSourceSha256, boolean doExtract, boolean parseAts) throws IOException {
+		this.parseAts = parseAts;
 		log.info("Starting extraction for source: {} into {}", source, outputDir);
 		Files.createDirectories(outputDir);
 		Path manifestPath = outputDir.resolve(M2tsTimingManifest.FILE_NAME);
@@ -81,10 +92,15 @@ final class TimingPreservingExtractor {
 				if (pid <= 0 || pid >= 0x1FFF || streams.containsKey(pid))
 					throw new IOException("Invalid or duplicate elementary PID: " + pid);
 				String fileName = String.format("pid_%04x.%s", pid, Extensions.extensionForStream(metadata));
+				OutputStream out = null;
+				if (doExtract)
+					out = new BufferedOutputStream(Files.newOutputStream(outputDir.resolve(fileName)));
+				else
+					out = OutputStream.nullOutputStream();
 				Path path = outputDir.resolve(fileName);
 				if (Files.exists(path) && Files.isSameFile(source, path))
 					throw new IOException("Extraction output aliases the source: " + path);
-				streams.put(pid, new Stream(metadata, fileName, new BufferedOutputStream(Files.newOutputStream(path))));
+				streams.put(pid, new Stream(metadata, fileName, out));
 			}
 			if (streams.isEmpty() || (filter != null && !filter.isEmpty() && !streams.keySet().containsAll(filter)))
 				throw new IOException("No streams selected or requested PID is absent from source metadata");
@@ -102,7 +118,7 @@ final class TimingPreservingExtractor {
 			closeStreams();
 			M2tsTimingManifest manifest = new M2tsTimingManifest(M2tsTimingManifest.CURRENT_VERSION,
 					source.toAbsolutePath().normalize().toString(), sourceSize, firstPcr, List.copyOf(timings),
-					sourceSha256, sourcePacketCounts);
+					sourceSha256, sourcePacketCounts, List.copyOf(atcSequences));
 			temporaryManifest = Files.createTempFile(outputDir, ".timing-", ".json");
 			M2tsTiming.write(temporaryManifest, manifest);
 			try {
@@ -155,6 +171,11 @@ final class TimingPreservingExtractor {
 					digest.update(packet, 0, count);
 				if (count != 192 || packet[4] != 0x47)
 					throw new IOException("Truncated packet or lost sync at source packet " + index);
+				if (parseAts) {
+					long ats30 = (((long) (packet[0] & 0x3F)) << 24) | (((long) (packet[1] & 0xFF)) << 16)
+							| (((long) (packet[2] & 0xFF)) << 8) | (packet[3] & 0xFFL);
+					acceptAts(ats30, index);
+				}
 				int pid = ((packet[5] & 0x1F) << 8) | (packet[6] & 0xFF);
 				// Account for every sync-valid packet before selected-stream/PCR filtering.
 				sourcePacketCounts.merge(pid, 1L, Math::addExact);
@@ -207,7 +228,69 @@ final class TimingPreservingExtractor {
 				index++;
 			}
 		}
+		finishAtcSequence();
 		return computeSha256 ? HexFormat.of().formatHex(digest.digest()) : null;
+	}
+
+	private void acceptAts(long ats30, long spn) throws IOException {
+		final long atsWrap = 1L << 30;
+		final long halfWrap = atsWrap / 2;
+		final long minAtsDelta = 250;
+		final long maxAtsDelta = 30_000;
+		if (previousAts30 < 0) {
+			currentAtc = new AtsSequenceBuilder(spn, ats30, ats30);
+		} else {
+			long difference = ats30 - previousAts30;
+			if (Math.abs(difference) == halfWrap)
+				throw new IOException("Ambiguous ATS epoch at source packet " + spn);
+			boolean wrapped = difference < 0 && -difference > halfWrap;
+			long atsDelta = wrapped ? difference + atsWrap : difference;
+			if (atsDelta < minAtsDelta || atsDelta > maxAtsDelta) {
+				finishAtcSequence();
+				atsWrapOffset = 0;
+				currentAtc = new AtsSequenceBuilder(spn, ats30, ats30);
+			} else if (wrapped) {
+				atsWrapOffset = Math.addExact(atsWrapOffset, atsWrap);
+			}
+		}
+		long ats27MHz = Math.addExact(atsWrapOffset, ats30);
+		if (currentAtc == null)
+			currentAtc = new AtsSequenceBuilder(spn, ats30, ats27MHz);
+		currentAtc.updateEnd(spn, ats30, ats27MHz);
+		previousAts30 = ats30;
+	}
+
+	private void finishAtcSequence() {
+		if (currentAtc == null)
+			return;
+		atcSequences.add(currentAtc.timing());
+		currentAtc = null;
+	}
+
+	private static final class AtsSequenceBuilder {
+		private final long startSpn;
+		private final long startAts30;
+		private final long startAts27MHz;
+		private long endSpn;
+		private long endAts30;
+		private long endAts27MHz;
+
+		AtsSequenceBuilder(long spn, long ats30, long ats27MHz) {
+			startSpn = spn;
+			startAts30 = ats30;
+			startAts27MHz = ats27MHz;
+			updateEnd(spn, ats30, ats27MHz);
+		}
+
+		void updateEnd(long spn, long ats30, long ats27MHz) {
+			endSpn = spn;
+			endAts30 = ats30;
+			endAts27MHz = ats27MHz;
+		}
+
+		AtcSequenceTiming timing() {
+			return new AtcSequenceTiming(startSpn, startAts30, startAts27MHz, endSpn, endAts30, endAts27MHz);
+		}
 	}
 
 	private long unwrap(long raw) {

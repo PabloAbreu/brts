@@ -68,6 +68,7 @@ class MoviePlaylistRoundTripTest {
 		assertThat(item.getInTimeTicks()).isEqualTo(0L);
 		assertThat(item.getOutTimeTicks()).isEqualTo(8_100_000L);
 		assertThat(item.getConnectionCondition()).isEqualTo(1);
+		assertThat(item.getRefToStcId()).isEqualTo(0);
 	}
 
 	@Test
@@ -173,6 +174,8 @@ class MoviePlaylistRoundTripTest {
 		assertThat(spi.getOutTimeTicks()).isEqualTo(900_000L);
 		assertThat(spi.getSyncPlayItemId()).isEqualTo(0);
 		assertThat(spi.getSyncStartPtsTicks()).isEqualTo(0L);
+		assertThat(spi.getConnectionCondition()).isEqualTo(1);
+		assertThat(spi.getRefToStcId()).isEqualTo(0);
 	}
 
 	@Test
@@ -350,6 +353,7 @@ class MoviePlaylistRoundTripTest {
 
 		SubPath.SubPlayItem spi = new SubPath.SubPlayItem();
 		spi.setClipName("00001");
+		spi.setConnectionCondition(1);
 		spi.setInTimeTicks(0L);
 		spi.setOutTimeTicks(900_000L);
 		spi.setSyncPlayItemId(0);

@@ -34,6 +34,7 @@ import org.brts.common.io.BinaryReader;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.model.Timestamp;
 import org.brts.lowlevel.model.clpi.ClipInfo;
+import org.brts.lowlevel.model.clpi.ClipInfo.AtcDelta;
 import org.brts.lowlevel.model.clpi.ClipInfo.AtcSequence;
 import org.brts.lowlevel.model.clpi.ClipInfo.StcSequence;
 import org.brts.lowlevel.model.clpi.ClipStream;
@@ -62,7 +63,6 @@ public class ClipInfoParser implements BinaryParser<ClipInfo> {
 	 * Absolute byte offset where the ClipInfo section always starts (8 bytes magic/version + 20 bytes offsets + 12
 	 * bytes reserved).
 	 */
-	@SuppressWarnings("unused")
 	private static final int CLIP_INFO_START = 40;
 
 	@Override
@@ -109,6 +109,11 @@ public class ClipInfoParser implements BinaryParser<ClipInfo> {
 		long clipInfoSectionLength = r.readUnsignedInt();
 		log.debug("sequenceInfoOffset={}, programInfoOffset={}, cpiOffset={}, clipInfoSectionLength={}",
 				hex(sequenceInfoOffset), hex(programInfoOffset), hex(cpiOffset), hex(clipInfoSectionLength));
+		long clipInfoEnd = r.getPosition() + clipInfoSectionLength;
+		if (clipInfoSectionLength < 146 || clipInfoEnd > sequenceInfoOffset) {
+			throw new ParseException(
+					"Invalid CLPI ClipInfo length " + clipInfoSectionLength + " at offset " + hex(CLIP_INFO_START));
+		}
 		r.skip(2); // reserved
 
 		int clipStreamType = r.readUnsignedByte();
@@ -126,10 +131,31 @@ public class ClipInfoParser implements BinaryParser<ClipInfo> {
 		long numSourcePackets = r.readUnsignedInt();
 		clipInfo.setNumSourcePackets(numSourcePackets);
 
-		// Skip the rest of ClipInfo section (128 reserved bytes, ts_type_info, etc.)
-		long clipInfoContentRead = 2 + 1 + 1 + 4 + 4 + 4; // 16 bytes read after section
-															// length
-		r.skip(clipInfoSectionLength - clipInfoContentRead);
+		r.skip(128); // reserved
+		int tsTypeLength = r.readUnsignedShort();
+		requireClipInfoBytes(r, clipInfoEnd, tsTypeLength, "TS type info");
+		if (tsTypeLength != 0 && tsTypeLength < 5) {
+			throw new ParseException(
+					"Invalid CLPI TS type info length " + tsTypeLength + " at offset " + hex(r.getPosition() - 2));
+		}
+		r.skip(tsTypeLength);
+		if (clipInfo.isAtcDelta()) {
+			requireClipInfoBytes(r, clipInfoEnd, 2, "ATC delta count");
+			r.skip(1); // reserved
+			int count = r.readUnsignedByte();
+			List<AtcDelta> deltas = new ArrayList<>(count);
+			for (int i = 0; i < count; i++) {
+				requireClipInfoBytes(r, clipInfoEnd, 14, "ATC delta record " + i);
+				AtcDelta delta = new AtcDelta();
+				delta.setDelta(r.readUnsignedInt());
+				delta.setFileId(readDeltaAscii(r, 5, "file ID", i));
+				delta.setFileCode(readDeltaAscii(r, 4, "file code", i));
+				r.skip(1); // reserved
+				deltas.add(delta);
+			}
+			clipInfo.setAtcDeltas(deltas);
+		}
+		r.skip(clipInfoEnd - r.getPosition()); // includes optional font info
 
 		// --- SequenceInfo section ---
 		long currentPos = r.getPosition();
@@ -153,6 +179,23 @@ public class ClipInfoParser implements BinaryParser<ClipInfo> {
 
 	private String hex(long value) {
 		return "0x" + Long.toHexString(value);
+	}
+
+	private void requireClipInfoBytes(BinaryReader r, long end, int bytes, String field) throws ParseException {
+		if (end - r.getPosition() < bytes) {
+			throw new ParseException("Truncated CLPI ClipInfo " + field + " at offset " + hex(r.getPosition()));
+		}
+	}
+
+	private String readDeltaAscii(BinaryReader r, int length, String field, int index) throws IOException {
+		byte[] bytes = r.readBytes(length);
+		for (byte b : bytes) {
+			if ((b & 0x80) != 0) {
+				throw new ParseException("Non-ASCII CLPI ATC delta " + index + " " + field + " at offset "
+						+ hex(r.getPosition() - length));
+			}
+		}
+		return new String(bytes, java.nio.charset.StandardCharsets.US_ASCII);
 	}
 
 	// -------------------------------------------------------------------------

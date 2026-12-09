@@ -24,11 +24,15 @@
 package org.brts.highlevel.shrink;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -42,6 +46,7 @@ import org.brts.common.m2ts.TargetRootWorkspace;
 import org.brts.common.m2ts.model.M2tsDescriptor;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
 import org.brts.common.model.StreamCodingType;
+import org.brts.lowlevel.m2ts.AtcDeltaPreservation;
 import org.brts.lowlevel.m2ts.M2tsStreamSupport;
 import org.brts.lowlevel.m2ts.PreservingM2tsClipWriter;
 import org.brts.lowlevel.model.clpi.ClipInfo;
@@ -57,9 +62,9 @@ import org.brts.lowlevel.shrink.M2tsShrinkInputResolver;
 import org.brts.lowlevel.shrink.M2tsShrinkInventory;
 import org.brts.lowlevel.shrink.M2tsShrinkPlan;
 import org.brts.lowlevel.shrink.M2tsShrinkPlanner;
+import org.brts.lowlevel.shrink.MplsShrinkFilter;
 import org.brts.lowlevel.shrink.WholeM2tsConverter;
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
-import org.brts.lowlevel.writer.MoviePlaylistWriter;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -68,14 +73,21 @@ import lombok.extern.slf4j.Slf4j;
 public final class DiscShrinkOrchestrator {
 	private final WholeM2tsConverter.BatchExecutor batchExecutor;
 	private final M2tsShrinkCache.Discovery discovery;
+	private final MetadataPublisher publisher;
 
 	public DiscShrinkOrchestrator(WholeM2tsConverter.BatchExecutor batchExecutor) {
 		this(batchExecutor, new M2tsShrinkInputResolver()::discover);
 	}
 
 	DiscShrinkOrchestrator(WholeM2tsConverter.BatchExecutor batchExecutor, M2tsShrinkCache.Discovery discovery) {
+		this(batchExecutor, discovery, DiscShrinkOrchestrator::replaceMetadata);
+	}
+
+	DiscShrinkOrchestrator(WholeM2tsConverter.BatchExecutor batchExecutor, M2tsShrinkCache.Discovery discovery,
+			MetadataPublisher publisher) {
 		this.batchExecutor = java.util.Objects.requireNonNull(batchExecutor);
 		this.discovery = java.util.Objects.requireNonNull(discovery);
+		this.publisher = java.util.Objects.requireNonNull(publisher);
 	}
 
 	public Result shrink(Path input, Path output, DiscShrinkDescriptor descriptor, long targetBytes, Engine engine)
@@ -210,8 +222,17 @@ public final class DiscShrinkOrchestrator {
 		}
 
 		if (!changedClips.isEmpty()) {
-			log.info("Updating playlists for {} changed clips", changedClips.size());
-			writeFilteredPlaylists(destination, inventory.playlistModels(), changedClips, keptPids);
+			try {
+				publishMetadata(destination, inventory, changedClips, keptPids);
+			} catch (Exception e) {
+				log.warn("Metadata update failed; restoring all changed clips and metadata", e);
+				restoreChanged(source, destination, inventory, changedClips, e);
+				failedClips.addAll(changedClips.stream().sorted().map(id -> id + ".m2ts").toList());
+				diagnostics.add(
+						"Playlist or backup metadata update failed; all changed M2TS/CLPI pairs and original metadata restored: "
+								+ failureReason(e));
+				changedClips.clear();
+			}
 		}
 		log.info("Cleaning temporary workspaces and measuring output disc size");
 		cleanupWorkspaces(destination);
@@ -281,54 +302,78 @@ public final class DiscShrinkOrchestrator {
 				}
 			}
 		}
-		Map<String, MoviePlaylist> models = new LinkedHashMap<>();
+		Map<Path, byte[]> playlistBytes = new LinkedHashMap<>();
 		List<DiscShrinkPlanner.Playlist> playlists = new ArrayList<>();
 		Set<String> embeddedIgs = new HashSet<>();
 		Set<String> subPathIgs = new HashSet<>();
+		Set<String> otherSubPathClips = new HashSet<>();
 		boolean unreadablePlaylist = false;
-		try (var files = Files.list(playlistDir)) {
-			for (Path file : files.filter(p -> p.getFileName().toString().matches("[0-9]{5}\\.mpls")).sorted()
-					.toList()) {
-				String id = file.getFileName().toString().substring(0, 5);
-				log.info("Inspecting playlist {}", file);
-				MoviePlaylist playlist;
-				try {
-					playlist = new MoviePlaylistParser().parse(file);
-				} catch (IOException | RuntimeException e) {
-					log.warn("Could not read playlist {}; all clips will be kept unchanged: {}", file, e.getMessage());
-					// Unknown references/IGS dependencies mean no clip can safely be rewritten.
-					unreadablePlaylist = true;
-					playlists.add(new DiscShrinkPlanner.Playlist(id, List.of()));
-					diagnostics.add("Playlist " + id + " could not be read; all clips will be kept unchanged: "
-							+ e.getMessage());
-					continue;
-				}
-				playlist.setPlaylistName(id);
-				models.put(id, playlist);
-				List<String> mainIds = new ArrayList<>();
-				for (PlayItem item : playlist.getPlayItems() == null ? List.<PlayItem>of() : playlist.getPlayItems()) {
-					if (item.getClipName() != null) {
-						mainIds.add(item.getClipName());
-						// Out-of-mux IGS entries belong to the SubPath clip, not this main clip.
-						if (item.getStreams() != null && item.getStreams().stream().anyMatch(
-								s -> s.getCodingType() != null && s.getCodingType().isMenu() && (s.getStreamType() == 0
-										|| s.getStreamType() == PlayItemStream.STREAM_TYPE_IN_MUX))) {
-							embeddedIgs.add(item.getClipName());
+		for (Path directory : List.of(playlistDir, root.resolve("BDMV/BACKUP/PLAYLIST"))) {
+			if (!Files.isDirectory(directory)) {
+				continue;
+			}
+			try (var files = Files.list(directory)) {
+				for (Path file : files.filter(p -> p.getFileName().toString().matches("[0-9]{5}\\.mpls")).sorted()
+						.toList()) {
+					String id = file.getFileName().toString().substring(0, 5);
+					boolean primary = directory.equals(playlistDir);
+					log.info("Inspecting playlist {}", file);
+					MoviePlaylist playlist;
+					try {
+						playlistBytes.put(root.relativize(file), Files.readAllBytes(file));
+						playlist = new MoviePlaylistParser().parse(file);
+					} catch (IOException | RuntimeException e) {
+						log.warn("Could not read playlist {}; all clips will be kept unchanged: {}", file,
+								e.getMessage());
+						// Unknown references/IGS dependencies mean no clip can safely be rewritten.
+						unreadablePlaylist = true;
+						if (primary) {
+							playlists.add(new DiscShrinkPlanner.Playlist(id, List.of()));
 						}
+						diagnostics.add("Playlist " + id + " could not be read; all clips will be kept unchanged: "
+								+ e.getMessage());
+						continue;
 					}
-				}
-				for (SubPath subPath : playlist.getSubPaths() == null ? List.<SubPath>of() : playlist.getSubPaths()) {
-					if (subPath.getSubPathType() == 3 && subPath.getSubPlayItems() != null) {
-						for (SubPath.SubPlayItem subPlayItem : subPath.getSubPlayItems()) {
-							if (subPlayItem.getClipName() != null) {
-								subPathIgs.add(subPlayItem.getClipName());
+					playlist.setPlaylistName(id);
+					List<String> mainIds = new ArrayList<>();
+					for (PlayItem item : playlist.getPlayItems() == null ? List.<PlayItem>of()
+							: playlist.getPlayItems()) {
+						if (item.getClipName() != null) {
+							mainIds.add(item.getClipName());
+							// Out-of-mux IGS entries belong to the SubPath clip, not this main clip.
+							if (item.getStreams() != null && item.getStreams().stream()
+									.anyMatch(s -> s.getCodingType() != null && s.getCodingType().isMenu()
+											&& (s.getStreamType() == 0
+													|| s.getStreamType() == PlayItemStream.STREAM_TYPE_IN_MUX))) {
+								embeddedIgs.add(item.getClipName());
 							}
 						}
 					}
+					for (SubPath subPath : playlist.getSubPaths() == null ? List.<SubPath>of()
+							: playlist.getSubPaths()) {
+						if (subPath.getSubPathType() == 3 && subPath.getSubPlayItems() != null) {
+							for (SubPath.SubPlayItem subPlayItem : subPath.getSubPlayItems()) {
+								if (subPlayItem.getClipName() != null) {
+									subPathIgs.add(subPlayItem.getClipName());
+								}
+							}
+						}
+						if (subPath.getSubPathType() != 3 && subPath.getSubPathType() != 10
+								&& subPath.getSubPlayItems() != null) {
+							for (SubPath.SubPlayItem item : subPath.getSubPlayItems()) {
+								if (item.getClipName() != null) {
+									otherSubPathClips.add(item.getClipName());
+								}
+							}
+						}
+					}
+					if (primary) {
+						playlists.add(new DiscShrinkPlanner.Playlist(id, mainIds));
+					}
 				}
-				playlists.add(new DiscShrinkPlanner.Playlist(id, mainIds));
 			}
 		}
+		Set<String> unsafeClips = preflightPlaylists(playlistBytes, metadata, diagnostics);
 		List<DiscShrinkPlanner.Clip> clips = new ArrayList<>();
 		for (var clip : clipSizes.entrySet()) {
 			String clipId = clip.getKey();
@@ -338,14 +383,40 @@ public final class DiscShrinkOrchestrator {
 				continue;
 			}
 			var tracks = clipMetadata.inventory().tracks();
-			if (clipMetadata.atcDelta()) {
-				diagnostics.add("Clip " + clipId + ": ATC-delta preservation unsupported; copied unchanged");
-			}
 			if (clipMetadata.applicationType() != ClipInfo.APPLICATION_TYPE_MOVIE) {
 				diagnostics.add("Clip " + clipId + ": non-movie CLPI application type " + clipMetadata.applicationType()
 						+ " unsupported; copied unchanged");
 			}
 			boolean supported = supportedTopology(clipMetadata);
+			if (clipMetadata.atcDelta()) {
+				try {
+					var sourceClpi = AtcDeltaPreservation.validate(clipMetadata.inventory().clpiPath(),
+							clipMetadata.info().getPcrPid());
+					if (sourceClpi.getAtcDeltas() != null && !sourceClpi.getAtcDeltas().isEmpty()) {
+						supported = false;
+						log.info("Clip {}: ATC-delta seamless reconstruction is not implemented; copied unchanged",
+								clipId);
+						diagnostics.add("Clip " + clipId
+								+ ": ATC-delta seamless reconstruction is not implemented; copied unchanged");
+					} else {
+						log.info("Clip {}: empty ATC-delta table is eligible; seamless edges are absent", clipId);
+						diagnostics.add(
+								"Clip " + clipId + ": empty ATC-delta table; no seamless edges require reconstruction");
+					}
+				} catch (IOException | RuntimeException e) {
+					supported = false;
+					log.debug("Clip {}.m2ts: ATC-delta validation failed: {}", clipId, failureReason(e));
+					diagnostics.add("Clip " + clipId
+							+ ": ATC-delta seamless reconstruction unsupported; copied unchanged: " + failureReason(e));
+				}
+			}
+			if (unsafeClips.contains(clipId)) {
+				supported = false;
+			}
+			if (otherSubPathClips.contains(clipId)) {
+				supported = false;
+				diagnostics.add("Clip " + clipId + ": non-Dolby-Vision SubPath reference; copied unchanged");
+			}
 			if (unreadablePlaylist) {
 				log.debug("Clip {}: an unreadable playlist prevents reduction", clipId);
 				supported = false;
@@ -380,7 +451,7 @@ public final class DiscShrinkOrchestrator {
 				}
 			}
 		}
-		return new Inventory(playlists, clips, fixed, metadata, models);
+		return new Inventory(playlists, clips, fixed, metadata, playlistBytes);
 	}
 
 	private static boolean supportedTopology(M2tsShrinkInputResolver.Metadata metadata) {
@@ -390,10 +461,6 @@ public final class DiscShrinkOrchestrator {
 		if (metadata.applicationType() != ClipInfo.APPLICATION_TYPE_MOVIE) {
 			log.debug("Clip {}: unsupported CLPI application type {} (expected movie type {})", clip,
 					metadata.applicationType(), ClipInfo.APPLICATION_TYPE_MOVIE);
-			supported = false;
-		}
-		if (metadata.atcDelta()) {
-			log.debug("Clip {}: ATC-delta preservation is unsupported", clip);
 			supported = false;
 		}
 		if (metadata.inventory().duration90k() <= 0) {
@@ -519,33 +586,129 @@ public final class DiscShrinkOrchestrator {
 		new PreservingM2tsClipWriter().write(descriptor, outputM2ts, outputClpi);
 	}
 
-	private static void writeFilteredPlaylists(Path destination, Map<String, MoviePlaylist> playlists,
-			Set<String> changed, Map<String, Set<Integer>> keptPids) throws IOException {
-		MoviePlaylistWriter writer = new MoviePlaylistWriter();
-		for (var entry : playlists.entrySet()) {
-			boolean modified = false;
-			for (PlayItem item : entry.getValue().getPlayItems() == null ? List.<PlayItem>of()
-					: entry.getValue().getPlayItems()) {
-				if (!changed.contains(item.getClipName()) || item.getStreams() == null) {
-					continue;
-				}
-				Set<Integer> keep = keptPids.get(item.getClipName());
-				List<org.brts.lowlevel.model.mpls.PlayItemStream> selected = item.getStreams().stream()
-						.filter(s -> s.getCodingType() == null
-								|| !s.getCodingType().isAudio() && !s.getCodingType().isSubtitle()
-								|| keep.contains(s.getPid()))
-						.toList();
-				if (selected.size() != item.getStreams().size()) {
-					item.setStreams(selected);
-					modified = true;
+	/** The binary filter validates the bounds before we inspect primary and alternate clip IDs. */
+	private static Set<String> playlistClipIds(byte[] bytes) {
+		MplsShrinkFilter.filter(bytes, Map.of(), false);
+		ByteBuffer b = ByteBuffer.wrap(bytes);
+		int playlist = b.getInt(8);
+		int count = Short.toUnsignedInt(b.getShort(playlist + 6));
+		int item = playlist + 10;
+		Set<String> ids = new HashSet<>();
+		for (int i = 0; i < count; i++) {
+			int start = item + 2;
+			ids.add(new String(bytes, start, 5, StandardCharsets.US_ASCII));
+			if ((bytes[start + 10] & 0x10) != 0) {
+				int angle = start + 32;
+				int angles = Byte.toUnsignedInt(bytes[angle]);
+				for (int j = 1; j < angles; j++) {
+					ids.add(new String(bytes, angle + 2 + (j - 1) * 10, 5, StandardCharsets.US_ASCII));
 				}
 			}
-			if (modified) {
-				Path output = destination.resolve("BDMV/PLAYLIST/" + entry.getKey() + ".mpls");
-				log.info("Updating playlist {} to reference retained streams", output);
-				writer.write(entry.getValue(), output);
+			item += 2 + Short.toUnsignedInt(b.getShort(item));
+		}
+		return ids;
+	}
+
+	private static boolean dropsDolbyVision(M2tsShrinkInputResolver.Metadata metadata) {
+		var tracks = metadata.inventory().tracks();
+		return retainedVideoTracks(tracks).size() < tracks.stream()
+				.filter(t -> t.codingType() != null && t.codingType().isVideo()).count();
+	}
+
+	private static Set<String> preflightPlaylists(Map<Path, byte[]> playlists,
+			Map<String, M2tsShrinkInputResolver.Metadata> metadata, List<String> diagnostics) {
+		Set<String> unsafe = new HashSet<>();
+		for (var playlist : playlists.entrySet()) {
+			Map<String, Set<Integer>> hypothetical = new LinkedHashMap<>();
+			try {
+				Set<String> references = playlistClipIds(playlist.getValue());
+				for (String id : metadata.keySet()) {
+					if (references.contains(id))
+						hypothetical.put(id, Set.of(0x1011));
+				}
+				if (hypothetical.isEmpty())
+					continue;
+				// Check each possible partial success as well as a simultaneous reduction.
+				for (String id : hypothetical.keySet()) {
+					MplsShrinkFilter.filter(playlist.getValue(), Map.of(id, Set.of(0x1011)),
+							dropsDolbyVision(metadata.get(id)));
+				}
+				boolean dropDv = hypothetical.keySet().stream().anyMatch(id -> dropsDolbyVision(metadata.get(id)));
+				MplsShrinkFilter.filter(playlist.getValue(), hypothetical, dropDv);
+			} catch (RuntimeException e) {
+				// If even the reference inventory was unreadable, none of the clips is safe.
+				unsafe.addAll(hypothetical.isEmpty() ? metadata.keySet() : hypothetical.keySet());
+				diagnostics.add("Playlist " + playlist.getKey()
+						+ " binary preflight failed; referenced clips kept unchanged: " + failureReason(e));
 			}
 		}
+		return unsafe;
+	}
+
+	private void publishMetadata(Path destination, Inventory inventory, Set<String> changed,
+			Map<String, Set<Integer>> keptPids) throws IOException {
+		Map<Path, byte[]> updates = new LinkedHashMap<>();
+		for (var playlist : inventory.playlistBytes().entrySet()) {
+			Map<String, Set<Integer>> relevant = new HashMap<>();
+			Set<String> references = playlistClipIds(playlist.getValue());
+			for (String id : changed) {
+				if (references.contains(id))
+					relevant.put(id, keptPids.get(id));
+			}
+			if (relevant.isEmpty())
+				continue;
+			boolean dropDv = relevant.keySet().stream().anyMatch(id -> dropsDolbyVision(inventory.metadata().get(id)));
+			byte[] filtered = MplsShrinkFilter.filter(playlist.getValue(), relevant, dropDv);
+			if (!Arrays.equals(filtered, playlist.getValue()))
+				updates.put(destination.resolve(playlist.getKey()), filtered);
+		}
+		for (String id : changed.stream().sorted().toList()) {
+			Path backup = destination.resolve("BDMV/BACKUP/CLIPINF/" + id + ".clpi");
+			if (Files.exists(backup)) {
+				updates.put(backup, Files.readAllBytes(destination.resolve("BDMV/CLIPINF/" + id + ".clpi")));
+			}
+		}
+		// All filtering and reads complete before publishing any metadata.
+		for (var update : updates.entrySet())
+			publisher.write(update.getKey(), update.getValue());
+	}
+
+	private static void replaceMetadata(Path path, byte[] bytes) throws IOException {
+		Path temporary = Files.createTempFile(path.getParent(), ".brts-metadata-", ".tmp");
+		try {
+			Files.write(temporary, bytes);
+			if (Files.getFileAttributeView(path, PosixFileAttributeView.class) != null) {
+				Files.setPosixFilePermissions(temporary, Files.getPosixFilePermissions(path));
+			}
+			Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING);
+		} finally {
+			Files.deleteIfExists(temporary);
+		}
+	}
+
+	private static void restoreChanged(Path source, Path destination, Inventory inventory, Set<String> changed,
+			Exception failure) throws IOException {
+		IOException recoveryFailure = null;
+		List<Path> originals = new ArrayList<>(inventory.playlistBytes().keySet());
+		for (String id : changed) {
+			originals.add(Path.of("BDMV/STREAM", id + ".m2ts"));
+			originals.add(Path.of("BDMV/CLIPINF", id + ".clpi"));
+			Path backup = Path.of("BDMV/BACKUP/CLIPINF", id + ".clpi");
+			if (Files.exists(source.resolve(backup)))
+				originals.add(backup);
+		}
+		for (Path relative : originals) {
+			try {
+				Files.copy(source.resolve(relative), destination.resolve(relative), StandardCopyOption.REPLACE_EXISTING,
+						StandardCopyOption.COPY_ATTRIBUTES);
+			} catch (IOException | RuntimeException e) {
+				if (recoveryFailure == null)
+					recoveryFailure = new IOException("Failed to restore disc after metadata failure", failure);
+				recoveryFailure.addSuppressed(e);
+			}
+		}
+		if (recoveryFailure != null)
+			throw recoveryFailure;
 	}
 
 	private static void copyTree(Path source, Path destination, Set<String> skippedIds) throws IOException {
@@ -630,8 +793,12 @@ public final class DiscShrinkOrchestrator {
 	}
 
 	private record Inventory(List<DiscShrinkPlanner.Playlist> playlists, List<DiscShrinkPlanner.Clip> clips,
-			long fixedBytes, Map<String, M2tsShrinkInputResolver.Metadata> metadata,
-			Map<String, MoviePlaylist> playlistModels) {
+			long fixedBytes, Map<String, M2tsShrinkInputResolver.Metadata> metadata, Map<Path, byte[]> playlistBytes) {
+	}
+
+	@FunctionalInterface
+	interface MetadataPublisher {
+		void write(Path path, byte[] bytes) throws IOException;
 	}
 
 	public record Result(Path input, Path output, long targetBytes, long actualBytes, boolean withinLimit,

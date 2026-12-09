@@ -28,8 +28,10 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 import org.brts.common.json.JsonMapperFactory;
+import org.brts.common.m2ts.model.M2tsTimingManifest.AtcSequenceTiming;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
 
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -100,6 +102,34 @@ public final class M2tsTiming {
 				}
 			}
 		}
+		if (manifest.version() >= 5)
+			validateAtcSequences(path, manifest);
+	}
+
+	private static void validateAtcSequences(Path path, M2tsTimingManifest manifest) throws IOException {
+		List<AtcSequenceTiming> sequences = manifest.atcSequences();
+		long packetCount = manifest.sourceSize() / 192;
+		if (sequences == null || sequences.isEmpty() || packetCount == 0)
+			throw new IOException("Missing ATC sequence timing in manifest: " + path);
+		long expectedStart = 0;
+		for (AtcSequenceTiming sequence : sequences) {
+			if (sequence == null || sequence.startSpn() != expectedStart || sequence.endSpn() < sequence.startSpn()
+					|| sequence.endSpn() >= packetCount || !validAts(sequence.startAts30(), sequence.startAts27MHz())
+					|| !validAts(sequence.endAts30(), sequence.endAts27MHz())
+					|| sequence.endAts27MHz() < sequence.startAts27MHz())
+				throw new IOException("Invalid ATC sequence timing in manifest: " + path);
+			try {
+				expectedStart = Math.addExact(sequence.endSpn(), 1);
+			} catch (ArithmeticException e) {
+				throw new IOException("ATC packet range overflow in manifest: " + path, e);
+			}
+		}
+		if (expectedStart != packetCount)
+			throw new IOException("ATC sequence timing does not cover the source packets in manifest: " + path);
+	}
+
+	private static boolean validAts(long raw, long unwrapped) {
+		return raw >= 0 && raw < (1L << 30) && unwrapped >= raw && Math.floorMod(unwrapped, 1L << 30) == raw;
 	}
 
 	/** Writes to a manifest file path. Extraction publishes this only after all streams validate and close. */

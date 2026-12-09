@@ -69,9 +69,21 @@ public class ClipInfo {
 	 */
 	private int applicationType = 1;
 
-	/** Is this clip encoded as a TS recording? */
+	/** Whether the ClipInfo section contains an ATC delta table. */
 	@JsonProperty("isAtcDelta")
 	private boolean isAtcDelta = false;
+
+	/** Ordered ATC delta records; null and an empty list both represent zero records. */
+	private List<AtcDelta> atcDeltas;
+
+	/** An ATC delta record, with its unsigned 32-bit delta and fixed-width ASCII identifiers. */
+	@Getter
+	@Setter
+	public static class AtcDelta {
+		private long delta;
+		private String fileId;
+		private String fileCode;
+	}
 
 	/** TS recording rate in bytes per second. */
 	private long tsRecordingRate;

@@ -32,6 +32,7 @@ import org.brts.common.io.ByteArrayBinaryWriter;
 import org.brts.common.io.BinaryWriter;
 import org.brts.common.model.StreamCodingType;
 import org.brts.lowlevel.model.clpi.ClipInfo;
+import org.brts.lowlevel.model.clpi.ClipInfo.AtcDelta;
 import org.brts.lowlevel.model.clpi.ClipInfo.AtcSequence;
 import org.brts.lowlevel.model.clpi.ClipInfo.StcSequence;
 import org.brts.lowlevel.model.clpi.ClipStream;
@@ -122,6 +123,11 @@ public class ClipInfoWriter implements BlurayFileWriter<ClipInfo> {
 	// -------------------------------------------------------------------------
 
 	private byte[] buildClipInfoSection(ClipInfo m) throws IOException {
+		List<AtcDelta> deltas = m.getAtcDeltas() != null ? m.getAtcDeltas() : List.of();
+		if (!m.isAtcDelta() && !deltas.isEmpty()) {
+			throw new IllegalArgumentException("CLPI ATC delta records require the isAtcDelta flag");
+		}
+		unsignedSequenceValue(deltas.size(), 0xFF, "ATC delta count");
 		ByteArrayBinaryWriter wi = new ByteArrayBinaryWriter();
 		wi.writePadding(2); // reserved (2 bytes per spec)
 		wi.writeByte(m.getClipStreamType());
@@ -136,8 +142,31 @@ public class ClipInfoWriter implements BlurayFileWriter<ClipInfo> {
 		wi.writeByte(0x80);// no clue what that is
 		wi.writeAscii("HDMV");// always seems to be there
 		wi.writePadding(25);// up to 32 bytes total for ts_type_info_block with length
+		if (m.isAtcDelta()) {
+			wi.writeByte(0); // reserved
+			wi.writeByte(deltas.size());
+			for (int i = 0; i < deltas.size(); i++) {
+				AtcDelta delta = deltas.get(i);
+				if (delta == null) {
+					throw new IllegalArgumentException("CLPI ATC delta record " + i + " is null");
+				}
+				wi.writeInt(unsignedSequenceValue(delta.getDelta(), 0xFFFF_FFFFL, "ATC delta " + i));
+				writeDeltaAscii(wi, delta.getFileId(), 5, "file ID", i);
+				writeDeltaAscii(wi, delta.getFileCode(), 4, "file code", i);
+				wi.writeByte(0); // reserved
+			}
+		}
 
 		return wi.toSizePrefixedByteArray();
+	}
+
+	private void writeDeltaAscii(ByteArrayBinaryWriter w, String value, int length, String field, int index)
+			throws IOException {
+		if (value == null || value.length() != length || value.chars().anyMatch(c -> c > 0x7F)) {
+			throw new IllegalArgumentException(
+					"CLPI ATC delta " + index + " " + field + " must be exactly " + length + " ASCII characters");
+		}
+		w.writeAscii(value);
 	}
 
 	private byte[] buildSequenceInfoSection(ClipInfo m) throws IOException {

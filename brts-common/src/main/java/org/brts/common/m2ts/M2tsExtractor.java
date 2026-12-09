@@ -120,7 +120,7 @@ public class M2tsExtractor {
 			String expectedSourceSha256) throws IOException {
 		if (expectedSourceSha256 != null)
 			SourceFingerprint.verify(source, expectedSourceSha256);
-		return new TimingPreservingExtractor().extract(source, info, outputDir, pids, expectedSourceSha256);
+		return new TimingPreservingExtractor().extract(source, info, outputDir, pids, expectedSourceSha256, true, true);
 	}
 
 	/** Extracts all streams, optionally preserving source timing. */
