@@ -28,10 +28,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import lombok.RequiredArgsConstructor;
@@ -45,6 +48,110 @@ import lombok.extern.slf4j.Slf4j;
 public class ProcessUtils {
 
 	private static final String AUTO = "auto";
+	private static final int PROCESS_DIAGNOSTIC_TAIL_BYTES = 32 * 1024;
+
+	@FunctionalInterface
+	interface ProcessLauncher {
+		Process start(List<String> command) throws IOException;
+	}
+
+	@FunctionalInterface
+	interface ProcessRunner {
+		void run(List<String> command, String processName, String operation) throws IOException;
+	}
+
+	/**
+	 * Starts a process, drains its combined output without blocking, and waits for it to finish. On failure, the
+	 * exception includes the process exit code and the tail of its output.
+	 *
+	 * @param command     command and arguments to execute
+	 * @param processName short executable name used in failure messages
+	 * @param operation   description of the operation used in interruption messages
+	 * @throws IOException if the process cannot start, its output cannot be read, it exits unsuccessfully, or waiting
+	 *                     is interrupted
+	 */
+	public static void run(List<String> command, String processName, String operation) throws IOException {
+		run(command, processName, operation, args -> new ProcessBuilder(args).redirectErrorStream(true).start());
+	}
+
+	static void run(List<String> command, String processName, String operation, ProcessLauncher launcher)
+			throws IOException {
+		Objects.requireNonNull(command, "command");
+		Objects.requireNonNull(processName, "processName");
+		Objects.requireNonNull(operation, "operation");
+		Objects.requireNonNull(launcher, "launcher");
+		Process process;
+		try {
+			process = launcher.start(command);
+		} catch (IOException e) {
+			throw new IOException("Could not start " + processName + ": " + e.getMessage(), e);
+		}
+		TailBuffer diagnostics = new TailBuffer(PROCESS_DIAGNOSTIC_TAIL_BYTES);
+		AtomicReference<IOException> readFailure = new AtomicReference<>();
+		Thread reader = Thread.ofVirtual().name("brts-process-output").start(() -> {
+			try (InputStream input = process.getInputStream()) {
+				byte[] buffer = new byte[4096];
+				int count;
+				while ((count = input.read(buffer)) != -1) {
+					diagnostics.append(buffer, count);
+				}
+			} catch (IOException e) {
+				readFailure.set(e);
+			}
+		});
+		try {
+			process.getOutputStream().close();
+			int exit = process.waitFor();
+			reader.join();
+			if (readFailure.get() != null) {
+				throw new IOException("Could not read " + processName + " diagnostics", readFailure.get());
+			}
+			if (exit != 0) {
+				throw new IOException(
+						processName + " exited with status " + exit + diagnosticSuffix(diagnostics.text()));
+			}
+		} catch (InterruptedException e) {
+			process.destroyForcibly();
+			Thread.currentThread().interrupt();
+			throw new IOException("Interrupted while " + operation, e);
+		} catch (IOException | RuntimeException e) {
+			if (process.isAlive()) {
+				process.destroyForcibly();
+			}
+			throw e;
+		}
+	}
+
+	private static String diagnosticSuffix(String diagnostics) {
+		return diagnostics.isBlank() ? "" : ": " + diagnostics;
+	}
+
+	private static final class TailBuffer {
+		private final byte[] bytes;
+		private int next;
+		private int size;
+
+		private TailBuffer(int capacity) {
+			bytes = new byte[capacity];
+		}
+
+		synchronized void append(byte[] source, int length) {
+			for (int i = 0; i < length; i++) {
+				bytes[next] = source[i];
+				next = (next + 1) % bytes.length;
+				size = Math.min(size + 1, bytes.length);
+			}
+		}
+
+		synchronized String text() {
+			byte[] tail = new byte[size];
+			int start = (next - size + bytes.length) % bytes.length;
+			for (int i = 0; i < size; i++) {
+				tail[i] = bytes[(start + i) % bytes.length];
+			}
+			return new String(tail, StandardCharsets.UTF_8).strip();
+		}
+	}
 
 	/**
 	 * Swallows an InputStream in a separate thread, passing each line to the given consumer. Useful for consuming

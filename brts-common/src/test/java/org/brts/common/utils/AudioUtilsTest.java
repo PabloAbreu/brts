@@ -24,11 +24,22 @@
 package org.brts.common.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class AudioUtilsTest {
-
 	@Test
 	void mapsBluRaySampleRatesToCodes() {
 		assertThat(AudioUtils.sampleRateHzToBlurayAudioSampleRateCode(AudioUtils.SAMPLE_RATE_48000_HZ))
@@ -45,5 +56,144 @@ class AudioUtilsTest {
 				.isEqualTo(AudioUtils.BLURAY_AUDIO_SAMPLE_RATE_CODE_48000_HZ);
 		assertThat(AudioUtils.sampleRateHzToBlurayAudioSampleRateCode(44_100))
 				.isEqualTo(AudioUtils.BLURAY_AUDIO_SAMPLE_RATE_CODE_48000_HZ);
+	}
+
+	@Test
+	void buildsCommandForClassicDolbyCore() {
+		List<String> command = AudioUtils.buildTrueHdToAc3Command("/usr/bin/ffmpeg", Path.of("source.thd"),
+				Path.of("output.ac3"));
+
+		assertThat(command).containsSubsequence("-i", "source.thd", "-map", "0:a:0", "-ac", "6", "-ar", "48000", "-c:a",
+				"ac3", "-b:a", "640k", "-f", "ac3", "output.ac3");
+		assertThat(command.getFirst()).isEqualTo("/usr/bin/ffmpeg");
+	}
+
+	@Test
+	void convertsTrueHdAndPublishesOnlyValidatedAc3(@TempDir Path tempDir) throws Exception {
+		Path source = Files.writeString(tempDir.resolve("source.thd"), "source");
+		Path destination = tempDir.resolve("core.ac3");
+		AtomicReference<List<String>> launchedCommand = new AtomicReference<>();
+		ProcessUtils.ProcessLauncher launcher = command -> {
+			launchedCommand.set(command);
+			Files.writeString(Path.of(command.getLast()), "encoded ac3");
+			return new FakeProcess(0, "");
+		};
+
+		AudioUtils.downgradeTrueHdToAc3UsingProcessRunner(source, destination, trueHdInfo(), "/usr/bin/ffmpeg",
+				(command, processName, operation) -> ProcessUtils.run(command, processName, operation, launcher),
+				path -> ac3Info());
+
+		assertThat(Files.readString(destination)).isEqualTo("encoded ac3");
+		assertThat(launchedCommand.get()).isNotNull();
+		assertThat(directoryNames(tempDir)).containsExactlyInAnyOrder("source.thd", "core.ac3");
+	}
+
+	@Test
+	void reportsFfmpegFailureAndRemovesTemporaryOutput(@TempDir Path tempDir) throws Exception {
+		Path source = Files.writeString(tempDir.resolve("source.thd"), "source");
+		Path destination = tempDir.resolve("core.ac3");
+		ProcessUtils.ProcessLauncher launcher = command -> {
+			Files.writeString(Path.of(command.getLast()), "partial output");
+			return new FakeProcess(1, "encoder failed");
+		};
+
+		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3UsingProcessRunner(source, destination, trueHdInfo(),
+				"/usr/bin/ffmpeg",
+				(command, processName, operation) -> ProcessUtils.run(command, processName, operation, launcher),
+				path -> ac3Info())).isInstanceOf(IOException.class).hasMessageContaining("encoder failed");
+
+		assertThat(Files.exists(destination)).isFalse();
+		assertThat(directoryNames(tempDir)).containsExactly("source.thd");
+	}
+
+	@Test
+	void rejectsNonTrueHdInputBeforeLaunchingFfmpeg(@TempDir Path tempDir) throws Exception {
+		Path source = Files.writeString(tempDir.resolve("source.ac3"), "source");
+		Path destination = tempDir.resolve("core.ac3");
+
+		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3UsingProcessRunner(source, destination, ac3Info(),
+				"/usr/bin/ffmpeg", (command, processName, operation) -> {
+					throw new AssertionError("FFmpeg must not be launched for non-TrueHD input");
+				}, path -> ac3Info())).isInstanceOf(IOException.class).hasMessageContaining("not a Dolby TrueHD");
+	}
+
+	@Test
+	void refusesToOverwriteExistingDestination(@TempDir Path tempDir) throws Exception {
+		Path source = Files.writeString(tempDir.resolve("source.thd"), "source");
+		Path destination = Files.writeString(tempDir.resolve("core.ac3"), "keep this");
+
+		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3UsingProcessRunner(source, destination, trueHdInfo(),
+				"/usr/bin/ffmpeg", (command, processName, operation) -> {
+					throw new AssertionError("FFmpeg must not be launched when destination exists");
+				}, path -> ac3Info())).isInstanceOf(IOException.class).hasMessageContaining("already exists");
+		assertThat(Files.readString(destination)).isEqualTo("keep this");
+	}
+
+	private static AudioUtils.AudioInfo trueHdInfo() {
+		return new AudioUtils.AudioInfo(10, 0x83, 8, 96_000, 4_000);
+	}
+
+	private static AudioUtils.AudioInfo ac3Info() {
+		return new AudioUtils.AudioInfo(10, 0x81, 6, 48_000, 640);
+	}
+
+	private static List<String> directoryNames(Path directory) throws IOException {
+		try (var paths = Files.list(directory)) {
+			return paths.map(path -> path.getFileName().toString()).toList();
+		}
+	}
+
+	private static final class FakeProcess extends Process {
+		private final int exitCode;
+		private final ByteArrayInputStream output;
+
+		private FakeProcess(int exitCode, String output) {
+			this.exitCode = exitCode;
+			this.output = new ByteArrayInputStream(output.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+		}
+
+		@Override
+		public OutputStream getOutputStream() {
+			return new ByteArrayOutputStream();
+		}
+
+		@Override
+		public ByteArrayInputStream getInputStream() {
+			return output;
+		}
+
+		@Override
+		public ByteArrayInputStream getErrorStream() {
+			return new ByteArrayInputStream(new byte[0]);
+		}
+
+		@Override
+		public int waitFor() {
+			return exitCode;
+		}
+
+		@Override
+		public boolean waitFor(long timeout, TimeUnit unit) {
+			return true;
+		}
+
+		@Override
+		public int exitValue() {
+			return exitCode;
+		}
+
+		@Override
+		public void destroy() {
+		}
+
+		@Override
+		public Process destroyForcibly() {
+			return this;
+		}
+
+		@Override
+		public boolean isAlive() {
+			return false;
+		}
 	}
 }

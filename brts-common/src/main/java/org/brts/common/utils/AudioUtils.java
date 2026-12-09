@@ -31,6 +31,9 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 
 import org.bytedeco.ffmpeg.avcodec.AVPacket;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
@@ -43,7 +46,6 @@ import lombok.extern.slf4j.Slf4j;
  */
 @Slf4j
 public class AudioUtils {
-
 	/** Blu-ray audio sample rate in hertz: 48 kHz. */
 	public static final int SAMPLE_RATE_48000_HZ = 48_000;
 
@@ -154,6 +156,107 @@ public class AudioUtils {
 			return new AudioInfo(duration, 0, 0, 0, 0);
 		} finally {
 			avformat_close_input(fmtCtx);
+		}
+	}
+
+	/**
+	 * Converts a Dolby TrueHD elementary stream to a raw Dolby Digital AC-3 elementary stream at 640 kbps, 48 kHz, and
+	 * six channels. Sources with more than six channels are downmixed by FFmpeg; other channel layouts are mapped to
+	 * the six-channel output requested from the encoder.
+	 *
+	 * <p>
+	 * The destination must not already exist. The output is first written to a temporary file beside the destination
+	 * and published only after FFmpeg exits successfully and the resulting stream is verified.
+	 *
+	 * @param sourcePath      readable Dolby TrueHD elementary-stream file
+	 * @param destinationPath destination for the raw {@code .ac3} elementary stream; must not exist
+	 * @throws IOException if the source is invalid, FFmpeg is unavailable or fails, or the output cannot be published
+	 */
+	public static void downgradeTrueHdToAc3(Path sourcePath, Path destinationPath) throws IOException {
+		validatePaths(sourcePath, destinationPath);
+		AudioInfo sourceInfo = probeAudioInfo(sourcePath);
+		if (sourceInfo.streamTypeByte() != 0x83) {
+			throw new IOException("Source is not a readable Dolby TrueHD audio stream: '" + sourcePath + "'");
+		}
+
+		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
+		if (ffmpeg == null) {
+			throw new IOException("Cannot convert TrueHD audio: ffmpeg executable was not found on PATH");
+		}
+		downgradeTrueHdToAc3(sourcePath, destinationPath, sourceInfo, ffmpeg, AudioUtils::probeAudioInfo);
+	}
+
+	@FunctionalInterface
+	interface AudioInfoProbe {
+		AudioInfo probe(Path path);
+	}
+
+	static void downgradeTrueHdToAc3(Path sourcePath, Path destinationPath, AudioInfo sourceInfo, String ffmpeg,
+			AudioInfoProbe outputProbe) throws IOException {
+		downgradeTrueHdToAc3UsingProcessRunner(sourcePath, destinationPath, sourceInfo, ffmpeg, ProcessUtils::run,
+				outputProbe);
+	}
+
+	static void downgradeTrueHdToAc3UsingProcessRunner(Path sourcePath, Path destinationPath, AudioInfo sourceInfo,
+			String ffmpeg, ProcessUtils.ProcessRunner processRunner, AudioInfoProbe outputProbe) throws IOException {
+		validatePaths(sourcePath, destinationPath);
+		if (sourceInfo == null || sourceInfo.streamTypeByte() != 0x83) {
+			throw new IOException("Source is not a Dolby TrueHD audio stream: '" + sourcePath + "'");
+		}
+		if (ffmpeg == null || ffmpeg.isBlank()) {
+			throw new IOException("Cannot convert TrueHD audio: ffmpeg executable was not found on PATH");
+		}
+		Objects.requireNonNull(processRunner, "processRunner");
+		Objects.requireNonNull(outputProbe, "outputProbe");
+
+		Path parent = destinationPath.toAbsolutePath().getParent();
+		Path temporary = Files.createTempFile(parent, ".truehd-to-ac3-", ".ac3");
+		try {
+			List<String> command = buildTrueHdToAc3Command(ffmpeg, sourcePath, temporary);
+			processRunner.run(command, "ffmpeg", "converting TrueHD audio");
+			if (!Files.isRegularFile(temporary) || Files.size(temporary) == 0) {
+				throw new IOException(
+						"FFmpeg completed without producing a non-empty AC-3 stream for '" + sourcePath + "'");
+			}
+			AudioInfo outputInfo = outputProbe.probe(temporary);
+			if (outputInfo == null || outputInfo.streamTypeByte() != 0x81 || outputInfo.channels() != 6
+					|| outputInfo.sampleRateHz() != SAMPLE_RATE_48000_HZ) {
+				throw new IOException("FFmpeg output is not a 48 kHz, six-channel AC-3 stream: '" + temporary + "'");
+			}
+			Files.move(temporary, destinationPath);
+			log.debug("downgradeTrueHdToAc3: converted '{}' to '{}'", sourcePath, destinationPath);
+		} finally {
+			Files.deleteIfExists(temporary);
+		}
+	}
+
+	static List<String> buildTrueHdToAc3Command(String ffmpeg, Path sourcePath, Path destinationPath) {
+		List<String> command = new ArrayList<>();
+		command.add(ffmpeg);
+		command.addAll(List.of("-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", sourcePath.toString(),
+				"-map", "0:a:0", "-vn", "-ac", "6", "-ar", Integer.toString(SAMPLE_RATE_48000_HZ), "-c:a", "ac3",
+				"-b:a", "640k", "-f", "ac3", destinationPath.toString()));
+		return List.copyOf(command);
+	}
+
+	private static void validatePaths(Path sourcePath, Path destinationPath) throws IOException {
+		if (sourcePath == null || destinationPath == null) {
+			throw new IllegalArgumentException("Source and destination paths must not be null");
+		}
+		Path source = sourcePath.toAbsolutePath().normalize();
+		Path destination = destinationPath.toAbsolutePath().normalize();
+		if (source.equals(destination)) {
+			throw new IllegalArgumentException("Source and destination paths must be different");
+		}
+		if (!Files.isRegularFile(source) || !Files.isReadable(source)) {
+			throw new IOException("Source file does not exist or is not readable: '" + sourcePath + "'");
+		}
+		if (Files.exists(destination)) {
+			throw new IOException("Destination already exists; refusing to overwrite: '" + destinationPath + "'");
+		}
+		Path parent = destination.getParent();
+		if (parent == null || !Files.isDirectory(parent) || !Files.isWritable(parent)) {
+			throw new IOException("Destination parent directory does not exist or is not writable: '" + parent + "'");
 		}
 	}
 
