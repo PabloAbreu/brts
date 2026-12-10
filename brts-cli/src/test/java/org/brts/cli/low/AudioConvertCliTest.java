@@ -1,0 +1,168 @@
+/*-
+ * ===_LICENSE_BEGIN_===
+ * BRTS — Blu-ray Tools Suite for authoring Blu-ray discs
+ * This file 'brts-cli/src/test/java/org/brts/cli/low/AudioConvertCliTest.java' is part of BRTS.
+ * ==============================
+ * Copyright (C) 2026 Pablo ABREU
+ * ==============================
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ * 
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Lesser Public License for more details.
+ * 
+ * You should have received a copy of the GNU General Lesser Public
+ * License along with this program.  If not, see
+ * <http://www.gnu.org/licenses/lgpl-3.0.html>.
+ * ===_LICENSE_END_===
+ */
+
+package org.brts.cli.low;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+import org.brts.cli.LowLevelDispatcher;
+import org.brts.cli.low.AudioConvertCli.Convert;
+import org.brts.cli.low.AudioConvertCli.ConvertOptions;
+import org.brts.common.utils.AudioUtils.Ac3ConversionMode;
+import org.brts.common.utils.AudioUtils.AudioInfo;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.kohsuke.args4j.CmdLineException;
+import org.kohsuke.args4j.CmdLineParser;
+
+/** CLI tests use injected probes and conversions, never native media processing. */
+class AudioConvertCliTest {
+	private static ConvertOptions options(Ac3ConversionMode mode) throws CmdLineException {
+		ConvertOptions options = new ConvertOptions();
+		new CmdLineParser(options).parseArgument("--input", "source audio.thd", "--output", "converted audio.ac3",
+				"--mode", mode.name(), "--no-banner", "--error-details", "--no-exit-on-failure");
+		return options;
+	}
+
+	@Test
+	void registeredWithDiscoverableOptions() {
+		assertThat(LowLevelDispatcher.getLevelDispatcher().getRunners())
+				.anyMatch(runner -> runner instanceof Convert && runner.getCommandName().equals("audio-convert"));
+		assertThat(new Convert().getOptionsType()).isEqualTo(ConvertOptions.class);
+	}
+
+	@ParameterizedTest
+	@EnumSource(Ac3ConversionMode.class)
+	void parsesTypedProfilesAndInheritedFlags(Ac3ConversionMode mode) throws Exception {
+		ConvertOptions options = options(mode);
+		assertThat(options.mode).isEqualTo(mode);
+		assertThat(options.input.toPath()).isEqualTo(Path.of("source audio.thd"));
+		assertThat(options.output.toPath()).isEqualTo(Path.of("converted audio.ac3"));
+		assertThat(options.isNoBanner()).isTrue();
+		assertThat(options.isErrorDetails()).isTrue();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "--input", "--output", "--mode" })
+	void requiresAllThreeOptions(String missing) {
+		List<String> args = new ArrayList<>();
+		if (!missing.equals("--input"))
+			args.addAll(List.of("--input", "source.ac3"));
+		if (!missing.equals("--output"))
+			args.addAll(List.of("--output", "out.ac3"));
+		if (!missing.equals("--mode"))
+			args.addAll(List.of("--mode", "AC3_192_KBPS_STEREO"));
+		assertThatThrownBy(() -> new CmdLineParser(new ConvertOptions()).parseArgument(args))
+				.isInstanceOf(CmdLineException.class).hasMessageContaining(missing);
+	}
+
+	@Test
+	void rejectsUnsupportedMode() {
+		assertThatThrownBy(() -> new CmdLineParser(new ConvertOptions()).parseArgument("--input", "in.ac3", "--output",
+				"out.ac3", "--mode", "DTS")).isInstanceOf(CmdLineException.class).hasMessageContaining("--mode");
+	}
+
+	@ParameterizedTest
+	@EnumSource(Ac3ConversionMode.class)
+	void routesTrueHdByTargetAndForwardsPaths(Ac3ConversionMode mode) throws Exception {
+		List<String> calls = new ArrayList<>();
+		Convert runner = new Convert(input -> {
+			assertThat(input).isEqualTo(Path.of("source audio.thd"));
+			return new AudioInfo(10, 0x83, 8, 96_000, 4000);
+		}, (input, output, target) -> {
+			assertThat(input).isEqualTo(Path.of("source audio.thd"));
+			assertThat(output).isEqualTo(Path.of("converted audio.ac3"));
+			assertThat(target).isEqualTo(mode);
+			calls.add("generic");
+		}, (input, output) -> {
+			assertThat(input).isEqualTo(Path.of("source audio.thd"));
+			assertThat(output).isEqualTo(Path.of("converted audio.ac3"));
+			calls.add("truehd");
+		});
+		runner.execute(options(mode));
+		assertThat(calls).containsExactly(mode == Ac3ConversionMode.AC3_640_KBPS_5_1 ? "truehd" : "generic");
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0x81, 0x82, 0x80, 0 })
+	void otherReadableCodecsUseGenericConversion(int streamType) throws Exception {
+		List<Ac3ConversionMode> calls = new ArrayList<>();
+		Convert runner = new Convert(input -> new AudioInfo(10, streamType, 6, 48_000, 448),
+				(input, output, mode) -> calls.add(mode), (input, output) -> {
+					throw new AssertionError("Not TrueHD");
+				});
+		runner.execute(options(Ac3ConversionMode.AC3_640_KBPS_5_1));
+		assertThat(calls).containsExactly(Ac3ConversionMode.AC3_640_KBPS_5_1);
+	}
+
+	@Test
+	void rejectsInvalidTasksBeforeEitherConverterRuns() throws Exception {
+		for (AudioInfo info : new AudioInfo[] { null, new AudioInfo(-1, 0, 0, 0, 0),
+				new AudioInfo(10, 0x83, 2, 48_000, 2000), new AudioInfo(10, 0x81, 6, 48_000, 640) }) {
+			Convert runner = new Convert(input -> info, (input, output, mode) -> {
+				throw new AssertionError("Generic conversion must not run");
+			}, (input, output) -> {
+				throw new AssertionError("TrueHD conversion must not run");
+			});
+			assertThatThrownBy(() -> runner.execute(options(Ac3ConversionMode.AC3_640_KBPS_5_1)))
+					.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("source audio.thd");
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(Ac3ConversionMode.class)
+	void reportsSuccessOnlyAfterSuccessfulConversion(Ac3ConversionMode mode) throws Exception {
+		IOException failure = new IOException("encoder failed");
+		ByteArrayOutputStream output = new ByteArrayOutputStream();
+		PrintStream original = System.out;
+		try (PrintStream captured = new PrintStream(output, true, StandardCharsets.UTF_8)) {
+			System.setOut(captured);
+			Convert runner = new Convert(input -> new AudioInfo(10, 0x83, 8, 96_000, 4000),
+					(input, destination, target) -> {
+						throw failure;
+					}, (input, destination) -> {
+						throw failure;
+					});
+			assertThatThrownBy(() -> runner.execute(options(mode))).isSameAs(failure);
+			assertThat(output.toString(StandardCharsets.UTF_8)).isEmpty();
+			new Convert(input -> new AudioInfo(10, 0x83, 8, 96_000, 4000), (input, destination, target) -> {
+			}, (input, destination) -> {
+			}).execute(options(mode));
+			assertThat(output.toString(StandardCharsets.UTF_8)).contains("Audio conversion complete",
+					"converted audio.ac3", mode.name());
+		} finally {
+			System.setOut(original);
+		}
+	}
+}

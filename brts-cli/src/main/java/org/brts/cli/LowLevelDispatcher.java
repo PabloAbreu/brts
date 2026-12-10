@@ -23,6 +23,7 @@
 
 package org.brts.cli;
 
+import org.brts.cli.low.AudioConvertCli;
 import org.brts.cli.low.BatchRunCli;
 import org.brts.cli.low.BdjoCli;
 import org.brts.cli.low.BrtsInfoCli;
@@ -70,8 +71,8 @@ public class LowLevelDispatcher {
 				.register(new MkvToPlaylistCli.Convert()).register(new BrtsInfoCli.Info())
 				.register(new NavSimulCli.Simul()).register(new DiscCli.Create()).register(new TitleMenuCli.Create())
 				.register(new VideoGenCli.Generate()).register(new VideoConvertCli.Convert())
-				.register(new ChapterThumbnailsCli.Extract()).register(new TemplateCli.Render())
-				.register(new BatchRunCli.Run());
+				.register(new AudioConvertCli.Convert()).register(new ChapterThumbnailsCli.Extract())
+				.register(new TemplateCli.Render()).register(new BatchRunCli.Run());
 	}
 
 	public static LevelDispatcher getLevelDispatcher() {

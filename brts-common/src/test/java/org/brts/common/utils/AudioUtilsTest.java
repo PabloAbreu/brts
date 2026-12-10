@@ -41,6 +41,56 @@ import org.junit.jupiter.api.io.TempDir;
 
 class AudioUtilsTest {
 	@Test
+	void rejectsExactAc3Profiles() {
+		assertThatThrownBy(
+				() -> AudioUtils.validateAc3Conversion(ac3Info(), AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("already matches");
+		assertThatThrownBy(() -> AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(10, 0x81, 2, 48_000, 192),
+				AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("already matches");
+	}
+
+	@Test
+	void rejectsAllChannelExpansion() {
+		for (int channels : new int[] { 1, 2, 4, 5 }) {
+			assertThatThrownBy(
+					() -> AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(10, 0x80, channels, 48_000, 0),
+							AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1))
+					.isInstanceOf(IllegalArgumentException.class)
+					.hasMessageContaining("Cannot expand", channels + " source channels");
+		}
+		assertThatThrownBy(() -> AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(10, 0x80, 1, 48_000, 0),
+				AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("Cannot expand");
+	}
+
+	@Test
+	void acceptsDownmixingPreservedChannelsAndDifferentAc3Profiles() {
+		for (AudioUtils.Ac3ConversionMode mode : AudioUtils.Ac3ConversionMode.values()) {
+			AudioUtils.validateAc3Conversion(trueHdInfo(), mode);
+			AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(10, 0x80, 6, 48_000, 0), mode);
+			AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(10, 0, 6, 0, 0), mode);
+			AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(10, 0x81, 6, 44_100, 640), mode);
+			AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(10, 0x81, 6, 48_000, 448), mode);
+			AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(10, 0x81, 6, 0, 640), mode);
+			AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(10, 0x81, 6, 48_000, 0), mode);
+		}
+		AudioUtils.validateAc3Conversion(ac3Info(), AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO);
+	}
+
+	@Test
+	void rejectsFailedProbesAndMissingMode() {
+		assertThatThrownBy(
+				() -> AudioUtils.validateAc3Conversion(null, AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("known channel count");
+		assertThatThrownBy(() -> AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(-1, 0, 0, 0, 0),
+				AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("known channel count");
+		assertThatThrownBy(() -> AudioUtils.validateAc3Conversion(ac3Info(), null))
+				.isInstanceOf(NullPointerException.class).hasMessage("mode");
+	}
+
+	@Test
 	void mapsBluRaySampleRatesToCodes() {
 		assertThat(AudioUtils.sampleRateHzToBlurayAudioSampleRateCode(AudioUtils.SAMPLE_RATE_48000_HZ))
 				.isEqualTo(AudioUtils.BLURAY_AUDIO_SAMPLE_RATE_CODE_48000_HZ);

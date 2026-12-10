@@ -38,7 +38,7 @@ import org.junit.jupiter.api.Test;
 class CliMetadataParserTest {
 
 	// update this when adding a feature
-	private static final int TOTAL_NUMBER_OF_FEATURES = 48;
+	private static final int TOTAL_NUMBER_OF_FEATURES = 49;
 
 	@Test
 	void extractsRegisteredCommandsOptionsAndTypedInputGraph() throws Exception {
@@ -52,7 +52,17 @@ class CliMetadataParserTest {
 
 		assertThat(metadata.levels()).flatExtracting(level -> level.commands()).hasSize(TOTAL_NUMBER_OF_FEATURES);
 		assertThat(metadata.levels()).flatExtracting(level -> level.commands()).extracting("path").contains("mid build",
-				"high build", "high title-menu-simulate", "low video-convert");
+				"high build", "high title-menu-simulate", "low video-convert", "low audio-convert");
+
+		CommandMetadata convertAudio = metadata.levels().stream().flatMap(level -> level.commands().stream())
+				.filter(command -> command.path().equals("low audio-convert")).findFirst().orElseThrow();
+		assertThat(convertAudio.options()).extracting("name").containsExactly("--error-details", "--no-banner",
+				"--no-exit-on-failure", "--input", "--output", "--mode");
+		assertThat(convertAudio.options()).filteredOn(option -> !option.inherited())
+				.allSatisfy(option -> assertThat(option.required()).isTrue());
+		assertThat(convertAudio.options()).filteredOn(option -> option.name().equals("--mode")).singleElement()
+				.satisfies(option -> assertThat(option.enumValues()).containsExactly("AC3_640_KBPS_5_1",
+						"AC3_192_KBPS_STEREO"));
 
 		CommandMetadata convertVideo = metadata.levels().stream().flatMap(level -> level.commands().stream())
 				.filter(command -> command.path().equals("low video-convert")).findFirst().orElseThrow();

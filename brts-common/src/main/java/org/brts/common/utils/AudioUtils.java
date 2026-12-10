@@ -81,8 +81,8 @@ public class AudioUtils {
 			int bitrateKbps) {
 	}
 
-	@RequiredArgsConstructor 
 	/** Supported AC-3 output profiles for {@link #convertToAc3(Path, Path, Ac3ConversionMode)}. */
+	@RequiredArgsConstructor
 	public enum Ac3ConversionMode {
 		/** 640 kbps, 48 kHz, six-channel AC-3 output. */
 		AC3_640_KBPS_5_1(6, 640),
@@ -95,6 +95,32 @@ public class AudioUtils {
 
 	/** Sentinel returned when the probe fails completely. */
 	private static final AudioInfo PROBE_FAILED = new AudioInfo(-1.0, 0, 0, 0, 0);
+
+	/**
+	 * Validates a conversion that must neither expand channels nor re-encode an already matching AC-3 profile. Unknown
+	 * bitrate or sample rate does not establish a profile match. Readable codecs without a mapped Blu-ray stream type
+	 * are accepted. This policy is opt-in; the existing conversion methods still permit channel expansion.
+	 *
+	 * @param sourceInfo probed source information
+	 * @param mode       requested AC-3 output profile
+	 * @throws IllegalArgumentException if the source has no known channels, requires expansion, or already matches
+	 */
+	public static void validateAc3Conversion(AudioInfo sourceInfo, Ac3ConversionMode mode) {
+		Objects.requireNonNull(mode, "mode");
+		if (sourceInfo == null || sourceInfo.channels() < 1) {
+			throw new IllegalArgumentException(
+					"Source is not a readable audio stream with a known channel count: " + sourceInfo);
+		}
+		if (sourceInfo.channels() < mode.channels) {
+			throw new IllegalArgumentException("Cannot expand " + sourceInfo.channels() + " source channels to "
+					+ mode.channels + " channels for " + mode);
+		}
+		if (sourceInfo.streamTypeByte() == 0x81 && sourceInfo.channels() == mode.channels
+				&& sourceInfo.sampleRateHz() == SAMPLE_RATE_48000_HZ && sourceInfo.bitrateKbps() == mode.bitrateKbps) {
+			throw new IllegalArgumentException(
+					"Source already matches the requested AC-3 profile " + mode + ": " + sourceInfo);
+		}
+	}
 
 	/**
 	 * Maps a sample rate in hertz to the Blu-ray {@code audio_sample_rate} code used in CLPI. Unrecognised or absent
