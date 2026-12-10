@@ -22,11 +22,7 @@
  */
 package org.brts.lowlevel.clpi;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.InterruptedIOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -35,7 +31,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
 
 import org.brts.common.json.JsonMapperFactory;
@@ -141,38 +136,16 @@ final class FfprobeM2tsVideoMetadataProbe {
 	}
 
 	private String run(List<String> command, Path path) throws IOException {
-		Process process = new ProcessBuilder(command).start();
-		try {
-			process.getOutputStream().close();
-			Capture stdout = new Capture(process.getInputStream(), MAX_STDOUT_BYTES);
-			Capture stderr = new Capture(process.getErrorStream(), MAX_STDERR_BYTES);
-			Thread out = Thread.ofVirtual().name("brts-ffprobe-stdout").start(stdout);
-			Thread err = Thread.ofVirtual().name("brts-ffprobe-stderr").start(stderr);
-			if (!process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
-				throw new IOException("ffprobe timed out after " + timeout + " for " + path);
-			}
-			if (!out.join(DRAIN_TIMEOUT) || !err.join(DRAIN_TIMEOUT)) {
-				throw new IOException("ffprobe output was not drained in time for " + path);
-			}
-			if (process.exitValue() != 0) {
-				throw new IOException("ffprobe exited with status " + process.exitValue() + " for " + path + ": "
-						+ stderr.text().strip());
-			}
-			if (stdout.failure != null) {
-				throw new IOException("Cannot read ffprobe output for " + path, stdout.failure);
-			}
-			if (stdout.truncated) {
-				throw new IOException("ffprobe output exceeds " + MAX_STDOUT_BYTES + " bytes for " + path);
-			}
-			return stdout.text();
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new InterruptedIOException("Interrupted while running ffprobe for " + path);
-		} finally {
-			if (process.isAlive()) {
-				process.destroyForcibly();
-			}
+		ProcessUtils.CapturedProcess result = ProcessUtils.runAndCapture(command, "ffprobe for " + path, timeout,
+				MAX_STDOUT_BYTES, MAX_STDERR_BYTES, DRAIN_TIMEOUT);
+		if (result.exitCode() != 0) {
+			throw new IOException("ffprobe exited with status " + result.exitCode() + " for " + path + ": "
+					+ result.stderr().strip());
 		}
+		if (result.stdoutTruncated()) {
+			throw new IOException("ffprobe output exceeds " + MAX_STDOUT_BYTES + " bytes for " + path);
+		}
+		return result.stdout();
 	}
 
 	static Map<Integer, Metadata> parse(String json, Map<Integer, StreamCodingType> expectedVideos) throws IOException {
@@ -301,40 +274,4 @@ final class FfprobeM2tsVideoMetadataProbe {
 		return false;
 	}
 
-	/** Keeps draining past the limit so the child never blocks on a full pipe. */
-	private static final class Capture implements Runnable {
-		private final InputStream input;
-		private final int limit;
-		private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-		private volatile boolean truncated;
-		private volatile IOException failure;
-
-		Capture(InputStream input, int limit) {
-			this.input = input;
-			this.limit = limit;
-		}
-
-		@Override
-		public void run() {
-			try (InputStream stream = input) {
-				byte[] chunk = new byte[8192];
-				int count;
-				while ((count = stream.read(chunk)) != -1) {
-					int keep = Math.min(count, limit - bytes.size());
-					if (keep > 0) {
-						bytes.write(chunk, 0, keep);
-					}
-					if (keep < count) {
-						truncated = true;
-					}
-				}
-			} catch (IOException e) {
-				failure = e;
-			}
-		}
-
-		String text() {
-			return bytes.toString(StandardCharsets.UTF_8);
-		}
-	}
 }

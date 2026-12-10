@@ -39,6 +39,7 @@ import org.bytedeco.ffmpeg.avcodec.AVPacket;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
 import org.bytedeco.ffmpeg.avformat.AVStream;
 
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -78,6 +79,18 @@ public class AudioUtils {
 	 */
 	public record AudioInfo(double durationSeconds, int streamTypeByte, int channels, int sampleRateHz,
 			int bitrateKbps) {
+	}
+
+	@RequiredArgsConstructor 
+	/** Supported AC-3 output profiles for {@link #convertToAc3(Path, Path, Ac3ConversionMode)}. */
+	public enum Ac3ConversionMode {
+		/** 640 kbps, 48 kHz, six-channel AC-3 output. */
+		AC3_640_KBPS_5_1(6, 640),
+		/** 192 kbps, 48 kHz, stereo AC-3 output. */
+		AC3_192_KBPS_STEREO(2, 192);
+
+		private final int channels;
+		private final int bitrateKbps;
 	}
 
 	/** Sentinel returned when the probe fails completely. */
@@ -184,6 +197,80 @@ public class AudioUtils {
 			throw new IOException("Cannot convert TrueHD audio: ffmpeg executable was not found on PATH");
 		}
 		downgradeTrueHdToAc3(sourcePath, destinationPath, sourceInfo, ffmpeg, AudioUtils::probeAudioInfo);
+	}
+
+	/**
+	 * Converts an audio elementary stream to raw AC-3 using the requested output profile. Both profiles use a 48 kHz
+	 * sample rate; FFmpeg downmixes or expands the source channel layout to the target channel count as needed.
+	 *
+	 * <p>
+	 * The destination must not already exist. Output is written to a temporary file beside the destination, verified,
+	 * and published only after FFmpeg exits successfully.
+	 *
+	 * @param sourcePath      readable audio elementary-stream file
+	 * @param destinationPath destination for the raw {@code .ac3} elementary stream; must not exist
+	 * @param mode            requested AC-3 profile
+	 * @throws IOException if the source is invalid, FFmpeg is unavailable or fails, or the output cannot be published
+	 */
+	public static void convertToAc3(Path sourcePath, Path destinationPath, Ac3ConversionMode mode) throws IOException {
+		validatePaths(sourcePath, destinationPath);
+		Objects.requireNonNull(mode, "mode");
+		AudioInfo sourceInfo = probeAudioInfo(sourcePath);
+		if (sourceInfo.channels() < 1) {
+			throw new IOException("Source is not a readable audio stream: '" + sourcePath + "'");
+		}
+
+		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
+		if (ffmpeg == null) {
+			throw new IOException("Cannot convert audio to AC-3: ffmpeg executable was not found on PATH");
+		}
+		convertToAc3UsingProcessRunner(sourcePath, destinationPath, mode, ffmpeg, ProcessUtils::run,
+				AudioUtils::probeAudioInfo);
+	}
+
+	static void convertToAc3UsingProcessRunner(Path sourcePath, Path destinationPath, Ac3ConversionMode mode,
+			String ffmpeg, ProcessUtils.ProcessRunner processRunner, AudioInfoProbe outputProbe) throws IOException {
+		validatePaths(sourcePath, destinationPath);
+		Objects.requireNonNull(mode, "mode");
+		if (ffmpeg == null || ffmpeg.isBlank()) {
+			throw new IOException("Cannot convert audio to AC-3: ffmpeg executable was not found on PATH");
+		}
+		Objects.requireNonNull(processRunner, "processRunner");
+		Objects.requireNonNull(outputProbe, "outputProbe");
+
+		Path parent = destinationPath.toAbsolutePath().getParent();
+		Path temporary = Files.createTempFile(parent, ".audio-to-ac3-", ".ac3");
+		try {
+			List<String> command = buildAc3ConversionCommand(ffmpeg, sourcePath, temporary, mode);
+			processRunner.run(command, "ffmpeg", "converting audio to AC-3");
+			if (!Files.isRegularFile(temporary) || Files.size(temporary) == 0) {
+				throw new IOException(
+						"FFmpeg completed without producing a non-empty AC-3 stream for '" + sourcePath + "'");
+			}
+			AudioInfo outputInfo = outputProbe.probe(temporary);
+			if (outputInfo == null || outputInfo.streamTypeByte() != 0x81 || outputInfo.channels() != mode.channels
+					|| outputInfo.sampleRateHz() != SAMPLE_RATE_48000_HZ
+					|| outputInfo.bitrateKbps() != mode.bitrateKbps) {
+				throw new IOException(
+						"FFmpeg output does not match the requested AC-3 profile " + mode + ": '" + temporary + "'");
+			}
+			Files.move(temporary, destinationPath);
+			log.debug("convertToAc3: converted '{}' to '{}' using {}", sourcePath, destinationPath, mode);
+		} finally {
+			Files.deleteIfExists(temporary);
+		}
+	}
+
+	static List<String> buildAc3ConversionCommand(String ffmpeg, Path sourcePath, Path destinationPath,
+			Ac3ConversionMode mode) {
+		Objects.requireNonNull(mode, "mode");
+		List<String> command = new ArrayList<>();
+		command.add(ffmpeg);
+		command.addAll(List.of("-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", sourcePath.toString(),
+				"-map", "0:a:0", "-vn", "-ac", Integer.toString(mode.channels), "-ar",
+				Integer.toString(SAMPLE_RATE_48000_HZ), "-c:a", "ac3", "-b:a", mode.bitrateKbps + "k", "-f", "ac3",
+				destinationPath.toString()));
+		return List.copyOf(command);
 	}
 
 	@FunctionalInterface

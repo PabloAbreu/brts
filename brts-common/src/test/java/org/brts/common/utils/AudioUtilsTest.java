@@ -69,6 +69,37 @@ class AudioUtilsTest {
 	}
 
 	@Test
+	void buildsCommandsForBothAc3ConversionModes() {
+		List<String> surround = AudioUtils.buildAc3ConversionCommand("ffmpeg", Path.of("source.pcm"),
+				Path.of("surround.ac3"), AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1);
+		List<String> stereo = AudioUtils.buildAc3ConversionCommand("ffmpeg", Path.of("source.pcm"),
+				Path.of("stereo.ac3"), AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO);
+
+		assertThat(surround).containsSubsequence("-ac", "6", "-ar", "48000", "-c:a", "ac3", "-b:a", "640k", "-f", "ac3",
+				"surround.ac3");
+		assertThat(stereo).containsSubsequence("-ac", "2", "-ar", "48000", "-c:a", "ac3", "-b:a", "192k", "-f", "ac3",
+				"stereo.ac3");
+	}
+
+	@Test
+	void convertsAndValidatesRequestedAc3Profile(@TempDir Path tempDir) throws Exception {
+		Path source = Files.writeString(tempDir.resolve("source.pcm"), "source");
+		Path destination = tempDir.resolve("converted.ac3");
+		AtomicReference<List<String>> launchedCommand = new AtomicReference<>();
+		AudioUtils.AudioInfo expectedInfo = new AudioUtils.AudioInfo(10, 0x81, 2, 48_000, 192);
+
+		AudioUtils.convertToAc3UsingProcessRunner(source, destination, AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO,
+				"/usr/bin/ffmpeg", (command, processName, operation) -> {
+					launchedCommand.set(command);
+					Files.writeString(Path.of(command.getLast()), "encoded ac3");
+				}, path -> expectedInfo);
+
+		assertThat(Files.readString(destination)).isEqualTo("encoded ac3");
+		assertThat(launchedCommand.get()).containsSubsequence("-ac", "2", "-b:a", "192k");
+		assertThat(directoryNames(tempDir)).containsExactlyInAnyOrder("source.pcm", "converted.ac3");
+	}
+
+	@Test
 	void convertsTrueHdAndPublishesOnlyValidatedAc3(@TempDir Path tempDir) throws Exception {
 		Path source = Files.writeString(tempDir.resolve("source.thd"), "source");
 		Path destination = tempDir.resolve("core.ac3");
