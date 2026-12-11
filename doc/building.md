@@ -101,6 +101,33 @@ It caches the runtime dependency classpath in `brts-cli/.cached_classpath`
 **Delete `.cached_classpath` after changing dependencies** so it gets
 regenerated.
 
+## Runtime logs
+
+The default CLI logging configuration creates a new UTF-8 log under
+`~/.brts/logs` for every JVM invocation, including help and failing commands.
+Missing directories are created automatically. Filenames follow
+`brts-yyyyMMdd-HHmmss-SSS-<uuid>.log`: the timestamp is local time, and the UUID
+keeps simultaneous invocations separate. This applies to the packaged launcher,
+direct fat-jar execution, and the local debug launcher.
+
+Files contain BRTS DEBUG-and-higher messages, third-party INFO-and-higher
+messages, timestamps with time zone, thread names, full logger names, and
+exception stack traces. Startup records include the PID, Java version, working
+directory, and command arguments. Argument parsing and validation failures are
+recorded with their stack traces even without `--error-details`.
+
+Console output is unchanged: normal logs go to stderr at WARN and above, with
+the existing INFO progress messages from disc shrinking preserved. File logging
+does not redirect stdout, stderr, or native tool output; it captures logging
+events. A custom Logback configuration supplied with `-Dlogback.configurationFile`
+replaces these defaults. The bundled development configuration also creates a
+per-run file while retaining its DEBUG console output.
+
+Logs are not automatically deleted or rotated; remove old files as needed.
+They can contain paths, arguments, and media metadata: review before sharing.
+The log directory must be writable; otherwise Logback reports an initialization
+error on stderr and cannot persist the log.
+
 ## Formatting and style
 
 - The parent build applies `net.revelc.code.formatter:formatter-maven-plugin`.

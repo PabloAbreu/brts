@@ -157,6 +157,7 @@ public abstract class FeatureRunner<O extends BaseOptions> {
 			CmdLineParser parser = new FeatureRunnerCmdLineParser(opts);
 			parser.parseArgument(args);
 		} catch (CmdLineException e) {
+			log.debug("Argument parsing failed for {}", getCommandName(), e);
 			System.err.println(getCommandName() + ": " + e.getMessage());
 			printUsage(System.err);
 			if (opts.isErrorDetails()) {
@@ -172,6 +173,7 @@ public abstract class FeatureRunner<O extends BaseOptions> {
 		try {
 			validateOptions(opts);
 		} catch (DescriptorValidationException e) {
+			log.debug("Argument validation failed for {}", getCommandName(), e);
 			System.err.println(getCommandName() + ": " + e.getMessage());
 			if (opts.isErrorDetails()) {
 				e.printStackTrace();

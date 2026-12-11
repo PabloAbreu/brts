@@ -1,0 +1,11 @@
+<included>
+    <define name="RUN_LOG_NAME" class="org.brts.cli.logging.RunLogNameDefiner"/>
+    <appender name="FILE" class="ch.qos.logback.core.FileAppender">
+        <!-- FileAppender creates missing parent directories on startup. -->
+        <file>${user.home}/.brts/logs/${RUN_LOG_NAME}</file>
+        <encoder>
+            <charset>UTF-8</charset>
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS XXX} [%thread] %-5level %logger - %msg%n</pattern>
+        </encoder>
+    </appender>
+</included>

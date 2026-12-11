@@ -75,6 +75,11 @@ Run any level with no command, or a command with `--help`, to list available
 options. Full command reference: [doc/cli-reference.md](doc/cli-reference.md).
 JSON descriptor formats and examples: [doc/descriptors.md](doc/descriptors.md).
 
+Each CLI invocation creates a separate timestamped log in `~/.brts/logs`
+(the directory is created automatically). Logs retain BRTS debug messages and
+exception stack traces even when nothing is logged to the console; normal
+console verbosity is unchanged. See [logging details](doc/building.md#runtime-logs).
+
 ## Building and testing
 
 - Full build: `mvn clean package`
