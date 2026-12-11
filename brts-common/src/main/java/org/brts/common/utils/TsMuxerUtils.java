@@ -125,16 +125,25 @@ public class TsMuxerUtils {
 	}
 
 	public static String translateCodecToTsMuxer(int streamTypeByte) {
-		return switch (streamTypeByte) {
-		case 0x1B -> "V_MPEG4/ISO/AVC"; // H.264
-		case 0x24 -> "V_MPEG4/ISO/HEVC"; // H.265
-		case 0x06 -> "A_AC3"; // AC-3
-		case 0x81 -> "A_AC3"; // E-AC-3
-		case 0x84 -> "A_AC3"; // E-AC-3
-		case 0x90 -> "S_HDMV/PGS"; // subs
-		default ->
-			throw new IllegalArgumentException(String.format("Unsupported stream type byte: 0x%02X", streamTypeByte));
-		};
+		StreamCodingType type = StreamCodingType.fromByte(streamTypeByte, false);
+		if (type != null) {
+			switch (type) {
+			case H264_AVC:
+				return "V_MPEG4/ISO/AVC";
+			case H265_HEVC:
+				return "V_MPEG4/ISO/HEVC";
+			case DOLBY_AC3, DOLBY_AC3_PLUS:
+				return "A_AC3";
+			case PRESENTATION_GRAPHICS:
+				return "S_HDMV/PGS";
+			default:
+				break;
+			}
+		}
+		if (streamTypeByte == 0x06) { // AC-3 in plain MPEG-TS
+			return "A_AC3";
+		}
+		throw new IllegalArgumentException(String.format("Unsupported stream type byte: 0x%02X", streamTypeByte));
 	}
 
 	public static String tsmuxerCodecFor(SourceMediaInfo.SourceTrack track) {

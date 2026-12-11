@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.brts.common.m2ts.FilePacketHandler;
+import org.brts.common.model.StreamCodingType;
 import org.brts.common.utils.Crc32Utils;
 import org.brts.lowlevel.igs.IgsParser;
 import org.brts.lowlevel.igs.IgsSegmentType;
@@ -87,7 +88,7 @@ public class M2tsIgsMuxer {
 	private static final int NULL_PID = 0x1FFF;
 
 	/** ISO 13818-1 stream_type for HDMV Interactive Graphics. */
-	private static final int IGS_STREAM_TYPE = 0x91;
+	private static final int IGS_STREAM_TYPE = StreamCodingType.INTERACTIVE_GRAPHICS.getCodingTypeByte();
 
 	// -------------------------------------------------------------------------
 	// timing parameters

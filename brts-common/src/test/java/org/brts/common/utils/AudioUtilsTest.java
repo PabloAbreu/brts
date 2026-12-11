@@ -25,6 +25,8 @@ package org.brts.common.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.bytedeco.ffmpeg.global.avcodec.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -76,6 +78,26 @@ class AudioUtilsTest {
 			AudioUtils.validateAc3Conversion(new AudioUtils.AudioInfo(10, 0x81, 6, 48_000, 0), mode);
 		}
 		AudioUtils.validateAc3Conversion(ac3Info(), AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO);
+	}
+
+	@Test
+	void validatesDtsCoreTargetOnlyForDtsHdSources() {
+		AudioUtils.validateDtsCoreExtraction(new AudioUtils.AudioInfo(10, 0x85, 6, 48_000, 1_500));
+		AudioUtils.validateDtsCoreExtraction(new AudioUtils.AudioInfo(10, 0x86, 6, 96_000, 4_000));
+		for (int streamType : new int[] { 0x82, 0x87, 0x81, 0x83, 0 }) {
+			assertThatThrownBy(() -> AudioUtils
+					.validateDtsCoreExtraction(new AudioUtils.AudioInfo(10, streamType, 6, 48_000, 1_500)))
+					.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("DTS-HD");
+		}
+		assertThatThrownBy(() -> AudioUtils.validateDtsCoreExtraction(null))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("DTS-HD");
+	}
+
+	@Test
+	void mapsDtsProfilesToSpecificBluRayStreamTypes() {
+		assertThat(AudioUtils.codecIdToStreamTypeByte(AV_CODEC_ID_DTS, AV_PROFILE_DTS)).isEqualTo(0x82);
+		assertThat(AudioUtils.codecIdToStreamTypeByte(AV_CODEC_ID_DTS, AV_PROFILE_DTS_HD_HRA)).isEqualTo(0x85);
+		assertThat(AudioUtils.codecIdToStreamTypeByte(AV_CODEC_ID_DTS, AV_PROFILE_DTS_HD_MA)).isEqualTo(0x86);
 	}
 
 	@Test
@@ -195,7 +217,8 @@ class AudioUtilsTest {
 		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3UsingProcessRunner(source, destination, ac3Info(),
 				"/usr/bin/ffmpeg", (command, processName, operation) -> {
 					throw new AssertionError("FFmpeg must not be launched for non-TrueHD input");
-				}, path -> ac3Info())).isInstanceOf(IOException.class).hasMessageContaining("not a Dolby TrueHD");
+				}, path -> ac3Info())).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("not a Dolby TrueHD");
 	}
 
 	@Test
@@ -206,8 +229,135 @@ class AudioUtilsTest {
 		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3UsingProcessRunner(source, destination, trueHdInfo(),
 				"/usr/bin/ffmpeg", (command, processName, operation) -> {
 					throw new AssertionError("FFmpeg must not be launched when destination exists");
-				}, path -> ac3Info())).isInstanceOf(IOException.class).hasMessageContaining("already exists");
+				}, path -> ac3Info())).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("already exists");
 		assertThat(Files.readString(destination)).isEqualTo("keep this");
+	}
+
+	@Test
+	void buildsDtsCoreExtractionCommand() {
+		List<String> command = AudioUtils.buildDtsCoreCommand("/usr/bin/ffmpeg", Path.of("source.dtshd"),
+				Path.of("core.dts"));
+
+		assertThat(command).containsSubsequence("-i", "source.dtshd", "-map", "0:a:0", "-vn", "-c:a", "copy", "-bsf:a",
+				"dca_core", "-f", "dts", "core.dts");
+		assertThat(command.getFirst()).isEqualTo("/usr/bin/ffmpeg");
+	}
+
+	@Test
+	void recognizesOnlyDtsCoreProfiles() {
+		assertThat(AudioUtils.isDtsCoreProfile(AV_PROFILE_DTS)).isTrue();
+		assertThat(AudioUtils.isDtsCoreProfile(AV_PROFILE_DTS_ES)).isTrue();
+		assertThat(AudioUtils.isDtsCoreProfile(AV_PROFILE_DTS_96_24)).isTrue();
+		assertThat(AudioUtils.isDtsCoreProfile(AV_PROFILE_DTS_HD_HRA)).isFalse();
+		assertThat(AudioUtils.isDtsCoreProfile(AV_PROFILE_DTS_HD_MA)).isFalse();
+		assertThat(AudioUtils.isDtsCoreProfile(AV_PROFILE_DTS_EXPRESS)).isFalse();
+		assertThat(AudioUtils.isDtsCoreProfile(AV_PROFILE_UNKNOWN)).isFalse();
+	}
+
+	@Test
+	void publishesValidatedDtsCore(@TempDir Path tempDir) throws Exception {
+		Path source = Files.writeString(tempDir.resolve("source.dtshd"), "source");
+		Path destination = tempDir.resolve("core.dts");
+		AtomicReference<List<String>> launchedCommand = new AtomicReference<>();
+
+		AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, dtsInfo(), "ffmpeg",
+				(command, processName, operation) -> {
+					launchedCommand.set(command);
+					Files.writeString(Path.of(command.getLast()), "dts core");
+				}, path -> true);
+
+		assertThat(Files.readString(destination)).isEqualTo("dts core");
+		assertThat(launchedCommand.get()).containsSubsequence("-c:a", "copy", "-bsf:a", "dca_core");
+		assertThat(directoryNames(tempDir)).containsExactlyInAnyOrder("source.dtshd", "core.dts");
+	}
+
+	@Test
+	void rejectsInvalidDtsSourcesAndExistingDestinations(@TempDir Path tempDir) throws Exception {
+		Path source = Files.writeString(tempDir.resolve("source.dtshd"), "source");
+		Path destination = tempDir.resolve("core.dts");
+		ProcessUtils.ProcessRunner runner = (command, processName, operation) -> {
+			throw new AssertionError("FFmpeg must not be launched");
+		};
+
+		assertThatThrownBy(() -> AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, ac3Info(), "ffmpeg",
+				runner, path -> true)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("not a DTS");
+		Files.writeString(destination, "keep this");
+		assertThatThrownBy(() -> AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, dtsInfo(), "ffmpeg",
+				runner, path -> true)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("already exists");
+		assertThat(Files.readString(destination)).isEqualTo("keep this");
+	}
+
+	@Test
+	void rejectsUnusableConversionPaths(@TempDir Path tempDir) throws Exception {
+		Path source = Files.writeString(tempDir.resolve("source.dtshd"), "source");
+		Path missingSource = tempDir.resolve("missing.dtshd");
+		ProcessUtils.ProcessRunner runner = (command, processName, operation) -> {
+			throw new AssertionError("FFmpeg must not be launched for unusable paths");
+		};
+
+		assertThatThrownBy(() -> AudioUtils.reduceToDTSCoreUsingProcessRunner(missingSource,
+				tempDir.resolve("core.dts"), dtsInfo(), "ffmpeg", runner, path -> true))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not exist");
+		assertThatThrownBy(() -> AudioUtils.reduceToDTSCoreUsingProcessRunner(source,
+				tempDir.resolve("missing-directory/core.dts"), dtsInfo(), "ffmpeg", runner, path -> true))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("parent directory");
+	}
+
+	@Test
+	void cleansUpFailedDtsExtraction(@TempDir Path tempDir) throws Exception {
+		Path source = Files.writeString(tempDir.resolve("source.dtshd"), "source");
+		Path destination = tempDir.resolve("core.dts");
+
+		assertThatThrownBy(() -> AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, dtsInfo(), "ffmpeg",
+				(command, name, operation) -> {
+					Files.writeString(Path.of(command.getLast()), "partial");
+					throw new IOException("filter failed");
+				}, path -> true)).isInstanceOf(IOException.class).hasMessageContaining("filter failed");
+		assertThatThrownBy(() -> AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, dtsInfo(), "ffmpeg",
+				(command, name, operation) -> {
+				}, path -> true)).isInstanceOf(IllegalStateException.class).hasMessageContaining("non-empty");
+		assertThatThrownBy(() -> AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, dtsInfo(), "ffmpeg",
+				(command, name, operation) -> Files.writeString(Path.of(command.getLast()), "coreless dts-hd"),
+				path -> false)).isInstanceOf(IllegalStateException.class)
+				.hasMessageContaining("not a readable DTS core");
+		assertThat(Files.exists(destination)).isFalse();
+		assertThat(directoryNames(tempDir)).containsExactly("source.dtshd");
+	}
+
+	@Test
+	void rejectsInvalidTrimArguments() {
+		assertThatThrownBy(() -> AudioUtils.trimToDuration(null, Path.of("output.ac3"), 1))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("must not be null");
+		assertThatThrownBy(() -> AudioUtils.trimToDuration(Path.of("same.es"), Path.of("same.es"), 1))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("must be different");
+		assertThatThrownBy(() -> AudioUtils.trimToDuration(Path.of("source.es"), Path.of("output.es"), 0))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("greater than zero");
+	}
+
+	@Test
+	void extractsRealDtsCoreWithoutReencoding(@TempDir Path tempDir) throws Exception {
+		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
+		assumeTrue(ffmpeg != null, "ffmpeg is required");
+		Process encoderList = new ProcessBuilder(ffmpeg, "-hide_banner", "-encoders").redirectErrorStream(true).start();
+		String encoders = new String(encoderList.getInputStream().readAllBytes(),
+				java.nio.charset.StandardCharsets.UTF_8);
+		assumeTrue(encoderList.waitFor() == 0 && encoders.contains(" dca "), "FFmpeg DTS encoder is required");
+		Path source = tempDir.resolve("source.dts");
+		Path destination = tempDir.resolve("core.dts");
+		ProcessUtils.run(List.of(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+				"sine=frequency=1000:sample_rate=48000:duration=1", "-c:a", "dca", "-strict", "-2", "-f", "dts",
+				source.toString()), "ffmpeg", "generating DTS test stream");
+
+		AudioUtils.reduceToDTSCore(source, destination);
+
+		assertThat(Files.readAllBytes(destination)).isEqualTo(Files.readAllBytes(source));
+		assertThat(AudioUtils.probeAudioInfo(destination).streamTypeByte()).isEqualTo(0x82);
+	}
+
+	private static AudioUtils.AudioInfo dtsInfo() {
+		return new AudioUtils.AudioInfo(10, 0x82, 6, 48_000, 1_509);
 	}
 
 	private static AudioUtils.AudioInfo trueHdInfo() {

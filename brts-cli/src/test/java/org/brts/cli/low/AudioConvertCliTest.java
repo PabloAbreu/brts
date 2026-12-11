@@ -36,8 +36,8 @@ import java.util.List;
 
 import org.brts.cli.LowLevelDispatcher;
 import org.brts.cli.low.AudioConvertCli.Convert;
+import org.brts.cli.low.AudioConvertCli.ConversionMode;
 import org.brts.cli.low.AudioConvertCli.ConvertOptions;
-import org.brts.common.utils.AudioUtils.Ac3ConversionMode;
 import org.brts.common.utils.AudioUtils.AudioInfo;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -48,7 +48,7 @@ import org.kohsuke.args4j.CmdLineParser;
 
 /** CLI tests use injected probes and conversions, never native media processing. */
 class AudioConvertCliTest {
-	private static ConvertOptions options(Ac3ConversionMode mode) throws CmdLineException {
+	private static ConvertOptions options(ConversionMode mode) throws CmdLineException {
 		ConvertOptions options = new ConvertOptions();
 		new CmdLineParser(options).parseArgument("--input", "source audio.thd", "--output", "converted audio.ac3",
 				"--mode", mode.name(), "--no-banner", "--error-details", "--no-exit-on-failure");
@@ -63,8 +63,8 @@ class AudioConvertCliTest {
 	}
 
 	@ParameterizedTest
-	@EnumSource(Ac3ConversionMode.class)
-	void parsesTypedProfilesAndInheritedFlags(Ac3ConversionMode mode) throws Exception {
+	@EnumSource(ConversionMode.class)
+	void parsesTypedProfilesAndInheritedFlags(ConversionMode mode) throws Exception {
 		ConvertOptions options = options(mode);
 		assertThat(options.mode).isEqualTo(mode);
 		assertThat(options.input.toPath()).isEqualTo(Path.of("source audio.thd"));
@@ -90,12 +90,12 @@ class AudioConvertCliTest {
 	@Test
 	void rejectsUnsupportedMode() {
 		assertThatThrownBy(() -> new CmdLineParser(new ConvertOptions()).parseArgument("--input", "in.ac3", "--output",
-				"out.ac3", "--mode", "DTS")).isInstanceOf(CmdLineException.class).hasMessageContaining("--mode");
+				"out.ac3", "--mode", "UNKNOWN")).isInstanceOf(CmdLineException.class).hasMessageContaining("--mode");
 	}
 
 	@ParameterizedTest
-	@EnumSource(Ac3ConversionMode.class)
-	void routesTrueHdByTargetAndForwardsPaths(Ac3ConversionMode mode) throws Exception {
+	@EnumSource(value = ConversionMode.class, names = { "AC3_640_KBPS_5_1", "AC3_192_KBPS_STEREO" })
+	void routesTrueHdByTargetAndForwardsPaths(ConversionMode mode) throws Exception {
 		List<String> calls = new ArrayList<>();
 		Convert runner = new Convert(input -> {
 			assertThat(input).isEqualTo(Path.of("source audio.thd"));
@@ -109,21 +109,23 @@ class AudioConvertCliTest {
 			assertThat(input).isEqualTo(Path.of("source audio.thd"));
 			assertThat(output).isEqualTo(Path.of("converted audio.ac3"));
 			calls.add("truehd");
-		});
+		}, (input, output) -> calls.add("dts"));
 		runner.execute(options(mode));
-		assertThat(calls).containsExactly(mode == Ac3ConversionMode.AC3_640_KBPS_5_1 ? "truehd" : "generic");
+		assertThat(calls).containsExactly(mode == ConversionMode.AC3_640_KBPS_5_1 ? "truehd" : "generic");
 	}
 
 	@ParameterizedTest
 	@ValueSource(ints = { 0x81, 0x82, 0x80, 0 })
 	void otherReadableCodecsUseGenericConversion(int streamType) throws Exception {
-		List<Ac3ConversionMode> calls = new ArrayList<>();
+		List<ConversionMode> calls = new ArrayList<>();
 		Convert runner = new Convert(input -> new AudioInfo(10, streamType, 6, 48_000, 448),
 				(input, output, mode) -> calls.add(mode), (input, output) -> {
 					throw new AssertionError("Not TrueHD");
+				}, (input, output) -> {
+					throw new AssertionError("Not DTS");
 				});
-		runner.execute(options(Ac3ConversionMode.AC3_640_KBPS_5_1));
-		assertThat(calls).containsExactly(Ac3ConversionMode.AC3_640_KBPS_5_1);
+		runner.execute(options(ConversionMode.AC3_640_KBPS_5_1));
+		assertThat(calls).containsExactly(ConversionMode.AC3_640_KBPS_5_1);
 	}
 
 	@Test
@@ -134,15 +136,17 @@ class AudioConvertCliTest {
 				throw new AssertionError("Generic conversion must not run");
 			}, (input, output) -> {
 				throw new AssertionError("TrueHD conversion must not run");
+			}, (input, output) -> {
+				throw new AssertionError("DTS conversion must not run");
 			});
-			assertThatThrownBy(() -> runner.execute(options(Ac3ConversionMode.AC3_640_KBPS_5_1)))
+			assertThatThrownBy(() -> runner.execute(options(ConversionMode.AC3_640_KBPS_5_1)))
 					.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("source audio.thd");
 		}
 	}
 
 	@ParameterizedTest
-	@EnumSource(Ac3ConversionMode.class)
-	void reportsSuccessOnlyAfterSuccessfulConversion(Ac3ConversionMode mode) throws Exception {
+	@EnumSource(value = ConversionMode.class, names = { "AC3_640_KBPS_5_1", "AC3_192_KBPS_STEREO" })
+	void reportsSuccessOnlyAfterSuccessfulConversion(ConversionMode mode) throws Exception {
 		IOException failure = new IOException("encoder failed");
 		ByteArrayOutputStream output = new ByteArrayOutputStream();
 		PrintStream original = System.out;
@@ -153,10 +157,13 @@ class AudioConvertCliTest {
 						throw failure;
 					}, (input, destination) -> {
 						throw failure;
+					}, (input, destination) -> {
+						throw failure;
 					});
 			assertThatThrownBy(() -> runner.execute(options(mode))).isSameAs(failure);
 			assertThat(output.toString(StandardCharsets.UTF_8)).isEmpty();
 			new Convert(input -> new AudioInfo(10, 0x83, 8, 96_000, 4000), (input, destination, target) -> {
+			}, (input, destination) -> {
 			}, (input, destination) -> {
 			}).execute(options(mode));
 			assertThat(output.toString(StandardCharsets.UTF_8)).contains("Audio conversion complete",
@@ -165,4 +172,29 @@ class AudioConvertCliTest {
 			System.setOut(original);
 		}
 	}
+
+	@Test
+	void routesDtsHdToCoreExtractionOnly() throws Exception {
+		List<String> calls = new ArrayList<>();
+		Convert runner = new Convert(input -> new AudioInfo(10, 0x86, 6, 96_000, 4000),
+				(input, output, mode) -> calls.add("generic"), (input, output) -> calls.add("truehd"),
+				(input, output) -> calls.add("dts"));
+		runner.execute(options(ConversionMode.DTS));
+		assertThat(calls).containsExactly("dts");
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0x82, 0x87, 0x81, 0x83, 0 })
+	void rejectsDtsTargetUnlessSourceIsDtsHd(int streamType) throws Exception {
+		Convert runner = new Convert(input -> new AudioInfo(10, streamType, 6, 48_000, 1500), (input, output, mode) -> {
+			throw new AssertionError("Generic conversion must not run");
+		}, (input, output) -> {
+			throw new AssertionError("TrueHD conversion must not run");
+		}, (input, output) -> {
+			throw new AssertionError("DTS core extraction must not run");
+		});
+		assertThatThrownBy(() -> runner.execute(options(ConversionMode.DTS)))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("DTS-HD");
+	}
+
 }

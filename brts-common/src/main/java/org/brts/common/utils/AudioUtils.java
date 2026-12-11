@@ -35,9 +35,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import org.brts.common.model.StreamCodingType;
 import org.bytedeco.ffmpeg.avcodec.AVPacket;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
 import org.bytedeco.ffmpeg.avformat.AVStream;
+import org.bytedeco.ffmpeg.avutil.AVDictionary;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -107,19 +109,29 @@ public class AudioUtils {
 	 */
 	public static void validateAc3Conversion(AudioInfo sourceInfo, Ac3ConversionMode mode) {
 		Objects.requireNonNull(mode, "mode");
-		if (sourceInfo == null || sourceInfo.channels() < 1) {
-			throw new IllegalArgumentException(
-					"Source is not a readable audio stream with a known channel count: " + sourceInfo);
-		}
-		if (sourceInfo.channels() < mode.channels) {
-			throw new IllegalArgumentException("Cannot expand " + sourceInfo.channels() + " source channels to "
-					+ mode.channels + " channels for " + mode);
-		}
-		if (sourceInfo.streamTypeByte() == 0x81 && sourceInfo.channels() == mode.channels
-				&& sourceInfo.sampleRateHz() == SAMPLE_RATE_48000_HZ && sourceInfo.bitrateKbps() == mode.bitrateKbps) {
-			throw new IllegalArgumentException(
-					"Source already matches the requested AC-3 profile " + mode + ": " + sourceInfo);
-		}
+		illegalArg(sourceInfo == null || sourceInfo.channels() < 1,
+				"Source is not a readable audio stream with a known channel count: " + sourceInfo);
+		illegalArg(sourceInfo.channels() < mode.channels, "Cannot expand " + sourceInfo.channels()
+				+ " source channels to " + mode.channels + " channels for " + mode);
+		illegalArg(
+				sourceInfo.streamTypeByte() == StreamCodingType.DOLBY_AC3.getCodingTypeByte()
+						&& sourceInfo.channels() == mode.channels && sourceInfo.sampleRateHz() == SAMPLE_RATE_48000_HZ
+						&& sourceInfo.bitrateKbps() == mode.bitrateKbps,
+				"Source already matches the requested AC-3 profile " + mode + ": " + sourceInfo);
+	}
+
+	/**
+	 * Validates DTS core extraction from a DTS-HD HRA or DTS-HD Master Audio source. Regular DTS is already a core and
+	 * is not a valid downgrade target for the audio-convert workflow.
+	 *
+	 * @param sourceInfo probed source information
+	 * @throws IllegalArgumentException if the source is not DTS-HD HRA or DTS-HD Master Audio
+	 */
+	public static void validateDtsCoreExtraction(AudioInfo sourceInfo) {
+		illegalArg(
+				sourceInfo == null || (sourceInfo.streamTypeByte() != StreamCodingType.DTS_HD.getCodingTypeByte()
+						&& sourceInfo.streamTypeByte() != StreamCodingType.DTS_HD_MASTER_AUDIO.getCodingTypeByte()),
+				"DTS core extraction requires a readable DTS-HD HRA or DTS-HD Master Audio source: " + sourceInfo);
 	}
 
 	/**
@@ -159,7 +171,7 @@ public class AudioUtils {
 			return PROBE_FAILED;
 		}
 		try {
-			ret = avformat_find_stream_info(fmtCtx, (org.bytedeco.ffmpeg.avutil.AVDictionary) null);
+			ret = avformat_find_stream_info(fmtCtx, (AVDictionary) null);
 			if (ret < 0) {
 				log.debug("probeAudioInfo: avformat_find_stream_info failed for '{}': {}", audioPath, ret);
 				return PROBE_FAILED;
@@ -176,7 +188,7 @@ public class AudioUtils {
 					}
 
 					int codecId = stream.codecpar().codec_id();
-					int streamTypeByte = codecIdToStreamTypeByte(codecId);
+					int streamTypeByte = codecIdToStreamTypeByte(codecId, stream.codecpar().profile());
 					int channels = stream.codecpar().ch_layout().nb_channels();
 					int sampleRate = stream.codecpar().sample_rate();
 					long bitRate = stream.codecpar().bit_rate();
@@ -209,20 +221,113 @@ public class AudioUtils {
 	 *
 	 * @param sourcePath      readable Dolby TrueHD elementary-stream file
 	 * @param destinationPath destination for the raw {@code .ac3} elementary stream; must not exist
-	 * @throws IOException if the source is invalid, FFmpeg is unavailable or fails, or the output cannot be published
+	 * @throws IllegalArgumentException if the paths are unusable or the source is not readable Dolby TrueHD
+	 * @throws IllegalStateException    if FFmpeg is unavailable or produces an invalid output
+	 * @throws IOException              if process execution or file operations fail
 	 */
 	public static void downgradeTrueHdToAc3(Path sourcePath, Path destinationPath) throws IOException {
 		validatePaths(sourcePath, destinationPath);
 		AudioInfo sourceInfo = probeAudioInfo(sourcePath);
-		if (sourceInfo.streamTypeByte() != 0x83) {
-			throw new IOException("Source is not a readable Dolby TrueHD audio stream: '" + sourcePath + "'");
-		}
+		illegalArg(sourceInfo.streamTypeByte() != StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte(),
+				"Source is not a readable Dolby TrueHD audio stream: '" + sourcePath + "'");
 
+		downgradeTrueHdToAc3(sourcePath, destinationPath, sourceInfo, ffmpeg(), AudioUtils::probeAudioInfo);
+	}
+
+	private static String ffmpeg() {
 		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
-		if (ffmpeg == null) {
-			throw new IOException("Cannot convert TrueHD audio: ffmpeg executable was not found on PATH");
+		illegalState(ffmpeg == null, "Cannot find ffmpeg executable on PATH");
+		return ffmpeg;
+	}
+
+	private static void illegalArg(boolean condition, String message) {
+		if (condition)
+			throw new IllegalArgumentException(message);
+	}
+
+	private static void illegalState(boolean condition, String message) {
+		if (condition)
+			throw new IllegalStateException(message);
+	}
+
+	/**
+	 * Extracts the lossy DTS core from a DTS-HD elementary stream without re-encoding. An ordinary DTS stream is also
+	 * accepted and copied through the core filter. DTS-HD streams without a usable core cannot be converted.
+	 *
+	 * <p>
+	 * The destination must not already exist. Output is written to a temporary file beside the destination, probed for
+	 * a DTS core profile, and published only after FFmpeg exits successfully.
+	 *
+	 * @param sourcePath      readable DTS or DTS-HD elementary-stream file
+	 * @param destinationPath destination for the raw {@code .dts} elementary stream; must not exist
+	 * @throws IllegalArgumentException if the paths are unusable or the source is not a readable DTS stream
+	 * @throws IllegalStateException    if FFmpeg is unavailable or produces an invalid output
+	 * @throws IOException              if process execution or file operations fail
+	 */
+	public static void reduceToDTSCore(Path sourcePath, Path destinationPath) throws IOException {
+		validatePaths(sourcePath, destinationPath);
+		AudioInfo sourceInfo = probeAudioInfo(sourcePath);
+		illegalArg(sourceInfo.streamTypeByte() != StreamCodingType.DTS.getCodingTypeByte(),
+				"Source is not a readable DTS audio stream: '" + sourcePath + "'");
+		reduceToDTSCoreUsingProcessRunner(sourcePath, destinationPath, sourceInfo, ffmpeg(), ProcessUtils::run,
+				AudioUtils::isDtsCore);
+	}
+
+	static void reduceToDTSCoreUsingProcessRunner(Path sourcePath, Path destinationPath, AudioInfo sourceInfo,
+			String ffmpeg, ProcessUtils.ProcessRunner processRunner, DtsCoreProbe outputProbe) throws IOException {
+		validatePaths(sourcePath, destinationPath);
+		illegalArg(sourceInfo.streamTypeByte() != StreamCodingType.DTS.getCodingTypeByte(),
+				"Source is not a DTS audio stream: '" + sourcePath + "'");
+
+		Path temporary = Files.createTempFile(destinationPath.toAbsolutePath().getParent(), ".dts-core-", ".dts");
+		try {
+			List<String> command = buildDtsCoreCommand(ffmpeg, sourcePath, temporary);
+			processRunner.run(command, "ffmpeg", "extracting DTS core");
+			illegalState(!Files.isRegularFile(temporary) || Files.size(temporary) == 0,
+					"FFmpeg completed without producing a non-empty DTS core for '" + sourcePath + "'");
+			illegalState(!outputProbe.isDtsCore(temporary),
+					"FFmpeg output is not a readable DTS core stream: '" + temporary + "'");
+			Files.move(temporary, destinationPath);
+			log.debug("reduceToDTSCore: extracted '{}' to '{}'", sourcePath, destinationPath);
+		} finally {
+			Files.deleteIfExists(temporary);
 		}
-		downgradeTrueHdToAc3(sourcePath, destinationPath, sourceInfo, ffmpeg, AudioUtils::probeAudioInfo);
+	}
+
+	static List<String> buildDtsCoreCommand(String ffmpeg, Path sourcePath, Path destinationPath) {
+		return List.of(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", sourcePath.toString(),
+				"-map", "0:a:0", "-vn", "-c:a", "copy", "-bsf:a", "dca_core", "-f", "dts", destinationPath.toString());
+	}
+
+	@FunctionalInterface
+	interface DtsCoreProbe {
+		boolean isDtsCore(Path path);
+	}
+
+	private static boolean isDtsCore(Path path) {
+		AVFormatContext fmtCtx = new AVFormatContext(null);
+		if (avformat_open_input(fmtCtx, path.toString(), null, null) < 0) {
+			return false;
+		}
+		try {
+			if (avformat_find_stream_info(fmtCtx, (AVDictionary) null) < 0) {
+				return false;
+			}
+			for (int i = 0; i < fmtCtx.nb_streams(); i++) {
+				var codec = fmtCtx.streams(i).codecpar();
+				if (codec.codec_type() == AVMEDIA_TYPE_AUDIO) {
+					return codec.codec_id() == AV_CODEC_ID_DTS && codec.ch_layout().nb_channels() > 0
+							&& isDtsCoreProfile(codec.profile());
+				}
+			}
+			return false;
+		} finally {
+			avformat_close_input(fmtCtx);
+		}
+	}
+
+	static boolean isDtsCoreProfile(int profile) {
+		return profile == AV_PROFILE_DTS || profile == AV_PROFILE_DTS_ES || profile == AV_PROFILE_DTS_96_24;
 	}
 
 	/**
@@ -236,50 +341,35 @@ public class AudioUtils {
 	 * @param sourcePath      readable audio elementary-stream file
 	 * @param destinationPath destination for the raw {@code .ac3} elementary stream; must not exist
 	 * @param mode            requested AC-3 profile
-	 * @throws IOException if the source is invalid, FFmpeg is unavailable or fails, or the output cannot be published
+	 * @throws IllegalArgumentException if the paths are unusable or the source is not a readable audio stream
+	 * @throws IllegalStateException    if FFmpeg is unavailable or produces an invalid output
+	 * @throws IOException              if process execution or file operations fail
 	 */
 	public static void convertToAc3(Path sourcePath, Path destinationPath, Ac3ConversionMode mode) throws IOException {
 		validatePaths(sourcePath, destinationPath);
 		Objects.requireNonNull(mode, "mode");
 		AudioInfo sourceInfo = probeAudioInfo(sourcePath);
-		if (sourceInfo.channels() < 1) {
-			throw new IOException("Source is not a readable audio stream: '" + sourcePath + "'");
-		}
-
-		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
-		if (ffmpeg == null) {
-			throw new IOException("Cannot convert audio to AC-3: ffmpeg executable was not found on PATH");
-		}
-		convertToAc3UsingProcessRunner(sourcePath, destinationPath, mode, ffmpeg, ProcessUtils::run,
+		illegalArg(sourceInfo.channels() < 1, "Source is not a readable audio stream: '" + sourcePath + "'");
+		convertToAc3UsingProcessRunner(sourcePath, destinationPath, mode, ffmpeg(), ProcessUtils::run,
 				AudioUtils::probeAudioInfo);
 	}
 
 	static void convertToAc3UsingProcessRunner(Path sourcePath, Path destinationPath, Ac3ConversionMode mode,
 			String ffmpeg, ProcessUtils.ProcessRunner processRunner, AudioInfoProbe outputProbe) throws IOException {
 		validatePaths(sourcePath, destinationPath);
-		Objects.requireNonNull(mode, "mode");
-		if (ffmpeg == null || ffmpeg.isBlank()) {
-			throw new IOException("Cannot convert audio to AC-3: ffmpeg executable was not found on PATH");
-		}
-		Objects.requireNonNull(processRunner, "processRunner");
-		Objects.requireNonNull(outputProbe, "outputProbe");
 
 		Path parent = destinationPath.toAbsolutePath().getParent();
 		Path temporary = Files.createTempFile(parent, ".audio-to-ac3-", ".ac3");
 		try {
 			List<String> command = buildAc3ConversionCommand(ffmpeg, sourcePath, temporary, mode);
 			processRunner.run(command, "ffmpeg", "converting audio to AC-3");
-			if (!Files.isRegularFile(temporary) || Files.size(temporary) == 0) {
-				throw new IOException(
-						"FFmpeg completed without producing a non-empty AC-3 stream for '" + sourcePath + "'");
-			}
+			illegalState(!Files.isRegularFile(temporary) || Files.size(temporary) == 0,
+					"FFmpeg completed without producing a non-empty AC-3 stream for '" + sourcePath + "'");
 			AudioInfo outputInfo = outputProbe.probe(temporary);
-			if (outputInfo == null || outputInfo.streamTypeByte() != 0x81 || outputInfo.channels() != mode.channels
-					|| outputInfo.sampleRateHz() != SAMPLE_RATE_48000_HZ
-					|| outputInfo.bitrateKbps() != mode.bitrateKbps) {
-				throw new IOException(
-						"FFmpeg output does not match the requested AC-3 profile " + mode + ": '" + temporary + "'");
-			}
+			illegalState(outputInfo.streamTypeByte() != StreamCodingType.DOLBY_AC3.getCodingTypeByte()
+					|| outputInfo.channels() != mode.channels || outputInfo.sampleRateHz() != SAMPLE_RATE_48000_HZ
+					|| outputInfo.bitrateKbps() != mode.bitrateKbps,
+					"FFmpeg output does not match the requested AC-3 profile " + mode + ": '" + temporary + "'");
 			Files.move(temporary, destinationPath);
 			log.debug("convertToAc3: converted '{}' to '{}' using {}", sourcePath, destinationPath, mode);
 		} finally {
@@ -289,7 +379,6 @@ public class AudioUtils {
 
 	static List<String> buildAc3ConversionCommand(String ffmpeg, Path sourcePath, Path destinationPath,
 			Ac3ConversionMode mode) {
-		Objects.requireNonNull(mode, "mode");
 		List<String> command = new ArrayList<>();
 		command.add(ffmpeg);
 		command.addAll(List.of("-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", sourcePath.toString(),
@@ -313,29 +402,21 @@ public class AudioUtils {
 	static void downgradeTrueHdToAc3UsingProcessRunner(Path sourcePath, Path destinationPath, AudioInfo sourceInfo,
 			String ffmpeg, ProcessUtils.ProcessRunner processRunner, AudioInfoProbe outputProbe) throws IOException {
 		validatePaths(sourcePath, destinationPath);
-		if (sourceInfo == null || sourceInfo.streamTypeByte() != 0x83) {
-			throw new IOException("Source is not a Dolby TrueHD audio stream: '" + sourcePath + "'");
-		}
-		if (ffmpeg == null || ffmpeg.isBlank()) {
-			throw new IOException("Cannot convert TrueHD audio: ffmpeg executable was not found on PATH");
-		}
-		Objects.requireNonNull(processRunner, "processRunner");
-		Objects.requireNonNull(outputProbe, "outputProbe");
+		illegalArg(sourceInfo.streamTypeByte() != StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte(),
+				"Source is not a Dolby TrueHD audio stream: '" + sourcePath + "'");
 
 		Path parent = destinationPath.toAbsolutePath().getParent();
 		Path temporary = Files.createTempFile(parent, ".truehd-to-ac3-", ".ac3");
 		try {
 			List<String> command = buildTrueHdToAc3Command(ffmpeg, sourcePath, temporary);
 			processRunner.run(command, "ffmpeg", "converting TrueHD audio");
-			if (!Files.isRegularFile(temporary) || Files.size(temporary) == 0) {
-				throw new IOException(
-						"FFmpeg completed without producing a non-empty AC-3 stream for '" + sourcePath + "'");
-			}
+			illegalState(!Files.isRegularFile(temporary) || Files.size(temporary) == 0,
+					"FFmpeg completed without producing a non-empty AC-3 stream for '" + sourcePath + "'");
 			AudioInfo outputInfo = outputProbe.probe(temporary);
-			if (outputInfo == null || outputInfo.streamTypeByte() != 0x81 || outputInfo.channels() != 6
-					|| outputInfo.sampleRateHz() != SAMPLE_RATE_48000_HZ) {
-				throw new IOException("FFmpeg output is not a 48 kHz, six-channel AC-3 stream: '" + temporary + "'");
-			}
+			illegalState(
+					outputInfo.streamTypeByte() != StreamCodingType.DOLBY_AC3.getCodingTypeByte()
+							|| outputInfo.channels() != 6 || outputInfo.sampleRateHz() != SAMPLE_RATE_48000_HZ,
+					"FFmpeg output is not a 48 kHz, six-channel AC-3 stream: '" + temporary + "'");
 			Files.move(temporary, destinationPath);
 			log.debug("downgradeTrueHdToAc3: converted '{}' to '{}'", sourcePath, destinationPath);
 		} finally {
@@ -352,25 +433,18 @@ public class AudioUtils {
 		return List.copyOf(command);
 	}
 
-	private static void validatePaths(Path sourcePath, Path destinationPath) throws IOException {
-		if (sourcePath == null || destinationPath == null) {
-			throw new IllegalArgumentException("Source and destination paths must not be null");
-		}
+	private static void validatePaths(Path sourcePath, Path destinationPath) {
+		illegalArg(sourcePath == null || destinationPath == null, "Source and destination paths must not be null");
 		Path source = sourcePath.toAbsolutePath().normalize();
 		Path destination = destinationPath.toAbsolutePath().normalize();
-		if (source.equals(destination)) {
-			throw new IllegalArgumentException("Source and destination paths must be different");
-		}
-		if (!Files.isRegularFile(source) || !Files.isReadable(source)) {
-			throw new IOException("Source file does not exist or is not readable: '" + sourcePath + "'");
-		}
-		if (Files.exists(destination)) {
-			throw new IOException("Destination already exists; refusing to overwrite: '" + destinationPath + "'");
-		}
+		illegalArg(source.equals(destination), "Source and destination paths must be different");
+		illegalArg(!Files.isRegularFile(source) || !Files.isReadable(source),
+				"Source file does not exist or is not readable: '" + sourcePath + "'");
+		illegalArg(Files.exists(destination),
+				"Destination already exists; refusing to overwrite: '" + destinationPath + "'");
 		Path parent = destination.getParent();
-		if (parent == null || !Files.isDirectory(parent) || !Files.isWritable(parent)) {
-			throw new IOException("Destination parent directory does not exist or is not writable: '" + parent + "'");
-		}
+		illegalArg(parent == null || !Files.isDirectory(parent) || !Files.isWritable(parent),
+				"Destination parent directory does not exist or is not writable: '" + parent + "'");
 	}
 
 	/**
@@ -381,19 +455,22 @@ public class AudioUtils {
 	 * @param sourceEs           path to the source audio elementary-stream file
 	 * @param destEs             path to write the trimmed elementary-stream file to
 	 * @param maxDurationSeconds maximum duration to keep, in seconds; must be {@code > 0}
-	 * @throws IOException if the source cannot be opened/demuxed or the destination cannot be written
+	 * @throws IllegalArgumentException if paths are null/equal, the duration is not positive, or the source has no
+	 *                                  audio
+	 * @throws IOException              if the source cannot be read or the destination cannot be written
 	 */
 	public static void trimToDuration(Path sourceEs, Path destEs, double maxDurationSeconds) throws IOException {
+		illegalArg(sourceEs == null || destEs == null, "Source and destination paths must not be null");
+		illegalArg(sourceEs.toAbsolutePath().normalize().equals(destEs.toAbsolutePath().normalize()),
+				"Source and destination paths must be different");
+		illegalArg(!Double.isFinite(maxDurationSeconds) || maxDurationSeconds <= 0,
+				"Maximum duration must be finite and greater than zero: " + maxDurationSeconds);
 		AVFormatContext fmtCtx = new AVFormatContext(null);
 		int ret = avformat_open_input(fmtCtx, sourceEs.toString(), null, null);
-		if (ret < 0) {
-			throw new IOException("avformat_open_input failed for '" + sourceEs + "': " + ret);
-		}
+		illegalArg(ret < 0, "Cannot read audio input '" + sourceEs + "': " + ret);
 		try {
-			ret = avformat_find_stream_info(fmtCtx, (org.bytedeco.ffmpeg.avutil.AVDictionary) null);
-			if (ret < 0) {
-				throw new IOException("avformat_find_stream_info failed for '" + sourceEs + "': " + ret);
-			}
+			ret = avformat_find_stream_info(fmtCtx, (AVDictionary) null);
+			illegalArg(ret < 0, "Cannot read audio stream information from '" + sourceEs + "': " + ret);
 
 			int audioStreamIndex = -1;
 			for (int i = 0; i < fmtCtx.nb_streams(); i++) {
@@ -402,9 +479,7 @@ public class AudioUtils {
 					break;
 				}
 			}
-			if (audioStreamIndex < 0) {
-				throw new IOException("No audio stream found in '" + sourceEs + "'");
-			}
+			illegalArg(audioStreamIndex < 0, "No audio stream found in '" + sourceEs + "'");
 
 			AVStream stream = fmtCtx.streams(audioStreamIndex);
 			double timeBase = av_q2d(stream.time_base());
@@ -443,25 +518,24 @@ public class AudioUtils {
 	 * @return the stream_type byte, or {@code 0} if the codec is not mapped
 	 */
 	static int codecIdToStreamTypeByte(int codecId) {
-		if (codecId == AV_CODEC_ID_AC3) {
-			return 0x81; // Dolby Digital AC-3
-		}
-		if (codecId == AV_CODEC_ID_EAC3) {
-			return 0x84; // Dolby Digital Plus / AC-3+
-		}
-		if (codecId == AV_CODEC_ID_TRUEHD) {
-			return 0x83; // Dolby TrueHD
-		}
-		if (codecId == AV_CODEC_ID_DTS) {
-			return 0x82; // DTS (including DTS-HD — no profile-level distinction here)
-		}
-		if (codecId == AV_CODEC_ID_PCM_BLURAY || codecId == AV_CODEC_ID_PCM_S16BE || codecId == AV_CODEC_ID_PCM_S24BE) {
-			return 0x80; // LPCM
-		}
-		if (codecId == AV_CODEC_ID_MP2) {
-			return 0x04; // MPEG-2 Audio Layer II
-		}
-		return 0;
+		return codecIdToStreamTypeByte(codecId, 0);
+	}
+
+	static int codecIdToStreamTypeByte(int codecId, int profile) {
+		return switch (codecId) {
+		case AV_CODEC_ID_AC3 -> StreamCodingType.DOLBY_AC3.getCodingTypeByte();
+		case AV_CODEC_ID_EAC3 -> StreamCodingType.DOLBY_AC3_PLUS.getCodingTypeByte();
+		case AV_CODEC_ID_TRUEHD -> StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte();
+		case AV_CODEC_ID_DTS -> switch (profile) {
+		case AV_PROFILE_DTS_HD_HRA -> StreamCodingType.DTS_HD.getCodingTypeByte();
+		case AV_PROFILE_DTS_HD_MA -> StreamCodingType.DTS_HD_MASTER_AUDIO.getCodingTypeByte();
+		default -> StreamCodingType.DTS.getCodingTypeByte();
+		};
+		case AV_CODEC_ID_PCM_BLURAY, AV_CODEC_ID_PCM_S16BE, AV_CODEC_ID_PCM_S24BE ->
+			StreamCodingType.LPCM.getCodingTypeByte();
+		case AV_CODEC_ID_MP2 -> 0x04; // MPEG-2 Audio Layer II
+		default -> 0;
+		};
 	}
 
 }

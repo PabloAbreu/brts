@@ -574,7 +574,8 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 
 	static String meta(M2tsDescriptor descriptor, List<Path> inputs, Map<Integer, StreamTiming> timings,
 			long videoOrigin, boolean pcrOnVideo) throws IOException {
-		boolean hevc = descriptor.getStreams().stream().anyMatch(s -> s.getStreamTypeByte() == 0x24);
+		boolean hevc = descriptor.getStreams().stream()
+				.anyMatch(s -> StreamCodingType.H265_HEVC.matches(s.getStreamTypeByte()));
 		StringBuilder result = new StringBuilder("MUXOPT ");
 		result.append(pcrOnVideo ? "--pcr-on-video-pid " : "--no-pcr-on-video-pid ");
 		result.append(hevc ? "--blu-ray-v3 " : "--blu-ray ");
@@ -584,21 +585,24 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			var stream = descriptor.getStreams().get(i);
 			String path = inputs.get(i).toString();
 			require(!path.contains("\"") && !path.contains("\n") && !path.contains("\r"), "Unsafe tsMuxeR meta path");
-			String codec = switch (stream.getStreamTypeByte()) {
-			case 0x1b -> "V_MPEG4/ISO/AVC";
-			case 0x24 -> "V_MPEGH/ISO/HEVC";
-			case 0x81, 0x84 -> "A_AC3";
-			case 0x82, 0x85, 0x86, 0x87 -> "A_DTS";
-			case 0x83 -> "A_AC3";
-			case 0x90 -> "S_HDMV/PGS";
+			StreamCodingType codingType = StreamCodingType.fromByte(stream.getStreamTypeByte(), false);
+			if (codingType == null)
+				throw new IOException("Unsupported preservation codec");
+			String codec = switch (codingType) {
+			case H264_AVC -> "V_MPEG4/ISO/AVC";
+			case H265_HEVC -> "V_MPEGH/ISO/HEVC";
+			case DOLBY_AC3, DOLBY_AC3_PLUS, DOLBY_TRUEHD -> "A_AC3";
+			case DTS, DTS_HD, DTS_HD_MASTER_AUDIO, DTS_EXPRESS -> "A_DTS";
+			case PRESENTATION_GRAPHICS -> "S_HDMV/PGS";
 			default -> throw new IOException("Unsupported preservation codec");
 			};
 			String language = stream.getLanguage() == null ? "und" : stream.getLanguage();
 			require(language.matches("[a-zA-Z]{3}"), "Invalid stream language");
 			result.append(codec).append(", \"").append(path).append("\", lang=").append(language);
-			if (stream.getStreamTypeByte() == 0x1b || stream.getStreamTypeByte() == 0x24)
+			if (StreamCodingType.H264_AVC.matches(stream.getStreamTypeByte())
+					|| StreamCodingType.H265_HEVC.matches(stream.getStreamTypeByte()))
 				result.append(", fps=").append(stream.getFrameRateFps());
-			else if (stream.getStreamTypeByte() != 0x90) {
+			else if (!StreamCodingType.PRESENTATION_GRAPHICS.matches(stream.getStreamTypeByte())) {
 				// tsMuxeR docs/USAGE.md specifies signed millisecond audio timeshift. Restore only
 				// the <1 ms remainder after mux, and reject versions that ignore/reinterpret this option.
 				long delay = Math.subtractExact(timings.get(stream.getPid()).firstPts90k(), videoOrigin);

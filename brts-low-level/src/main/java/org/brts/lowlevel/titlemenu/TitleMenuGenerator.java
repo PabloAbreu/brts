@@ -102,8 +102,8 @@ import lombok.extern.slf4j.Slf4j;
  */
 @Slf4j
 public class TitleMenuGenerator {
-	/** Standard Blu-ray IGS stream type byte (0x91). */
-	private static final int IGS_STREAM_TYPE = 0x91;
+	/** Standard Blu-ray IGS stream type byte. */
+	private static final int IGS_STREAM_TYPE = StreamCodingType.INTERACTIVE_GRAPHICS.getCodingTypeByte();
 
 	/** Standard Blu-ray IGS PID. */
 	private static final int IGS_PID = 0x1400;

@@ -51,6 +51,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
+import org.brts.common.model.StreamCodingType;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
 import org.bytedeco.ffmpeg.avutil.AVDictionary;
 
@@ -74,6 +75,7 @@ final class PreservationVideoGeometry {
 	 * rejects multiple SPS IDs instead of guessing activation.
 	 */
 	static void validateStableSequence(Path elementary, int streamType) throws IOException {
+		boolean avc = StreamCodingType.H264_AVC.matches(streamType);
 		Map<Integer, byte[]> headers = new HashMap<>();
 		ByteArrayOutputStream header = null;
 		int type = -1;
@@ -87,14 +89,13 @@ final class PreservationVideoGeometry {
 			while ((value = input.read()) >= 0) {
 				if (needHeader) {
 					if (nalHeaderBytesRemaining == nalHeaderBytesExpected) {
-						type = streamType == 0x1b ? value & 31 : (value >>> 1) & 63;
-						require((value & 0x80) == 0 && (streamType != 0x1b || value != 0),
-								"Invalid Annex B NAL header");
-						require(streamType != 0x1b || type != 13 && type != 14 && type != 15 && type != 20,
+						type = avc ? value & 31 : (value >>> 1) & 63;
+						require((value & 0x80) == 0 && (!avc || value != 0), "Invalid Annex B NAL header");
+						require(!avc || type != 13 && type != 14 && type != 15 && type != 20,
 								"AVC extension/multiview sequence signaling is unsupported");
-						if (streamType == 0x1b ? type == 7 : type == 32 || type == 33)
+						if (avc ? type == 7 : type == 32 || type == 33)
 							header = new ByteArrayOutputStream();
-					} else if (streamType != 0x1b) {
+					} else if (!avc) {
 						require((value & 7) != 0, "Invalid Annex B NAL header");
 					}
 					if (header != null) {
@@ -117,7 +118,7 @@ final class PreservationVideoGeometry {
 					zeros = 0;
 					start = true;
 					needHeader = true;
-					nalHeaderBytesExpected = streamType == 0x1b ? 1 : 2;
+					nalHeaderBytesExpected = avc ? 1 : 2;
 					nalHeaderBytesRemaining = nalHeaderBytesExpected;
 					continue;
 				}
@@ -136,8 +137,8 @@ final class PreservationVideoGeometry {
 			if (header != null)
 				remember(headers, type, header.toByteArray());
 		}
-		require(!needHeader && headers.containsKey(streamType == 0x1b ? 7 : 33)
-				&& (streamType == 0x1b || headers.containsKey(32)), "Missing/truncated video sequence headers");
+		require(!needHeader && headers.containsKey(avc ? 7 : 33) && (avc || headers.containsKey(32)),
+				"Missing/truncated video sequence headers");
 	}
 
 	private static void remember(Map<Integer, byte[]> headers, int type, byte[] bytes) throws IOException {
@@ -147,6 +148,7 @@ final class PreservationVideoGeometry {
 	}
 
 	static Geometry read(Path path, int pid, int streamType) throws IOException {
+		boolean avc = StreamCodingType.H264_AVC.matches(streamType);
 		AVFormatContext context = avformat_alloc_context();
 		AVDictionary options = new AVDictionary(null);
 		try {
@@ -154,7 +156,7 @@ final class PreservationVideoGeometry {
 			context.probesize(16L * 1024 * 1024).max_analyze_duration(2_000_000).max_probe_packets(256)
 					.fps_probe_size(0).max_streams(64);
 			require(av_dict_set(options, "protocol_whitelist", "file", 0) >= 0
-					&& av_dict_set(options, "codec_whitelist", streamType == 0x1b ? "h264" : "hevc", 0) >= 0,
+					&& av_dict_set(options, "codec_whitelist", avc ? "h264" : "hevc", 0) >= 0,
 					"Cannot restrict geometry probe");
 			require(avformat_open_input(context, path.toString(), av_find_input_format("mpegts"), options) >= 0,
 					"Cannot open M2TS for geometry validation: " + path);
@@ -164,7 +166,7 @@ final class PreservationVideoGeometry {
 				if (stream.id() != pid)
 					continue;
 				var p = stream.codecpar();
-				require(p.codec_id() == (streamType == 0x1b ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC),
+				require(p.codec_id() == (avc ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC),
 						"Video elementary codec disagrees with PMT");
 				require(p.width() > 0 && p.height() > 0, "Exact video dimensions cannot be established");
 				var sar = p.sample_aspect_ratio();

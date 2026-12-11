@@ -62,7 +62,7 @@ class CliMetadataParserTest {
 				.allSatisfy(option -> assertThat(option.required()).isTrue());
 		assertThat(convertAudio.options()).filteredOn(option -> option.name().equals("--mode")).singleElement()
 				.satisfies(option -> assertThat(option.enumValues()).containsExactly("AC3_640_KBPS_5_1",
-						"AC3_192_KBPS_STEREO"));
+						"AC3_192_KBPS_STEREO", "DTS"));
 
 		CommandMetadata convertVideo = metadata.levels().stream().flatMap(level -> level.commands().stream())
 				.filter(command -> command.path().equals("low video-convert")).findFirst().orElseThrow();

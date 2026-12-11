@@ -31,6 +31,7 @@ import java.util.function.Function;
 
 import org.brts.cli.BaseOptions;
 import org.brts.cli.FeatureRunner;
+import org.brts.common.model.StreamCodingType;
 import org.brts.common.utils.AudioUtils;
 import org.brts.common.utils.AudioUtils.Ac3ConversionMode;
 import org.brts.common.utils.AudioUtils.AudioInfo;
@@ -38,25 +39,37 @@ import org.kohsuke.args4j.Option;
 
 /** CLI entry point for elementary-audio conversion, without extraction, retiming or muxing. */
 public class AudioConvertCli {
+	/** Supported conversion targets. DTS extracts the core only from DTS-HD HRA or DTS-HD MA sources. */
+	public enum ConversionMode {
+		AC3_640_KBPS_5_1, AC3_192_KBPS_STEREO, DTS;
 
-	/** Required input, destination and AC-3 profile. */
+		private Ac3ConversionMode ac3Mode() {
+			return switch (this) {
+			case AC3_640_KBPS_5_1 -> Ac3ConversionMode.AC3_640_KBPS_5_1;
+			case AC3_192_KBPS_STEREO -> Ac3ConversionMode.AC3_192_KBPS_STEREO;
+			case DTS -> throw new IllegalStateException("DTS is not an AC-3 conversion mode");
+			};
+		}
+	}
+
+	/** Required input, destination and conversion target. */
 	public static class ConvertOptions extends BaseOptions {
 		/** Probeable audio elementary stream, not headerless PCM. */
 		@Option(name = "--input", required = true, metaVar = "FILE", usage = "Input audio elementary-stream file (not headerless PCM)")
 		File input;
 
 		/** Destination must not already exist. */
-		@Option(name = "--output", required = true, metaVar = "FILE", usage = "Output raw AC-3 elementary stream; existing files are never overwritten")
+		@Option(name = "--output", required = true, metaVar = "FILE", usage = "Output raw elementary stream; existing files are never overwritten")
 		File output;
 
-		/** Both profiles use 48 kHz; channel expansion and exact source/profile matches are rejected. */
-		@Option(name = "--mode", required = true, metaVar = "MODE", usage = "AC3_640_KBPS_5_1 or AC3_192_KBPS_STEREO (48 kHz); no upmix or already-matching profiles")
-		Ac3ConversionMode mode;
+		/** AC-3 profiles use 48 kHz; DTS extracts a core only from DTS-HD HRA/MA. */
+		@Option(name = "--mode", required = true, metaVar = "MODE", usage = "AC3_640_KBPS_5_1, AC3_192_KBPS_STEREO (48 kHz), or DTS (DTS-HD core extraction only)")
+		ConversionMode mode;
 	}
 
 	@FunctionalInterface
 	interface Conversion {
-		void convert(Path input, Path output, Ac3ConversionMode mode) throws IOException;
+		void convert(Path input, Path output, ConversionMode mode) throws IOException;
 	}
 
 	@FunctionalInterface
@@ -64,20 +77,30 @@ public class AudioConvertCli {
 		void convert(Path input, Path output) throws IOException;
 	}
 
-	/** Converts one elementary-audio file using FFmpeg; TrueHD surround uses the dedicated downgrade helper. */
+	@FunctionalInterface
+	interface DtsConversion {
+		void convert(Path input, Path output) throws IOException;
+	}
+
+	/** Converts audio using FFmpeg, with dedicated TrueHD-to-AC-3 and DTS-HD core extraction paths. */
 	public static class Convert extends FeatureRunner<ConvertOptions> {
 		private final Function<Path, AudioInfo> probe;
 		private final Conversion conversion;
 		private final TrueHdConversion trueHdConversion;
+		private final DtsConversion dtsConversion;
 
 		public Convert() {
-			this(AudioUtils::probeAudioInfo, AudioUtils::convertToAc3, AudioUtils::downgradeTrueHdToAc3);
+			this(AudioUtils::probeAudioInfo,
+					(input, output, mode) -> AudioUtils.convertToAc3(input, output, mode.ac3Mode()),
+					AudioUtils::downgradeTrueHdToAc3, AudioUtils::reduceToDTSCore);
 		}
 
-		Convert(Function<Path, AudioInfo> probe, Conversion conversion, TrueHdConversion trueHdConversion) {
+		Convert(Function<Path, AudioInfo> probe, Conversion conversion, TrueHdConversion trueHdConversion,
+				DtsConversion dtsConversion) {
 			this.probe = Objects.requireNonNull(probe);
 			this.conversion = Objects.requireNonNull(conversion);
 			this.trueHdConversion = Objects.requireNonNull(trueHdConversion);
+			this.dtsConversion = Objects.requireNonNull(dtsConversion);
 		}
 
 		@Override
@@ -87,7 +110,7 @@ public class AudioConvertCli {
 
 		@Override
 		public String getDescription() {
-			return "Convert elementary audio to 48 kHz AC-3 (640 kbps 5.1 or 192 kbps stereo), without upmixing";
+			return "Convert elementary audio to AC-3 or extract a DTS-HD core";
 		}
 
 		@Override
@@ -96,11 +119,18 @@ public class AudioConvertCli {
 			Path output = opts.output.toPath();
 			AudioInfo sourceInfo = probe.apply(input);
 			try {
-				AudioUtils.validateAc3Conversion(sourceInfo, opts.mode);
+				if (opts.mode == ConversionMode.DTS) {
+					AudioUtils.validateDtsCoreExtraction(sourceInfo);
+				} else {
+					AudioUtils.validateAc3Conversion(sourceInfo, opts.mode.ac3Mode());
+				}
 			} catch (IllegalArgumentException e) {
 				throw new IllegalArgumentException("Cannot convert audio '" + input + "': " + e.getMessage(), e);
 			}
-			if (sourceInfo.streamTypeByte() == 0x83 && opts.mode == Ac3ConversionMode.AC3_640_KBPS_5_1) {
+			if (opts.mode == ConversionMode.DTS) {
+				dtsConversion.convert(input, output);
+			} else if (sourceInfo.streamTypeByte() == StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte()
+					&& opts.mode == ConversionMode.AC3_640_KBPS_5_1) {
 				trueHdConversion.convert(input, output);
 			} else {
 				conversion.convert(input, output, opts.mode);
