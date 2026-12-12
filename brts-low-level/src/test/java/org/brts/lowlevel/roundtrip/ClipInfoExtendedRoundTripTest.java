@@ -39,6 +39,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -383,7 +384,7 @@ class ClipInfoExtendedRoundTripTest {
 	private ClipInfo build(StreamCodingType videoCodec, int vFormat, int vFrameRate, int vAspect,
 			StreamCodingType audioCodec, Integer aCh, Integer aSr, String aLang) {
 		ClipInfo ci = baseClip();
-		List<ClipStream> streams = new java.util.ArrayList<>();
+		List<ClipStream> streams = new ArrayList<>();
 		streams.add(videoStreamWith(videoCodec, vFormat, vFrameRate, vAspect));
 		if (audioCodec != null)
 			streams.add(audioStreamOf(audioCodec, 0x1100, aCh, aSr, aLang));

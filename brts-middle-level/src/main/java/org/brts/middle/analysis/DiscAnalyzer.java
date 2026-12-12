@@ -693,7 +693,7 @@ public class DiscAnalyzer {
 						.append(parsed.computeOp1RegisterIndex())
 						.append("] (runtime value; not statically resolved)</li>");
 			} else if (parsed.getOperand1() >= 0 && parsed.getOperand1() <= 99999) {
-				String name = String.format(java.util.Locale.ROOT, "%05d", parsed.getOperand1());
+				String name = String.format(Locale.ROOT, "%05d", parsed.getOperand1());
 				appendLinkOrText(html, file, report.known().get("playlist:" + name), "Play playlist " + name, report);
 			} else
 				html.append("<li>Invalid literal playlist number.</li>");

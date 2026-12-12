@@ -40,6 +40,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -223,7 +224,7 @@ class DiscShrinkAtcIntegrationTest {
 		Path source = temp.resolve("source");
 		for (String dir : List.of("BDMV/STREAM", "BDMV/CLIPINF", "BDMV/PLAYLIST", "BDMV/BACKUP/PLAYLIST"))
 			Files.createDirectories(source.resolve(dir));
-		Set<String> ids = new java.util.HashSet<>();
+		Set<String> ids = new HashSet<>();
 		for (String name : List.of("00800", "01661")) {
 			Path playlist = source.resolve("BDMV/PLAYLIST/" + name + ".mpls");
 			Files.copy(samplePlaylistDir.resolve(name + ".mpls"), playlist);

@@ -39,6 +39,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -85,9 +86,9 @@ public final class DiscShrinkOrchestrator {
 
 	DiscShrinkOrchestrator(WholeM2tsConverter.BatchExecutor batchExecutor, M2tsShrinkCache.Discovery discovery,
 			MetadataPublisher publisher) {
-		this.batchExecutor = java.util.Objects.requireNonNull(batchExecutor);
-		this.discovery = java.util.Objects.requireNonNull(discovery);
-		this.publisher = java.util.Objects.requireNonNull(publisher);
+		this.batchExecutor = Objects.requireNonNull(batchExecutor);
+		this.discovery = Objects.requireNonNull(discovery);
+		this.publisher = Objects.requireNonNull(publisher);
 	}
 
 	public Result shrink(Path input, Path output, DiscShrinkDescriptor descriptor, long targetBytes, Engine engine)

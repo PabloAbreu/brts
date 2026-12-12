@@ -32,6 +32,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -341,8 +342,7 @@ class AudioUtilsTest {
 		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
 		assumeTrue(ffmpeg != null, "ffmpeg is required");
 		Process encoderList = new ProcessBuilder(ffmpeg, "-hide_banner", "-encoders").redirectErrorStream(true).start();
-		String encoders = new String(encoderList.getInputStream().readAllBytes(),
-				java.nio.charset.StandardCharsets.UTF_8);
+		String encoders = new String(encoderList.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
 		assumeTrue(encoderList.waitFor() == 0 && encoders.contains(" dca "), "FFmpeg DTS encoder is required");
 		Path source = tempDir.resolve("source.dts");
 		Path destination = tempDir.resolve("core.dts");
@@ -380,7 +380,7 @@ class AudioUtilsTest {
 
 		private FakeProcess(int exitCode, String output) {
 			this.exitCode = exitCode;
-			this.output = new ByteArrayInputStream(output.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+			this.output = new ByteArrayInputStream(output.getBytes(StandardCharsets.UTF_8));
 		}
 
 		@Override

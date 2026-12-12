@@ -29,6 +29,7 @@ import org.brts.common.m2ts.PesTimestampParser;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.model.StreamCodingType;
+import org.brts.lowlevel.igs.IgsParser;
 import org.brts.lowlevel.igs.model.IgsRawSegment;
 
 import java.io.ByteArrayOutputStream;
@@ -128,7 +129,7 @@ public class PgsM2tsExtractor {
 	 * @return ordered list of raw segments with PTS resolved
 	 */
 	public static List<IgsRawSegment> parseSegments(byte[] data, List<PtsBoundary> boundaries) {
-		List<IgsRawSegment> segments = org.brts.lowlevel.igs.IgsParser.parseSegments(data);
+		List<IgsRawSegment> segments = IgsParser.parseSegments(data);
 
 		// Re-walk the same byte layout to recover each segment's starting offset and attribute PTS.
 		int pos = 0;

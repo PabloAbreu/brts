@@ -24,6 +24,7 @@
 package org.brts.lowlevel.clpi;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -159,7 +160,7 @@ public class M2tsClpiRegenBuilder {
 		if (videoStream == null || timing == null)
 			return null;
 		Path source = Path.of(timing.sourcePath()).toRealPath();
-		if (!path.toRealPath().equals(source) || timing.sourceSize() != java.nio.file.Files.size(source))
+		if (!path.toRealPath().equals(source) || timing.sourceSize() != Files.size(source))
 			throw new IOException("Precomputed EP scan does not identify CLPI input: " + path);
 		var stream = timing.streams().stream().filter(candidate -> candidate.pid() == videoStream.getPid()).findFirst()
 				.orElse(null);

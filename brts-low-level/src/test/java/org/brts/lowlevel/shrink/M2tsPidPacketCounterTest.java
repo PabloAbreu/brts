@@ -26,6 +26,7 @@ package org.brts.lowlevel.shrink;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -53,13 +54,13 @@ class M2tsPidPacketCounterTest {
 	void rejectsMisalignedOrUnsynchronizedFiles() throws Exception {
 		Path source = tempDir.resolve("bad.m2ts");
 		Files.write(source, new byte[191]);
-		assertThatThrownBy(() -> new M2tsPidPacketCounter().count(source)).isInstanceOf(java.io.IOException.class)
+		assertThatThrownBy(() -> new M2tsPidPacketCounter().count(source)).isInstanceOf(IOException.class)
 				.hasMessageContaining("aligned");
 
 		byte[] packet = packets(0x1011);
 		packet[4] = 0;
 		Files.write(source, packet);
-		assertThatThrownBy(() -> new M2tsPidPacketCounter().count(source)).isInstanceOf(java.io.IOException.class)
+		assertThatThrownBy(() -> new M2tsPidPacketCounter().count(source)).isInstanceOf(IOException.class)
 				.hasMessageContaining("sync byte");
 	}
 

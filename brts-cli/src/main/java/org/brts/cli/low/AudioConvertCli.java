@@ -25,6 +25,7 @@ package org.brts.cli.low;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -172,9 +173,8 @@ public class AudioConvertCli {
 					throw new IOException("Converted audio output does not match " + opts.mode + ": " + outputInfo);
 				Path temporaryMetadata = Files.createTempFile(metadataPath.getParent(), ".audio-metadata-", ".json");
 				try {
-					try (var writer = Files.newBufferedWriter(temporaryMetadata,
-							java.nio.charset.StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING,
-							StandardOpenOption.WRITE)) {
+					try (var writer = Files.newBufferedWriter(temporaryMetadata, StandardCharsets.UTF_8,
+							StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
 						JsonMapperFactory.get().writeValue(writer, outputInfo);
 					}
 					Files.move(temporaryMetadata, metadataPath, StandardCopyOption.ATOMIC_MOVE);

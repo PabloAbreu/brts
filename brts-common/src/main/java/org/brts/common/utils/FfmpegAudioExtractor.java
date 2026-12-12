@@ -39,6 +39,7 @@ import java.util.Map;
 import org.bytedeco.ffmpeg.avcodec.AVPacket;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
 import org.bytedeco.ffmpeg.avformat.AVStream;
+import org.bytedeco.ffmpeg.avutil.AVDictionary;
 import org.bytedeco.ffmpeg.avutil.AVDictionaryEntry;
 
 import lombok.extern.slf4j.Slf4j;
@@ -95,7 +96,7 @@ public class FfmpegAudioExtractor {
 		}
 
 		try {
-			ret = avformat_find_stream_info(fmtCtx, (org.bytedeco.ffmpeg.avutil.AVDictionary) null);
+			ret = avformat_find_stream_info(fmtCtx, (AVDictionary) null);
 			if (ret < 0) {
 				throw new IOException("avformat_find_stream_info failed for '" + sourceVideo + "': " + ret);
 			}

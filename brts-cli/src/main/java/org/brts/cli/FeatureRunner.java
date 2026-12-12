@@ -27,6 +27,7 @@ import java.io.File;
 import java.io.PrintStream;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.util.Arrays;
 
 import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.validation.DescriptorValidationException;
@@ -145,7 +146,7 @@ public abstract class FeatureRunner<O extends BaseOptions> {
 	public void run(String[] args) throws Exception {
 
 		boolean noExitOnFailure = isExitOnFailureSuppressed(args);
-		if (hasArgument(args, "--help") && java.util.Arrays.stream(args).allMatch(arg -> "--help".equals(arg)
+		if (hasArgument(args, "--help") && Arrays.stream(args).allMatch(arg -> "--help".equals(arg)
 				|| BaseOptions.OPTION_NO_BANNER.equals(arg) || BaseOptions.OPTION_NO_EXIT_ON_FAILURE.equals(arg))) {
 			printUsage(System.err);
 			return;

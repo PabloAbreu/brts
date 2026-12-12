@@ -25,6 +25,7 @@ package org.brts.cli.high;
 
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -34,6 +35,7 @@ import org.brts.cli.BaseOptions;
 import org.brts.cli.FeatureRunner;
 import org.brts.cli.JsonInputOption;
 import org.brts.cli.LevelDispatcher;
+import org.brts.cli.low.BatchRunCli;
 import org.brts.cli.OrchestratorOptions;
 import org.brts.common.mkv.MkvSourceMediaParser;
 import org.brts.common.utils.BrtsFileConfig;
@@ -188,11 +190,11 @@ public class HighLevelCli {
 							BrtsFileConfig.getInstance().propertyOrDefault("brts.video.converter.engine", "ffmpeg"));
 			DiscShrinkOrchestrator orchestrator = new DiscShrinkOrchestrator(descriptor -> {
 				try {
-					new org.brts.cli.low.BatchRunCli.Run().runDescriptor(descriptor, false);
-				} catch (java.io.IOException e) {
+					new BatchRunCli.Run().runDescriptor(descriptor, false);
+				} catch (IOException e) {
 					throw e;
 				} catch (Exception e) {
-					throw new java.io.IOException("Disc-shrink conversion batch failed: " + descriptor, e);
+					throw new IOException("Disc-shrink conversion batch failed: " + descriptor, e);
 				}
 			});
 			var result = orchestrator.shrink(opts.input, opts.output,

@@ -24,8 +24,11 @@
 package org.brts.lowlevel.shrink;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+
+import org.brts.common.model.StreamCodingType;
 
 import lombok.Data;
 import lombok.Getter;
@@ -43,7 +46,7 @@ public class M2tsShrinkConfig {
 	private List<Integer> subtitlePids;
 
 	/** Explicit conversion target for each retained audio PID; omitted PIDs are copied unchanged. */
-	private Map<Integer, AudioDownconversion> audioDownconversions = new java.util.LinkedHashMap<>();
+	private Map<Integer, AudioDownconversion> audioDownconversions = new LinkedHashMap<>();
 
 	/**
 	 * Audio transformations represented in plans. DTS-HD core mode means removing the HD extension while retaining the
@@ -97,8 +100,8 @@ public class M2tsShrinkConfig {
 
 	private static void validateDownconversion(M2tsShrinkInventory.Track track, int pid, AudioDownconversion mode) {
 		if (mode == AudioDownconversion.DTS) {
-			if (track.codingType() != org.brts.common.model.StreamCodingType.DTS_HD
-					&& track.codingType() != org.brts.common.model.StreamCodingType.DTS_HD_MASTER_AUDIO) {
+			if (track.codingType() != StreamCodingType.DTS_HD
+					&& track.codingType() != StreamCodingType.DTS_HD_MASTER_AUDIO) {
 				throw new IllegalArgumentException("DTS core extraction requires a DTS-HD HRA/MA PID; got " + pid);
 			}
 			return;

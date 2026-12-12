@@ -109,8 +109,8 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		log.debug("Validating request for clip ID {}", request.clipId());
 		config.validate(inventory);
 		log.debug("Preparing conversion for clip ID {}", request.clipId());
-		if (!plan.plannedAudioDownconversions().equals(
-				config.getAudioDownconversions() == null ? java.util.Map.of() : config.getAudioDownconversions())) {
+		if (!plan.plannedAudioDownconversions()
+				.equals(config.getAudioDownconversions() == null ? Map.of() : config.getAudioDownconversions())) {
 			throw new IllegalArgumentException("Shrink plan audio downconversions do not match request config");
 		}
 		if (audioOnlyConversion && plan.plannedAudioDownconversions().isEmpty()) {

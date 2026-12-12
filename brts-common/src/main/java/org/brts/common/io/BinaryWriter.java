@@ -25,6 +25,7 @@ package org.brts.common.io;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 import lombok.Getter;
@@ -66,7 +67,7 @@ public class BinaryWriter implements AutoCloseable {
 	}
 
 	public void writeAscii(String s) throws IOException {
-		writeBytes(s.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+		writeBytes(s.getBytes(StandardCharsets.US_ASCII));
 	}
 
 	/** Writes {@code count} zero bytes (padding). */

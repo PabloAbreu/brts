@@ -23,8 +23,10 @@
 
 package org.brts.common.io;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
@@ -43,7 +45,7 @@ public class BinaryReader implements AutoCloseable {
 	public int readUnsignedByte() throws IOException {
 		int b = in.read();
 		if (b < 0)
-			throw new java.io.EOFException("Unexpected end of stream at position " + position);
+			throw new EOFException("Unexpected end of stream at position " + position);
 		position++;
 		return b;
 	}
@@ -66,7 +68,7 @@ public class BinaryReader implements AutoCloseable {
 		while (read < length) {
 			int n = in.read(buf, read, length - read);
 			if (n < 0)
-				throw new java.io.EOFException("Unexpected end of stream at position " + position);
+				throw new EOFException("Unexpected end of stream at position " + position);
 			read += n;
 			position += n;
 		}
@@ -74,7 +76,7 @@ public class BinaryReader implements AutoCloseable {
 	}
 
 	public String readAscii(int length) throws IOException {
-		return new String(readBytes(length), java.nio.charset.StandardCharsets.US_ASCII);
+		return new String(readBytes(length), StandardCharsets.US_ASCII);
 	}
 
 	public void skip(long n) throws IOException {
@@ -85,7 +87,7 @@ public class BinaryReader implements AutoCloseable {
 		while (remaining > 0) {
 			skipped = in.skip(remaining);
 			if (skipped <= 0)
-				throw new java.io.EOFException("Unexpected end of stream at position " + position);
+				throw new EOFException("Unexpected end of stream at position " + position);
 			position += skipped;
 			remaining -= skipped;
 		}

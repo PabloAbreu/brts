@@ -23,6 +23,7 @@
 
 package org.brts.lowlevel.shrink;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -106,10 +107,9 @@ public final class M2tsShrinkPlanner {
 	}
 
 	private static long estimateTransportBytes(int bitrateKbps, long duration90k) {
-		java.math.BigInteger numerator = java.math.BigInteger.valueOf(bitrateKbps)
-				.multiply(java.math.BigInteger.valueOf(duration90k))
-				.multiply(java.math.BigInteger.valueOf(1000L * 192));
-		java.math.BigInteger denominator = java.math.BigInteger.valueOf(90_000L * 8 * 184);
-		return numerator.add(denominator).subtract(java.math.BigInteger.ONE).divide(denominator).longValueExact();
+		BigInteger numerator = BigInteger.valueOf(bitrateKbps).multiply(BigInteger.valueOf(duration90k))
+				.multiply(BigInteger.valueOf(1000L * 192));
+		BigInteger denominator = BigInteger.valueOf(90_000L * 8 * 184);
+		return numerator.add(denominator).subtract(BigInteger.ONE).divide(denominator).longValueExact();
 	}
 }

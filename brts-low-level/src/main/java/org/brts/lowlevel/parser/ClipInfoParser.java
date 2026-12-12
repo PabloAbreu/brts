@@ -25,6 +25,7 @@ package org.brts.lowlevel.parser;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -195,7 +196,7 @@ public class ClipInfoParser implements BinaryParser<ClipInfo> {
 						+ hex(r.getPosition() - length));
 			}
 		}
-		return new String(bytes, java.nio.charset.StandardCharsets.US_ASCII);
+		return new String(bytes, StandardCharsets.US_ASCII);
 	}
 
 	// -------------------------------------------------------------------------

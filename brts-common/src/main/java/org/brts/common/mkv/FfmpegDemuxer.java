@@ -44,6 +44,7 @@ import org.brts.common.utils.StringUtils;
 import org.bytedeco.ffmpeg.avcodec.AVPacket;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
 import org.bytedeco.ffmpeg.avformat.AVStream;
+import org.bytedeco.ffmpeg.avutil.AVDictionary;
 import org.bytedeco.javacpp.BytePointer;
 
 import lombok.extern.slf4j.Slf4j;
@@ -79,7 +80,7 @@ public class FfmpegDemuxer implements EsDemuxer {
 		Map<Integer, Integer> h264NalLenSizeByStreamIndex = new HashMap<>();
 
 		try {
-			ret = avformat_find_stream_info(fmtCtx, (org.bytedeco.ffmpeg.avutil.AVDictionary) null);
+			ret = avformat_find_stream_info(fmtCtx, (AVDictionary) null);
 			if (ret < 0) {
 				throw new IOException("avformat_find_stream_info failed for '" + mkvPath + "': " + ret);
 			}

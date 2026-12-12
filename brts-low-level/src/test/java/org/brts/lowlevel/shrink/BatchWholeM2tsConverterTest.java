@@ -235,7 +235,7 @@ class BatchWholeM2tsConverterTest {
 	@Test
 	void ignoresHevcDolbyVisionCompanionPidDuringPreparation() throws Exception {
 		var original = request();
-		var tracks = new java.util.ArrayList<>(original.inventory().tracks());
+		var tracks = new ArrayList<>(original.inventory().tracks());
 		tracks.removeIf(track -> track.pid() == 0x1011);
 		tracks.add(new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H265_HEVC, null, null, 1000));
 		tracks.add(new M2tsShrinkInventory.Track(0x1015, StreamCodingType.H265_HEVC, null, null, 100));
@@ -263,7 +263,7 @@ class BatchWholeM2tsConverterTest {
 			"DTS_EXPRESS" })
 	void preparesBluRayDolbyAndDtsVariants(StreamCodingType type) throws Exception {
 		var original = request();
-		var tracks = new java.util.ArrayList<>(original.inventory().tracks());
+		var tracks = new ArrayList<>(original.inventory().tracks());
 		tracks.add(new M2tsShrinkInventory.Track(0x1300, type, "eng", null, 50));
 		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
 				original.inventory().sourceBytes(), original.inventory().duration90k(), tracks);
@@ -271,7 +271,7 @@ class BatchWholeM2tsConverterTest {
 		var request = new M2tsConversionRequest(inventory, plan, original.config(), original.destinationRoot(), null,
 				"00001", true);
 		var info = metadata();
-		var streams = new java.util.ArrayList<>(info.getStreams());
+		var streams = new ArrayList<>(info.getStreams());
 		streams.add(stream(0x1300, type));
 		info.setStreams(streams);
 		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
@@ -295,7 +295,7 @@ class BatchWholeM2tsConverterTest {
 		for (var extraVideo : List.of(new M2tsShrinkInventory.Track(0x1015, StreamCodingType.H264_AVC, null, null, 1),
 				new M2tsShrinkInventory.Track(0x1016, StreamCodingType.H265_HEVC, null, null, 1),
 				new M2tsShrinkInventory.Track(0x1015, StreamCodingType.H265_HEVC, null, null, 1))) {
-			var tracks = new java.util.ArrayList<>(original.inventory().tracks());
+			var tracks = new ArrayList<>(original.inventory().tracks());
 			tracks.add(extraVideo);
 			if (extraVideo.pid() == 0x1015 && extraVideo.codingType() == StreamCodingType.H265_HEVC) {
 				tracks.add(new M2tsShrinkInventory.Track(0x1016, StreamCodingType.H265_HEVC, null, null, 1));
@@ -314,7 +314,7 @@ class BatchWholeM2tsConverterTest {
 	@EnumSource(value = StreamCodingType.class, names = { "LPCM", "TEXT_SUBTITLE", "INTERACTIVE_GRAPHICS", "VC1" })
 	void rejectsUnsupportedStreams(StreamCodingType type) throws Exception {
 		var original = request();
-		var tracks = new java.util.ArrayList<>(original.inventory().tracks());
+		var tracks = new ArrayList<>(original.inventory().tracks());
 		tracks.add(new M2tsShrinkInventory.Track(0x1300, type, "eng", null, 1));
 		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
 				2_000_000, 900_000, tracks);

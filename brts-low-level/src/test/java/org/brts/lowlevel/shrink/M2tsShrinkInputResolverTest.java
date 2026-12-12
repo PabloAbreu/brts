@@ -26,6 +26,7 @@ package org.brts.lowlevel.shrink;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -100,7 +101,7 @@ class M2tsShrinkInputResolverTest {
 			clip.getStreams().getFirst().setCodingType(StreamCodingType.DTS);
 			return clip;
 		}, new M2tsPidPacketCounter());
-		assertThatThrownBy(() -> mismatch.resolve(tempDir, "00001")).isInstanceOf(java.io.IOException.class)
+		assertThatThrownBy(() -> mismatch.resolve(tempDir, "00001")).isInstanceOf(IOException.class)
 				.hasMessageContaining("coding type mismatch");
 	}
 

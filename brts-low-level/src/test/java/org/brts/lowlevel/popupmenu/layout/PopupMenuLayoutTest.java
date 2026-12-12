@@ -29,6 +29,8 @@ import static org.brts.lowlevel.bdmv.NavigationCommandUtils.setAudio;
 
 import java.awt.image.BufferedImage;
 import java.util.List;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import org.brts.common.menu.TextRenderer.ButtonImages;
 import org.brts.lowlevel.igs.IgsMenuAssembler;
@@ -253,13 +255,13 @@ class PopupMenuLayoutTest {
 
 	private static List<IgsMenuAssembler.LabeledButton> labeledButtons(int count, int width) {
 		ButtonImages images = buttonImages(width, 40);
-		return java.util.stream.IntStream.range(0, count)
-				.mapToObj(index -> new IgsMenuAssembler.LabeledButton(images, List.of())).toList();
+		return IntStream.range(0, count).mapToObj(index -> new IgsMenuAssembler.LabeledButton(images, List.of()))
+				.toList();
 	}
 
 	private static List<IgsMenuAssembler.LabeledButton> compositePage(List<IgsMenuAssembler.LabeledButton> root,
 			List<IgsMenuAssembler.LabeledButton> tracks) {
-		return java.util.stream.Stream.concat(root.stream(), tracks.stream()).toList();
+		return Stream.concat(root.stream(), tracks.stream()).toList();
 	}
 
 	private static ButtonImages buttonImages(int width, int height) {

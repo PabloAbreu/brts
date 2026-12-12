@@ -26,6 +26,7 @@ package org.brts.lowlevel.bdmv;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
@@ -153,7 +154,7 @@ public class IndexBdmvWriter implements BlurayFileWriter<IndexBdmv> {
 		}
 		// For version "0100" (AVCHD) and any unknown/future version, BD-J is not
 		// supported.
-		List<IndexBdmv.TitleEntry> all = new java.util.ArrayList<>();
+		List<IndexBdmv.TitleEntry> all = new ArrayList<>();
 		if (model.getFirstPlayTitle() != null)
 			all.add(model.getFirstPlayTitle());
 		if (model.getTopMenuTitle() != null)

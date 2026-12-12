@@ -30,6 +30,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -71,8 +72,8 @@ class ProcessUtilsTest {
 
 		private FakeProcess(int exitCode, String stdout, String stderr, boolean completes) {
 			this.exitCode = exitCode;
-			this.stdout = new ByteArrayInputStream(stdout.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-			this.stderr = new ByteArrayInputStream(stderr.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+			this.stdout = new ByteArrayInputStream(stdout.getBytes(StandardCharsets.UTF_8));
+			this.stderr = new ByteArrayInputStream(stderr.getBytes(StandardCharsets.UTF_8));
 			this.completes = completes;
 		}
 

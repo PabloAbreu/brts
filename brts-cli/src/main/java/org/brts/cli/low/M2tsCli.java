@@ -53,6 +53,7 @@ import org.brts.lowlevel.m2ts.M2tsDumpFormatter;
 import org.brts.lowlevel.m2ts.M2tsDumpTableFormatter;
 import org.brts.lowlevel.m2ts.M2tsDumper;
 import org.brts.lowlevel.m2ts.M2tsIgsMuxer;
+import org.brts.lowlevel.m2ts.PreservingM2tsClipWriter;
 import org.brts.lowlevel.model.clpi.ClipInfo;
 import org.brts.lowlevel.writer.ClipInfoWriter;
 import org.kohsuke.args4j.Option;
@@ -376,7 +377,7 @@ public class M2tsCli {
 					|| descriptor.getTimingManifest() != null || descriptor.getMaximumOutputBytes() != null
 					|| descriptor.getExtractionCacheReference() != null;
 			if (preservation) {
-				new org.brts.lowlevel.m2ts.PreservingM2tsClipWriter().write(descriptor, m2tsPath, clpiPath);
+				new PreservingM2tsClipWriter().write(descriptor, m2tsPath, clpiPath);
 			} else {
 				M2tsClipWriterFactory.createWriter().write(descriptor, m2tsPath, clpiPath);
 			}

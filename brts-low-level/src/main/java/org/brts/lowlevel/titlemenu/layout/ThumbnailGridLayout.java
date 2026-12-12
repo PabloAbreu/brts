@@ -34,6 +34,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.brts.common.menu.ButtonOverlayRenderer;
 import org.brts.common.menu.GlyphFallbackText;
 import org.brts.common.menu.TextStyle;
 import org.brts.common.utils.composition.ImageComposition;
@@ -268,8 +269,7 @@ public class ThumbnailGridLayout implements TitleMenuLayout {
 		}
 
 		// Draw label below thumbnail
-		org.brts.common.menu.ButtonOverlayRenderer.LabelBounds bounds = new org.brts.common.menu.ButtonOverlayRenderer.LabelBounds(
-				0, 0, 0, 0);
+		ButtonOverlayRenderer.LabelBounds bounds = new ButtonOverlayRenderer.LabelBounds(0, 0, 0, 0);
 		if (showLabel && label != null && !label.isEmpty()) {
 			Font font = new Font(style.getFontName(), style.getFontStyle(),
 					style.getFontSize() != null ? style.getFontSize() - 4 : 24);
@@ -279,7 +279,7 @@ public class ThumbnailGridLayout implements TitleMenuLayout {
 
 			int labelY = height - LABEL_HEIGHT + fm.getAscent();
 			int labelX = Math.max(0, (width - GlyphFallbackText.width(g, label, font, fallbackFont)) / 2);
-			bounds = new org.brts.common.menu.ButtonOverlayRenderer.LabelBounds(labelX, labelY,
+			bounds = new ButtonOverlayRenderer.LabelBounds(labelX, labelY,
 					GlyphFallbackText.width(g, label, font, fallbackFont), fm.getHeight());
 
 			g.setColor(new Color(colorArgb, true));
@@ -287,7 +287,7 @@ public class ThumbnailGridLayout implements TitleMenuLayout {
 		}
 
 		g.dispose();
-		org.brts.common.menu.ButtonOverlayRenderer.apply(img, overlay, bounds);
+		ButtonOverlayRenderer.apply(img, overlay, bounds);
 		return img;
 	}
 

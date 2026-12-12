@@ -23,6 +23,7 @@
 
 package org.brts.cli;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -69,10 +70,10 @@ public class BrtsMain {
 
 	public static void main(String[] args) {
 		log.info("Starting BRTS: pid={}, java={}, workingDirectory={}, arguments={}", ProcessHandle.current().pid(),
-				System.getProperty("java.version"), System.getProperty("user.dir"), java.util.Arrays.toString(args));
+				System.getProperty("java.version"), System.getProperty("user.dir"), Arrays.toString(args));
 		boolean noExitOnFailure = FeatureRunner.isExitOnFailureSuppressed(args);
 		String level = args.length > 0 ? args[0].toLowerCase() : null;
-		String[] rest = args.length > 0 ? java.util.Arrays.copyOfRange(args, 1, args.length) : new String[0];
+		String[] rest = args.length > 0 ? Arrays.copyOfRange(args, 1, args.length) : new String[0];
 
 		if (!FeatureRunner.isBannerSuppressed(rest)) {
 			BrtsBanner.print(System.err, level, rest);

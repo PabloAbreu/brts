@@ -31,6 +31,7 @@ import static org.brts.lowlevel.utils.video.VideoEncoderAdapter.nativeOptions;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -65,7 +66,7 @@ interface VideoEncoderAdapter {
 				throw new IllegalArgumentException("bitrateKbps requires CBR or VBR rate control");
 		} else {
 			String key = quality.getFirst();
-			mode = RateControl.valueOf(key.replace('-', '_').toUpperCase(java.util.Locale.ROOT));
+			mode = RateControl.valueOf(key.replace('-', '_').toUpperCase(Locale.ROOT));
 			if (params.getRateControl() != null && params.getRateControl() != mode)
 				throw new IllegalArgumentException("rateControl conflicts with native quality option " + key);
 			validateQuality(key, options.get(key));

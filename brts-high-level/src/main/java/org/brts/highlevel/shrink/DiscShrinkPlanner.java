@@ -31,6 +31,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -181,7 +182,7 @@ public final class DiscShrinkPlanner {
 		if (preferences == null) {
 			return true;
 		}
-		String normalized = language == null ? "" : language.trim().toLowerCase(java.util.Locale.ROOT);
+		String normalized = language == null ? "" : language.trim().toLowerCase(Locale.ROOT);
 		if (normalized.isEmpty() || "und".equals(normalized)) {
 			return true;
 		}
@@ -194,7 +195,7 @@ public final class DiscShrinkPlanner {
 		}
 		Set<String> result = new HashSet<>();
 		for (String value : values) {
-			result.add(value.toLowerCase(java.util.Locale.ROOT));
+			result.add(value.toLowerCase(Locale.ROOT));
 		}
 		return result;
 	}

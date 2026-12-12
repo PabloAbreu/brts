@@ -39,6 +39,7 @@ import org.bytedeco.ffmpeg.avcodec.AVCodecContext;
 import org.bytedeco.ffmpeg.avcodec.AVPacket;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
 import org.bytedeco.ffmpeg.avformat.AVStream;
+import org.bytedeco.ffmpeg.avutil.AVDictionary;
 import org.bytedeco.ffmpeg.avutil.AVFrame;
 
 import lombok.extern.slf4j.Slf4j;
@@ -84,7 +85,7 @@ public abstract class FfmpegVideoFrames implements VideoFrames {
 			throw new IOException("avformat_open_input failed: " + ret);
 		}
 
-		ret = avformat_find_stream_info(formatCtx, (org.bytedeco.ffmpeg.avutil.AVDictionary) null);
+		ret = avformat_find_stream_info(formatCtx, (AVDictionary) null);
 		if (ret < 0) {
 			avformat_close_input(formatCtx);
 			throw new IOException("avformat_find_stream_info failed: " + ret);
@@ -126,7 +127,7 @@ public abstract class FfmpegVideoFrames implements VideoFrames {
 		}
 		codecCtx = avcodec_alloc_context3(codec);
 		avcodec_parameters_to_context(codecCtx, videoStream.codecpar());
-		ret = avcodec_open2(codecCtx, codec, (org.bytedeco.ffmpeg.avutil.AVDictionary) null);
+		ret = avcodec_open2(codecCtx, codec, (AVDictionary) null);
 		if (ret < 0) {
 			avcodec_free_context(codecCtx);
 			avformat_close_input(formatCtx);

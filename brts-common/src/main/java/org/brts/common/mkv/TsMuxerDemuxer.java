@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -128,7 +129,7 @@ public class TsMuxerDemuxer implements EsDemuxer {
 		errorGobbler.start();
 
 		try {
-			boolean finished = process.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+			boolean finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
 			if (!finished) {
 				process.destroyForcibly();
 				throw new IOException("tsMuxeR demux timeout");

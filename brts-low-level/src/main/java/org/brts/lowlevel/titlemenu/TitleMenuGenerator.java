@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 import org.brts.common.m2ts.AudioChannelLayoutConverter;
@@ -295,7 +296,7 @@ public class TitleMenuGenerator {
 			Path tempDir = Files.createTempDirectory("brts-bg-extract-");
 			try {
 				// Extract elementary streams
-				var allPids = new java.util.LinkedHashSet<Integer>();
+				var allPids = new LinkedHashSet<Integer>();
 				for (M2tsStreamInfo s : info.getStreams()) {
 					allPids.add(s.getPid());
 				}

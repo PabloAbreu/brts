@@ -29,6 +29,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.brts.common.m2ts.model.M2tsTimingManifest.PesTiming;
@@ -96,7 +97,7 @@ class PreservationAc3TimelineTest {
 		assertThatThrownBy(() -> PreservationAc3Timeline.validate(eac3, timing(List.of(0L), List.of(0L))))
 				.isInstanceOf(IOException.class).hasMessageContaining("Unsupported AC3 frame header");
 		byte[] truncated = Files.readAllBytes(es);
-		Files.write(es, java.util.Arrays.copyOf(truncated, truncated.length - 1));
+		Files.write(es, Arrays.copyOf(truncated, truncated.length - 1));
 		assertThatThrownBy(() -> PreservationAc3Timeline.validate(es, timing(List.of(0L), List.of(0L))))
 				.isInstanceOf(IOException.class).hasMessageContaining("Truncated AC3 syncframe");
 	}

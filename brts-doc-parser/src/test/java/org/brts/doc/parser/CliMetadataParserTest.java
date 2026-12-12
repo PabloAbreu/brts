@@ -57,9 +57,8 @@ class CliMetadataParserTest {
 		CommandMetadata convertAudio = metadata.levels().stream().flatMap(level -> level.commands().stream())
 				.filter(command -> command.path().equals("low audio-convert")).findFirst().orElseThrow();
 		assertThat(convertAudio.options()).extracting("name").containsExactly("--error-details", "--no-banner",
-				"--no-exit-on-failure", "--input", "--output", "--mode");
-		assertThat(convertAudio.options()).filteredOn(option -> !option.inherited())
-				.allSatisfy(option -> assertThat(option.required()).isTrue());
+				"--no-exit-on-failure", "--input", "--output", "--mode", "--metadata-output",
+				"--resume-generated-output");
 		assertThat(convertAudio.options()).filteredOn(option -> option.name().equals("--mode")).singleElement()
 				.satisfies(option -> assertThat(option.enumValues()).containsExactly("AC3_640_KBPS_5_1",
 						"AC3_192_KBPS_STEREO", "DTS"));

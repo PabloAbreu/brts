@@ -27,12 +27,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.brts.common.menu.TextRenderer;
 import org.brts.common.menu.TextStyle;
 import org.brts.lowlevel.titlemenu.descriptor.LayoutConfig;
 import org.brts.lowlevel.titlemenu.descriptor.LayoutType;
+import org.brts.lowlevel.titlemenu.descriptor.StreamMenuItem;
 import org.brts.lowlevel.titlemenu.descriptor.TitleEntry;
 import org.brts.lowlevel.titlemenu.descriptor.TitleMenuDescriptor;
 import org.junit.jupiter.api.Test;
@@ -105,7 +107,7 @@ class TextListLayoutTest {
 		layoutConfig.setType(LayoutType.TEXT_LIST);
 		layoutConfig.setColumns(1);
 		desc.setLayout(layoutConfig);
-		List<TitleEntry> titles = new java.util.ArrayList<>();
+		List<TitleEntry> titles = new ArrayList<>();
 		for (String name : new String[] { "A", "A Much Longer Title Than The Others", "Mid Length" }) {
 			TitleEntry entry = new TitleEntry();
 			entry.setTitleNumber(titles.size() + 1);
@@ -221,10 +223,10 @@ class TextListLayoutTest {
 	@Test
 	void layout_rendersSettingsAudioAndSubtitleButtons() throws Exception {
 		TitleMenuDescriptor descriptor = buildDescriptor(1, 1);
-		var audio = new org.brts.lowlevel.titlemenu.descriptor.StreamMenuItem();
+		var audio = new StreamMenuItem();
 		audio.setDescription("English");
 		audio.setStreamNumber(1);
-		var subtitle = new org.brts.lowlevel.titlemenu.descriptor.StreamMenuItem();
+		var subtitle = new StreamMenuItem();
 		subtitle.setDescription("French");
 		subtitle.setStreamNumber(2);
 		descriptor.setAudioItems(List.of(audio));
@@ -249,7 +251,7 @@ class TextListLayoutTest {
 		globalStyle.setFontSize(12);
 		descriptor.getLayout().setTitleStyle(globalStyle);
 
-		var audio = new org.brts.lowlevel.titlemenu.descriptor.StreamMenuItem();
+		var audio = new StreamMenuItem();
 		audio.setDescription("English");
 		audio.setStreamNumber(1);
 		TextStyle itemStyle = new TextStyle();
@@ -273,7 +275,7 @@ class TextListLayoutTest {
 		layoutConfig.setColumns(columns);
 		desc.setLayout(layoutConfig);
 
-		List<TitleEntry> titles = new java.util.ArrayList<>();
+		List<TitleEntry> titles = new ArrayList<>();
 		for (int i = 0; i < titleCount; i++) {
 			TitleEntry entry = new TitleEntry();
 			entry.setTitleNumber(i + 1);

@@ -30,6 +30,7 @@ import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import org.brts.common.menu.TextRenderer;
 import org.brts.common.menu.TextRenderer.ButtonImages;
@@ -268,13 +269,13 @@ public class PopupMenuIgsBuilder {
 	private static List<SymbolicButton> audioButtons(List<PopupMenuConfig.TrackEntry> tracks) {
 		return tracks.stream()
 				.map(entry -> new SymbolicButton(entry.getDisplayName(), setAudio(entry.getStreamIndex())))
-				.collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+				.collect(Collectors.toCollection(ArrayList::new));
 	}
 
 	private static List<SymbolicButton> subtitleButtons(List<PopupMenuConfig.TrackEntry> tracks) {
 		return tracks.stream()
 				.map(entry -> new SymbolicButton(entry.getDisplayName(), setSubtitle(entry.getStreamIndex())))
-				.collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+				.collect(Collectors.toCollection(ArrayList::new));
 	}
 
 	private static List<SymbolicButton> titleButtons(List<PopupMenuConfig.TitleEntry> titles, int currentTitleNumber) {
@@ -282,7 +283,7 @@ public class PopupMenuIgsBuilder {
 				.map(entry -> entry.getTitleNumber() == currentTitleNumber
 						? new SymbolicButton(entry.getDisplayName(), List.of(), false, true)
 						: new SymbolicButton(entry.getDisplayName(), jumpTitle(entry.getTitleNumber())))
-				.collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+				.collect(Collectors.toCollection(ArrayList::new));
 	}
 
 	private static String groupLabel(PageRole role) {

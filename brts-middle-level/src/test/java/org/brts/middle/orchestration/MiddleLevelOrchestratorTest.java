@@ -31,6 +31,7 @@ import static org.mockito.Mockito.when;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.brts.common.json.JsonMapperFactory;
@@ -82,7 +83,7 @@ class MiddleLevelOrchestratorTest {
 		playlistDescriptor.setPlaylistName(clipName);
 
 		SourceMediaInfo mediaInfo = new SourceMediaInfo();
-		var trackList = new java.util.ArrayList<SourceMediaInfo.SourceTrack>();
+		var trackList = new ArrayList<SourceMediaInfo.SourceTrack>();
 		for (int i = 0; i < audioTracksCount; i++) {
 			SourceMediaInfo.SourceTrack track = new SourceMediaInfo.SourceTrack();
 			track.setTrackNumber(i + 1);

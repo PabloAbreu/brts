@@ -29,6 +29,7 @@ import org.brts.lowlevel.model.bdmv.IndexBdmv;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -183,7 +184,7 @@ public class IndexBdmvParser implements BinaryParser<IndexBdmv> {
 			if (nameBytes[i] != 0)
 				len = i + 1;
 		}
-		return new String(nameBytes, 0, len, java.nio.charset.StandardCharsets.US_ASCII);
+		return new String(nameBytes, 0, len, StandardCharsets.US_ASCII);
 	}
 
 	/**
@@ -217,7 +218,7 @@ public class IndexBdmvParser implements BinaryParser<IndexBdmv> {
 
 		if (objectType == 2) {
 			// BD-J entry: payload bytes 0-4 are the 5-char BDJO file name
-			entry.setBdjObjectName(new String(payload, java.nio.charset.StandardCharsets.US_ASCII));
+			entry.setBdjObjectName(new String(payload, StandardCharsets.US_ASCII));
 		} else if (objectType == 1) {
 			// HDMV entry: hdmv_object_id is a 16-bit big-endian value at payload[0-1]
 			int hdmvObjectId = ((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF);

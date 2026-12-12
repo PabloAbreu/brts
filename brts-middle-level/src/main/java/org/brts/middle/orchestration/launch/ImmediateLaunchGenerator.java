@@ -26,6 +26,7 @@ package org.brts.middle.orchestration.launch;
 import java.io.IOException;
 import java.nio.file.Path;
 
+import org.brts.common.orchestration.BrtsImmediateInvocator;
 import org.brts.common.orchestration.BrtsInvocation;
 
 import lombok.RequiredArgsConstructor;
@@ -36,7 +37,7 @@ import lombok.RequiredArgsConstructor;
  */
 @RequiredArgsConstructor
 public class ImmediateLaunchGenerator extends AbstractDeferredLaunchGenerator {
-	private final org.brts.common.orchestration.BrtsImmediateInvocator invocator;
+	private final BrtsImmediateInvocator invocator;
 
 	@Override
 	protected void invoke(BrtsInvocation invocation) {

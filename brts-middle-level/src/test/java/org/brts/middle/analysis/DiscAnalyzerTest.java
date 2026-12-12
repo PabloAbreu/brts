@@ -38,6 +38,8 @@ import org.brts.lowlevel.bdmv.NavigationCommandMnemonic;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
 class DiscAnalyzerTest {
 
 	@TempDir
@@ -364,7 +366,7 @@ class DiscAnalyzerTest {
 		commands.add(mapper.readTree("{\"mnemonic\":\"NOT_A_COMMAND\",\"operand1\":1}"));
 		var authoritative = mapper
 				.valueToTree(NavigationCommand.compile(NavigationCommandMnemonic.PLAY_PL, 1, false, 0, true));
-		((com.fasterxml.jackson.databind.node.ObjectNode) authoritative).put("mnemonic", "JUMP_TITLE");
+		((ObjectNode) authoritative).put("mnemonic", "JUMP_TITLE");
 		commands.add(authoritative);
 		commands.add(
 				mapper.valueToTree(NavigationCommand.compile(NavigationCommandMnemonic.JUMP_TITLE, 1, true, 0, true)));

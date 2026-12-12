@@ -41,6 +41,8 @@ import org.brts.lowlevel.igs.model.VideoDescriptor;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import lombok.Getter;
+import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -188,8 +190,8 @@ public class IgsDemuxer {
 	// JSON models for serialisation
 	// =========================================================================
 
-	@lombok.Getter
-	@lombok.Setter
+	@Getter
+	@Setter
 	public static class IgsManifest {
 
 		private String sourceFile;
@@ -204,8 +206,8 @@ public class IgsDemuxer {
 
 		private List<DisplaySetRef> displaySets;
 
-		@lombok.Getter
-		@lombok.Setter
+		@Getter
+		@Setter
 		public static class DisplaySetRef {
 
 			private String directory;
@@ -220,8 +222,8 @@ public class IgsDemuxer {
 
 	}
 
-	@lombok.Getter
-	@lombok.Setter
+	@Getter
+	@Setter
 	public static class DisplaySetJson {
 
 		private boolean epochStart;
@@ -236,8 +238,8 @@ public class IgsDemuxer {
 
 	}
 
-	@lombok.Getter
-	@lombok.Setter
+	@Getter
+	@Setter
 	public static class ObjectMetadata {
 
 		private int id;

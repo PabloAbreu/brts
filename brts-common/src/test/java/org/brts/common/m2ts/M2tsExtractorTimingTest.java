@@ -43,6 +43,7 @@ import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
 import org.brts.common.model.StreamCodingType;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -129,8 +130,8 @@ class M2tsExtractorTimingTest {
 		assertThat(manifest.sourceSha256()).isEqualTo(SourceFingerprint.sha256(temp.resolve("source.m2ts")));
 		assertThat(manifest.sourceSize()).isEqualTo(Files.size(temp.resolve("source.m2ts")));
 		var legacyJson = JsonMapperFactory.get().valueToTree(manifest);
-		((com.fasterxml.jackson.databind.node.ObjectNode) legacyJson).remove("sourceSha256");
-		((com.fasterxml.jackson.databind.node.ObjectNode) legacyJson).remove("atcSequences");
+		((ObjectNode) legacyJson).remove("sourceSha256");
+		((ObjectNode) legacyJson).remove("atcSequences");
 		var legacyManifest = JsonMapperFactory.get().treeToValue(legacyJson, M2tsTimingManifest.class);
 		assertThat(legacyManifest.sourceSha256()).isNull();
 		assertThat(legacyManifest.atcSequences()).isEmpty();
@@ -289,9 +290,9 @@ class M2tsExtractorTimingTest {
 		assertThat(six.sourcePacketCounts()).isEmpty();
 		for (M2tsTimingManifest legacy : List.of(five, six)) {
 			var json = JsonMapperFactory.get().valueToTree(legacy);
-			((com.fasterxml.jackson.databind.node.ObjectNode) json).remove("sourcePacketCounts");
+			((ObjectNode) json).remove("sourcePacketCounts");
 			if (legacy.sourceSha256() == null)
-				((com.fasterxml.jackson.databind.node.ObjectNode) json).remove("sourceSha256");
+				((ObjectNode) json).remove("sourceSha256");
 			Path path = temp.resolve("v1-" + (legacy.sourceSha256() == null) + ".json");
 			JsonMapperFactory.get().writeValue(path.toFile(), json);
 			assertThat(M2tsTiming.read(path)).isEqualTo(legacy);
@@ -323,7 +324,7 @@ class M2tsExtractorTimingTest {
 			assertThat(temp.resolve("not-written.json")).doesNotExist();
 		}
 		var missing = JsonMapperFactory.get().valueToTree(current);
-		((com.fasterxml.jackson.databind.node.ObjectNode) missing).remove("sourcePacketCounts");
+		((ObjectNode) missing).remove("sourcePacketCounts");
 		Path path = temp.resolve("missing-counts.json");
 		JsonMapperFactory.get().writeValue(path.toFile(), missing);
 		assertThatThrownBy(() -> M2tsTiming.read(path)).isInstanceOf(IOException.class);

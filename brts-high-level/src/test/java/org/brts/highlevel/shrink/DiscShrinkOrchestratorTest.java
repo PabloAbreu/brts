@@ -81,7 +81,7 @@ class DiscShrinkOrchestratorTest {
 		Path output = temp.resolve("output");
 
 		var result = new DiscShrinkOrchestrator(path -> {
-			throw new java.io.IOException("No clips should require conversion");
+			throw new IOException("No clips should require conversion");
 		}).shrink(temp.resolve("source"), output, new DiscShrinkDescriptor(), 100, Engine.FFMPEG);
 
 		assertThat(result.withinLimit()).isTrue();
@@ -708,7 +708,7 @@ class DiscShrinkOrchestratorTest {
 
 		assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
 		}).shrink(temp.resolve("source"), temp.resolve("existing"), new DiscShrinkDescriptor(), 100, Engine.FFMPEG))
-				.isInstanceOf(java.io.IOException.class).hasMessageContaining("empty directory");
+				.isInstanceOf(IOException.class).hasMessageContaining("empty directory");
 		assertThat(temp.resolve("existing/keep.txt")).hasContent("existing");
 	}
 

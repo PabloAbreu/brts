@@ -23,6 +23,7 @@
 
 package org.brts.common.utils.composition.opencv;
 
+import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
 
@@ -130,7 +131,7 @@ public class OpenCvImageFrame implements ImageFrame {
 		// Normalise to TYPE_INT_ARGB so we always work with a single known layout.
 		if (img.getType() != BufferedImage.TYPE_INT_ARGB) {
 			BufferedImage argb = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
-			java.awt.Graphics2D g = argb.createGraphics();
+			Graphics2D g = argb.createGraphics();
 			g.drawImage(img, 0, 0, null);
 			g.dispose();
 			img = argb;

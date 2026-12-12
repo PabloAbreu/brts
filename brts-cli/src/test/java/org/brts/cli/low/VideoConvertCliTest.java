@@ -34,6 +34,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import org.brts.cli.LowLevelDispatcher;
@@ -133,14 +134,14 @@ class VideoConvertCliTest {
 	@ParameterizedTest
 	@EnumSource(Engine.class)
 	void acceptsEveryEngineCaseInsensitively(Engine engine) throws Exception {
-		assertThat(params("--engine", engine.name().toLowerCase(java.util.Locale.ROOT)).getEngine()).isEqualTo(engine);
+		assertThat(params("--engine", engine.name().toLowerCase(Locale.ROOT)).getEngine()).isEqualTo(engine);
 	}
 
 	@ParameterizedTest
 	@EnumSource(RateControl.class)
 	void acceptsEveryRateControlIncludingHyphenatedNames(RateControl mode) throws Exception {
-		assertThat(params("--rate-control", mode.name().toLowerCase(java.util.Locale.ROOT).replace('_', '-'))
-				.getRateControl()).isEqualTo(mode);
+		assertThat(params("--rate-control", mode.name().toLowerCase(Locale.ROOT).replace('_', '-')).getRateControl())
+				.isEqualTo(mode);
 	}
 
 	@Test

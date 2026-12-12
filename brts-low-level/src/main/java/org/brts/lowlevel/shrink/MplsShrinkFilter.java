@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -238,7 +239,7 @@ public final class MplsShrinkFilter {
 			if (p != end || item.stnEnd != item.end)
 				opaqueItemTail = true;
 			List<Stream> kept = new ArrayList<>();
-			Set<Integer> removed = new java.util.HashSet<>();
+			Set<Integer> removed = new HashSet<>();
 			int[] newCounts = counts.clone();
 			int[] audioMap = new int[counts[1]];
 			int audioIndex = 0;

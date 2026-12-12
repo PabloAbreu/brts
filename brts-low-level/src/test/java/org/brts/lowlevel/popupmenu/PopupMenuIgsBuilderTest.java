@@ -29,7 +29,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import javax.imageio.ImageIO;
 
@@ -484,7 +486,7 @@ class PopupMenuIgsBuilderTest {
 	}
 
 	private static List<TrackEntry> tracks(String prefix, int count) {
-		return java.util.stream.IntStream.rangeClosed(1, count).mapToObj(index -> {
+		return IntStream.rangeClosed(1, count).mapToObj(index -> {
 			TrackEntry entry = new TrackEntry();
 			entry.setStreamIndex(index);
 			entry.setDisplayName(prefix + " " + index);
@@ -493,7 +495,7 @@ class PopupMenuIgsBuilderTest {
 	}
 
 	private static List<TitleEntry> titles(int... titleNumbers) {
-		return java.util.Arrays.stream(titleNumbers).mapToObj(titleNumber -> {
+		return Arrays.stream(titleNumbers).mapToObj(titleNumber -> {
 			TitleEntry entry = new TitleEntry();
 			entry.setTitleNumber(titleNumber);
 			entry.setDisplayName("Title " + titleNumber);

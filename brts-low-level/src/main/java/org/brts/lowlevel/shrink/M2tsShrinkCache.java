@@ -33,10 +33,12 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -87,8 +89,8 @@ public final class M2tsShrinkCache {
 	}
 
 	public M2tsShrinkCache(Discovery discovery, TimingExtractor extractor) {
-		this.discovery = java.util.Objects.requireNonNull(discovery);
-		this.extractor = java.util.Objects.requireNonNull(extractor);
+		this.discovery = Objects.requireNonNull(discovery);
+		this.extractor = Objects.requireNonNull(extractor);
 	}
 
 	/** A cache hit performs attribute checks and small JSON reads only, never metadata discovery or a source scan. */
@@ -228,7 +230,7 @@ public final class M2tsShrinkCache {
 		if (pids == null)
 			return null;
 		if (pids.stream().anyMatch(pid -> pid == null || pid < 0x20 || pid > 0x1FFE)
-				|| new java.util.HashSet<>(pids).size() != pids.size())
+				|| new HashSet<>(pids).size() != pids.size())
 			throw new IllegalArgumentException("Selection must contain unique PIDs in 0x20..0x1FFE");
 		return pids.stream().sorted().toList();
 	}
