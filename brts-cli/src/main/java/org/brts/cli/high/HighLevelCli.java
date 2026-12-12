@@ -160,7 +160,7 @@ public class HighLevelCli {
 		@Option(name = "--output", required = true, usage = "Separate target disc root")
 		Path output;
 
-		@JsonInputOption(name = "--descriptor", usage = "Optional stream-language preference JSON descriptor")
+		@JsonInputOption(name = "--descriptor", usage = "Optional JSON descriptor for stream-language preferences and ordered audio downgrade rules")
 		DiscShrinkDescriptor descriptor;
 
 		@Positive(message = "--target-bytes must be positive")

@@ -28,11 +28,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+
+import org.brts.common.model.StreamCodingType;
 
 /**
  * Loss-minimizing, binary-only MPLS filter for shrink operations. The input is never modified. This is deliberately
@@ -54,30 +57,94 @@ public final class MplsShrinkFilter {
 	}
 
 	public static byte[] filter(byte[] source, Map<String, Set<Integer>> retained, boolean dropDolbyVision) {
+		return filter(source, retained, dropDolbyVision, Map.of());
+	}
+
+	/**
+	 * Audio coding attributes as stored in CLPI and MPLS. The coding type is the raw byte; layout and sample rate are
+	 * separate unsigned Blu-ray nibbles. Unknown or reserved values are rejected rather than guessed.
+	 */
+	public record AudioAttributes(byte streamType, int channelLayout, int sampleRate) {
+		public AudioAttributes {
+			StreamCodingType type = StreamCodingType.fromByte(Byte.toUnsignedInt(streamType), false);
+			if (type == null || !type.isAudio() || !Set.of(1, 3, 6, 12).contains(channelLayout)
+					|| !Set.of(1, 4, 5, 12, 14).contains(sampleRate))
+				throw new IllegalArgumentException("Unsupported audio coding type, channel layout or sample rate");
+		}
+	}
+
+	/**
+	 * Filters and rewrites primary in-mux audio attributes, keyed by clip ID and PID. Values should come from the
+	 * regenerated CLPI; language and all other bytes are preserved. Updates for clips not in this playlist are ignored.
+	 * For each referenced clip, every requested PID must identify exactly one retained primary in-mux audio stream in
+	 * every corresponding play item. All angles sharing an STN must have identical effective attributes, including
+	 * angles without an update. Input is never modified, including on failure.
+	 *
+	 * <p>
+	 * Invoke again with actual regenerated CLPI attributes before publication; this method does not perform I/O or
+	 * coordinate clip rollback. See {@link #preflightAudioUpdates} for prospective partial-success checks.
+	 *
+	 * @throws IllegalArgumentException if attributes are missing, ambiguous, unsupported, or unsafe to rewrite
+	 */
+	public static byte[] filter(byte[] source, Map<String, Set<Integer>> retained, boolean dropDolbyVision,
+			Map<String, Map<Integer, AudioAttributes>> audioUpdates) {
 		Objects.requireNonNull(source, "source");
 		Objects.requireNonNull(retained, "retained");
+		Objects.requireNonNull(audioUpdates, "audioUpdates");
 		for (var entry : retained.entrySet()) {
 			if (entry.getKey() == null || !entry.getKey().matches("[0-9]{5}") || entry.getValue() == null
 					|| entry.getValue().stream().anyMatch(pid -> pid == null || pid < 0 || pid > 0x1fff)) {
 				throw new IllegalArgumentException("Expected five-digit clip IDs and valid 13-bit PIDs");
 			}
 		}
-		return new Filter(source, retained, dropDolbyVision).run();
+		for (var entry : audioUpdates.entrySet()) {
+			if (entry.getKey() == null || !entry.getKey().matches("[0-9]{5}") || entry.getValue() == null
+					|| entry.getValue().entrySet().stream().anyMatch(
+							e -> e.getKey() == null || e.getKey() < 0 || e.getKey() > 0x1fff || e.getValue() == null))
+				throw new IllegalArgumentException(
+						"Expected five-digit clip IDs, valid 13-bit PIDs and audio attributes");
+		}
+		return new Filter(source, retained, dropDolbyVision, audioUpdates).run();
+	}
+
+	/**
+	 * Validates prospective audio edits for the complete set and for each independently successful clip. Since each
+	 * shared multi-angle STN has to agree with every unchanged angle, the singleton checks also cover every subset of
+	 * audio successes. Filtering and Dolby Vision options are held fixed; callers must separately preflight their own
+	 * possible partial filtering/Dolby Vision selections. Run separately against each primary and backup playlist.
+	 *
+	 * @throws IllegalArgumentException if any prospective edit or independently successful clip is unsafe
+	 */
+	public static void preflightAudioUpdates(byte[] source, Map<String, Set<Integer>> retained, boolean dropDolbyVision,
+			Map<String, Map<Integer, AudioAttributes>> audioUpdates) {
+		filter(source, retained, dropDolbyVision, audioUpdates);
+		if (audioUpdates.size() > 1) {
+			for (var entry : audioUpdates.entrySet()) {
+				try {
+					filter(source, retained, dropDolbyVision, Map.of(entry.getKey(), entry.getValue()));
+				} catch (IllegalArgumentException ex) {
+					throw new IllegalArgumentException(
+							"MPLS: unsafe partial audio success for clip " + entry.getKey() + ": " + ex.getMessage(),
+							ex);
+				}
+			}
+		}
 	}
 
 	private record Edit(int start, int end, byte[] replacement) {
 	}
 
-	private record Item(int start, int end, int stn, int stnEnd, Set<Integer> selected) {
+	private record Item(int start, int end, int stn, int stnEnd, Set<Integer> selected, List<String> clips) {
 	}
 
 	private record Stream(int start, int end, int type, int pid, int subpathOffset, int group, int index, int refsStart,
-			int refsCount) {
+			int refsCount, int attributes) {
 	}
 
 	private static final class Filter {
 		private final byte[] b;
 		private final Map<String, Set<Integer>> retained;
+		private final Map<String, Map<Integer, AudioAttributes>> audioUpdates;
 		private final boolean dropDv;
 		private final List<Edit> edits = new ArrayList<>();
 		private final List<Item> items = new ArrayList<>();
@@ -87,10 +154,12 @@ public final class MplsShrinkFilter {
 		private boolean opaqueSubpathTail;
 		private boolean opaqueItemTail;
 
-		Filter(byte[] b, Map<String, Set<Integer>> retained, boolean dropDv) {
+		Filter(byte[] b, Map<String, Set<Integer>> retained, boolean dropDv,
+				Map<String, Map<Integer, AudioAttributes>> audioUpdates) {
 			this.b = b;
 			this.retained = retained;
 			this.dropDv = dropDv;
+			this.audioUpdates = audioUpdates;
 		}
 
 		byte[] run() {
@@ -108,7 +177,9 @@ public final class MplsShrinkFilter {
 				int end = end16(p, plEnd, "play item");
 				int start = p + 2;
 				need(start, 32, end, "play item header");
-				Set<Integer> selected = retained.get(text(start, 5));
+				List<String> clips = new ArrayList<>();
+				clips.add(text(start, 5));
+				Set<Integer> selected = retained.get(clips.getFirst());
 				int stn = start + 32;
 				if ((u8(start + 10) & 0x10) != 0) {
 					need(stn, 2, end, "angle header");
@@ -116,13 +187,15 @@ public final class MplsShrinkFilter {
 					check(angles > 0, "invalid angle count");
 					need(stn + 2, (angles - 1) * 10, end, "angle clips");
 					for (int a = 1; a < angles; a++) {
-						Set<Integer> other = retained.get(text(stn + 2 + (a - 1) * 10, 5));
+						String clip = text(stn + 2 + (a - 1) * 10, 5);
+						clips.add(clip);
+						Set<Integer> other = retained.get(clip);
 						check(Objects.equals(selected, other), "multi-angle clips have different selections");
 					}
 					stn += 2 + (angles - 1) * 10;
 				}
 				int stnEnd = end16(stn, end, "STN");
-				items.add(new Item(p, end, stn, stnEnd, selected));
+				items.add(new Item(p, end, stn, stnEnd, selected, clips));
 				p = end;
 			}
 			subpathMap = new int[subCount];
@@ -233,11 +306,12 @@ public final class MplsShrinkFilter {
 							p += 2 + n + (n & 1);
 						}
 					}
-					streams.add(new Stream(start, p, type, pid, subOffset, group, i, refsStart, refsCount));
+					streams.add(new Stream(start, p, type, pid, subOffset, group, i, refsStart, refsCount, entryEnd));
 				}
 			}
 			if (p != end || item.stnEnd != item.end)
 				opaqueItemTail = true;
+			Map<Integer, AudioAttributes> itemUpdates = audioUpdates(item, streams);
 			List<Stream> kept = new ArrayList<>();
 			Set<Integer> removed = new HashSet<>();
 			int[] newCounts = counts.clone();
@@ -272,6 +346,12 @@ public final class MplsShrinkFilter {
 			out.writeBytes(header);
 			for (Stream s : kept) {
 				byte[] data = Arrays.copyOfRange(b, s.start, s.end);
+				AudioAttributes attributes = itemUpdates.get(s.pid);
+				if (attributes != null && s.group == 1 && s.type == 1) {
+					data[s.attributes + 1 - s.start] = attributes.streamType();
+					data[s.attributes + 2
+							- s.start] = (byte) (attributes.channelLayout() << 4 | attributes.sampleRate());
+				}
 				if (s.subpathOffset >= 0) {
 					int old = u8(s.subpathOffset);
 					check(old < subpathMap.length, "invalid subpath reference");
@@ -305,6 +385,38 @@ public final class MplsShrinkFilter {
 				edit(item.start, item.start + 2, shortBytes(itemLength));
 				edit(stn, end, result);
 			}
+		}
+
+		private Map<Integer, AudioAttributes> audioUpdates(Item item, List<Stream> streams) {
+			Set<Integer> requested = new HashSet<>();
+			for (String clip : item.clips)
+				requested.addAll(audioUpdates.getOrDefault(clip, Map.of()).keySet());
+			Map<Integer, AudioAttributes> result = new HashMap<>();
+			for (int pid : requested) {
+				List<Stream> matches = streams.stream().filter(s -> s.pid == pid).toList();
+				String context = "clip " + item.clips + " PID 0x" + Integer.toHexString(pid);
+				check(matches.size() == 1, context + " is missing or ambiguous in STN");
+				Stream s = matches.getFirst();
+				check(s.group == 1 && s.type == 1, context + " is not primary in-mux audio");
+				check(item.selected == null || item.selected.contains(pid), context + " is not retained");
+				check(u8(s.attributes) >= 5, context + " has truncated audio attributes");
+				AudioAttributes original;
+				try {
+					original = new AudioAttributes(b[s.attributes + 1], u8(s.attributes + 2) >>> 4,
+							u8(s.attributes + 2) & 15);
+				} catch (IllegalArgumentException ex) {
+					throw fail(context + " has unsupported audio attributes");
+				}
+				AudioAttributes effective = null;
+				for (String clip : item.clips) {
+					AudioAttributes value = audioUpdates.getOrDefault(clip, Map.of()).getOrDefault(pid, original);
+					check(effective == null || effective.equals(value),
+							context + " has differing multi-angle attributes");
+					effective = value;
+				}
+				result.put(pid, effective);
+			}
+			return result;
 		}
 
 		private void validateMarks(int mark, int limit) {

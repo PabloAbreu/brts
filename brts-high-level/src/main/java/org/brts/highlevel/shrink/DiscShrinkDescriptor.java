@@ -23,8 +23,17 @@
 
 package org.brts.highlevel.shrink;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+
+import com.fasterxml.jackson.annotation.JsonAnySetter;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.databind.DeserializationContext;
+import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -44,6 +53,61 @@ public class DiscShrinkDescriptor {
 
 	/** Optional preferences keyed by five-digit playlist ID; null fields inherit the global preference. */
 	private Map<String, PlaylistPreferences> playlists;
+
+	/** Ordered global audio downgrade rules; null or empty leaves audio unchanged. */
+	private List<AudioDowngradeRule> audioDowngradeRules;
+
+	/** Predicates are optional wildcards; target is an AudioDownconversion enum name. */
+	@Getter
+	@Setter
+	@NoArgsConstructor
+	public static class AudioDowngradeRule {
+		@JsonDeserialize(using = StrictStringDeserializer.class)
+		private String audioType;
+
+		@JsonDeserialize(using = LanguagesDeserializer.class)
+		private List<String> languages;
+
+		@JsonDeserialize(using = StrictStringDeserializer.class)
+		private String target;
+
+		@JsonAnySetter
+		public void rejectUnknownKey(String key, Object value) {
+			throw new IllegalArgumentException("Unknown audio downgrade rule key: " + key);
+		}
+	}
+
+	/** Avoid Jackson's default number/boolean-to-string coercion in rule keys. */
+	public static class StrictStringDeserializer extends JsonDeserializer<String> {
+		@Override
+		public String deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+			if (!parser.hasToken(JsonToken.VALUE_STRING)) {
+				return (String) context.handleUnexpectedToken(String.class, parser);
+			}
+			return parser.getText();
+		}
+	}
+
+	/** Accept one string or an array of strings, without coercing other JSON values. */
+	public static class LanguagesDeserializer extends JsonDeserializer<List<String>> {
+		@Override
+		public List<String> deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+			if (parser.hasToken(JsonToken.VALUE_STRING)) {
+				return List.of(parser.getText());
+			}
+			if (!parser.hasToken(JsonToken.START_ARRAY)) {
+				return context.reportInputMismatch(List.class, "languages must be a string or an array of strings");
+			}
+			List<String> values = new ArrayList<>();
+			while (parser.nextToken() != JsonToken.END_ARRAY) {
+				if (!parser.hasToken(JsonToken.VALUE_STRING)) {
+					return context.reportInputMismatch(List.class, "languages array must contain only strings");
+				}
+				values.add(parser.getText());
+			}
+			return values;
+		}
+	}
 
 	/**
 	 * Language preferences for one playlist. Null fields inherit the corresponding global preference.

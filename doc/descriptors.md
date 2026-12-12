@@ -160,6 +160,84 @@ decisions that need no video conversion. Cleanup is manual. Do not delete or alt
 entries or job workspaces referenced by pending or active jobs. Once affected jobs are no
 longer needed, stale entries can be explicitly removed and new plans prepared.
 
+### Disc-shrink descriptor
+
+`high disc-shrink --descriptor` accepts an optional JSON object for global language filtering,
+per-playlist language overrides, and global audio downgrade rules. For example,
+[disc-shrink-config.json](../examples/disc-shrink-config.json) contains:
+
+```json
+{
+  "audioLanguages": ["eng", "fra", "spa"],
+  "audioDowngradeRules": [
+    { "audioType": "DTS-HD", "languages": "eng", "target": "DTS" },
+    { "audioType": "TrueHD", "languages": "eng", "target": "AC3_640_KBPS_5_1" },
+    { "languages": "spa", "target": "AC3_192_KBPS_STEREO" }
+  ]
+}
+```
+
+It retains English, French and Spanish audio plus tracks with unknown language. Eligible English
+DTS-HD is reduced to DTS core; eligible English TrueHD becomes AC-3 640 kbps 5.1; eligible Spanish
+audio of any type becomes AC-3 192 kbps stereo. French and unknown-language audio match no rule and
+are not converted. Subtitle filtering is not specified, so all subtitles are retained. The rules
+can be reused even when a disc contains none of the specified languages or source types.
+
+Global `audioLanguages` and `subtitleLanguages` are arrays of three-letter ISO 639-2 codes. Omitted
+or null lists retain all tracks in that category; an empty list selects no known language codes.
+Tracks with missing or `und` language metadata are always retained by language filtering. The
+optional `playlists` object maps five-digit playlist IDs to objects containing the same two language
+lists. A null or omitted override inherits its global list; an empty override selects no known
+codes. Unreferenced clips use global preferences. Different playlist selections for a shared
+reducible clip are rejected. There are no per-playlist downgrade rules.
+
+`audioDowngradeRules` is an optional ordered array of objects. Omitted, null or empty means no audio
+conversion, preserving legacy behavior. Each object has these properties:
+
+- `audioType` is optional: `DTS-HD`, `DTS`, `TrueHD`, `E-AC-3`, or `AC-3`. `DTS-HD` covers both
+  HRA and MA; `DTS` means core DTS, not DTS Express. Omitted, null, `*`, or `all` matches any
+  audio type, including other supported types. Matching is case-insensitive.
+- `languages` is optional: one three-letter language string or a nonempty array of such strings.
+  Omitted, null, `*`, or `all` matches any language. Matching is case-insensitive; a wildcard
+  cannot be mixed with language codes in an array. A missing or blank track language is normalized
+  to `und` and matches only a wildcard or explicit `und`.
+- `target` is required and must be an existing mode: `DTS`, `AC3_640_KBPS_5_1`, or
+  `AC3_192_KBPS_STEREO`. Missing or invalid targets and invalid types, language codes or shapes
+  are validation errors.
+
+Rules are evaluated in array order **after** language filtering, independently for each retained
+audio track. The first matching rule compatible with the source wins; a matching but incompatible
+rule is skipped and evaluation continues. If none applies, the audio is unchanged. For example,
+an impossible explicit source/target pair is permitted as a reusable rule, not an error. Conversion
+is requested even if the source clip already fits its budget.
+
+Compatibility is deliberately conservative, using available inventory metadata without extra
+probing during rule selection:
+
+- `DTS` applies only to DTS-HD HRA/MA and extracts the DTS core.
+- Both AC-3 modes require a known source channel count at least as large as the target: six for
+  `AC3_640_KBPS_5_1`, two for `AC3_192_KBPS_STEREO`. Unknown or insufficient counts skip the rule.
+- AC-3 640 never applies to AC-3 input. AC-3 192 applies to AC-3 input only when the source bitrate
+  is known and greater than 192 kbps; an unknown or lower/equal bitrate skips the rule.
+
+Blu-ray inventory metadata often does not provide an exact channel count for TrueHD or DTS-HD,
+so these AC-3 conversions may be skipped even when the elementary stream has enough channels.
+No additional audio probing is performed to fill in missing values.
+
+Later rules are rejected as structurally shadowed if one earlier rule's type predicate **and**
+language predicate each cover the later rule, regardless of target compatibility. This includes
+wildcards and language-list supersets. Validation reports the conflicting rule indices and keys;
+partial overlaps are legal and keep their order. Put narrower rules before broader ones, but note
+that a broader earlier rule is rejected even when its target would be inapplicable to a later rule.
+Unknown properties inside a rule are rejected. The shared mapper may ignore unknown properties at
+the descriptor root, so use the exact root property names shown above.
+
+Unsupported or unsafe clips, including those for which playlist metadata cannot be safely updated,
+are kept unchanged rather than partially converted. Lower-level runtime validation remains
+authoritative; failed clip conversions restore the original M2TS/CLPI pair. Successful conversions
+update playlist audio metadata from actual output CLPI; metadata publication failures trigger
+rollback. The final whole-output size limit still applies.
+
 ### CLPI regeneration and UHD metadata
 
 `brts low clip-regen` keeps its existing `--input`, `--output`, `--clip-name`, and `--json` arguments. An optional

@@ -98,7 +98,8 @@ applies to conversion failures or reductions that exceed their budgets.
 The source is not modified. `--engine` accepts the same engines as `low m2ts-shrink`; when omitted,
 the configured `brts.video.converter.engine` is used.
 
-An optional `--descriptor` JSON file selects audio and subtitle languages independently. Global
+An optional `--descriptor` JSON file selects audio and subtitle languages independently and can
+specify global, ordered audio downgrade rules. Global
 null lists retain all tracks. For a non-null list, matching ISO 639-2 codes are retained; streams
 with missing or `und` language metadata are retained conservatively. Playlist preferences override
 the corresponding global list; null override fields inherit and empty lists select no known
@@ -116,6 +117,21 @@ language codes. All tracks matching a selected code are retained. For example:
 	}
 }
 ```
+
+After language selection, `audioDowngradeRules` applies the first matching **compatible** rule
+to each retained audio track; a matching but incompatible rule falls through to the next one.
+Omitting the array, setting it to null, or supplying an empty array preserves legacy behavior:
+retained audio is not converted. Rules are global, including for playlist overrides; tracks
+removed by language filtering are never converted. A shared clip still requires compatible
+playlist selections. Reusable rules that match no retained track or have an impossible explicit
+source/target combination are allowed. Structurally shadowed rules are rejected even if the
+earlier rule's target would be incompatible. Unsupported or unsafe clips remain unchanged.
+
+For example, [the disc-shrink config](../examples/disc-shrink-config.json) extracts DTS cores
+from English DTS-HD, converts eligible English TrueHD to AC-3 640 kbps 5.1, and converts eligible
+Spanish audio of any type to AC-3 192 kbps stereo; French audio is retained without conversion.
+See the [disc-shrink descriptor](descriptors.md#disc-shrink-descriptor) for the exact JSON shape,
+wildcards, ordering, validation and compatibility requirements.
 
 Every MPLS is inventoried, including playlists not referenced by the disc index; unreferenced
 clips use global preferences. Conflicting playlist selections for a shared clip fail preflight.

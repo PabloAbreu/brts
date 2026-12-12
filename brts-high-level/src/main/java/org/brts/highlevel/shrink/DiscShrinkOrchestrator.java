@@ -55,15 +55,18 @@ import org.brts.lowlevel.model.mpls.MoviePlaylist;
 import org.brts.lowlevel.model.mpls.PlayItem;
 import org.brts.lowlevel.model.mpls.PlayItemStream;
 import org.brts.lowlevel.model.mpls.SubPath;
+import org.brts.lowlevel.parser.ClipInfoParser;
 import org.brts.lowlevel.parser.MoviePlaylistParser;
 import org.brts.lowlevel.shrink.BatchWholeM2tsConverter;
 import org.brts.lowlevel.shrink.M2tsShrinkCache;
 import org.brts.lowlevel.shrink.M2tsShrinkConfig;
+import org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion;
 import org.brts.lowlevel.shrink.M2tsShrinkInputResolver;
 import org.brts.lowlevel.shrink.M2tsShrinkInventory;
 import org.brts.lowlevel.shrink.M2tsShrinkPlan;
 import org.brts.lowlevel.shrink.M2tsShrinkPlanner;
 import org.brts.lowlevel.shrink.MplsShrinkFilter;
+import org.brts.lowlevel.shrink.MplsShrinkFilter.AudioAttributes;
 import org.brts.lowlevel.shrink.WholeM2tsConverter;
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 
@@ -125,8 +128,20 @@ public final class DiscShrinkOrchestrator {
 		List<String> diagnostics = new ArrayList<>();
 		log.info("Scanning disc clips and playlists for reducible files");
 		Inventory inventory = inventory(source, diagnostics);
-		DiscShrinkPlanner.Plan plan = new DiscShrinkPlanner().plan(descriptor, inventory.playlists(), inventory.clips(),
-				inventory.fixedBytes(), targetBytes);
+		DiscShrinkPlanner planner = new DiscShrinkPlanner();
+		List<DiscShrinkPlanner.Clip> planningClips = inventory.clips();
+		DiscShrinkPlanner.Plan plan;
+		while (true) {
+			plan = planner.plan(descriptor, inventory.playlists(), planningClips, inventory.fixedBytes(), targetBytes);
+			Set<String> unsafe = preflightAudio(inventory, plan, diagnostics);
+			if (unsafe.isEmpty()) {
+				break;
+			}
+			planningClips = planningClips.stream()
+					.map(clip -> unsafe.contains(clip.id()) ? new DiscShrinkPlanner.Clip(clip.id(), clip.sourceBytes(),
+							clip.streams(), clip.hasEmbeddedIgs(), false) : clip)
+					.toList();
+		}
 		Set<String> reducibleIds = plan.clips().values().stream().filter(DiscShrinkPlanner.ClipPlan::reducible)
 				.map(DiscShrinkPlanner.ClipPlan::clipId).collect(Collectors.toSet());
 		log.info("Disc shrink plan: {} clips, {} reducible, {} kept unchanged; fixed={} bytes, target={} bytes",
@@ -155,6 +170,7 @@ public final class DiscShrinkOrchestrator {
 		Set<String> changedClips = new HashSet<>();
 		List<String> failedClips = new ArrayList<>();
 		Map<String, Set<Integer>> keptPids = new HashMap<>();
+		Map<String, Map<Integer, AudioAttributes>> audioUpdates = new HashMap<>();
 		int clipIndex = 0;
 		for (String clipId : reducibleIds.stream().sorted().toList()) {
 			DiscShrinkPlanner.ClipPlan clipPlan = plan.clips().get(clipId);
@@ -166,7 +182,8 @@ public final class DiscShrinkOrchestrator {
 					reducibleIds.size(), sourceM2ts, clipPlan.sourceBytes(), clipPlan.targetBytes());
 			Set<Integer> keep = retainedPids(inventory.metadata().get(clipId).inventory(), clipPlan);
 			boolean pidFilter = hasRemovedAudioOrSubtitle(inventory.metadata().get(clipId).inventory(), keep);
-			if (!pidFilter && clipPlan.targetBytes() >= clipPlan.sourceBytes()) {
+			if (!pidFilter && clipPlan.audioDownconversions().isEmpty()
+					&& clipPlan.targetBytes() >= clipPlan.sourceBytes()) {
 				log.info("Copying {}.m2ts unchanged: already within budget and no streams to remove", clipId);
 				copyPair(sourceM2ts, sourceClpi, outputM2ts, outputClpi);
 				continue;
@@ -175,6 +192,7 @@ public final class DiscShrinkOrchestrator {
 				M2tsShrinkConfig config = new M2tsShrinkConfig();
 				config.setAudioPids(clipPlan.retainedAudioPids());
 				config.setSubtitlePids(clipPlan.retainedSubtitlePids());
+				config.setAudioDownconversions(clipPlan.audioDownconversions());
 				log.info("Analyzing and preparing extraction for {}.m2ts", clipId);
 				M2tsShrinkInputResolver resolver = new M2tsShrinkInputResolver();
 				M2tsShrinkInventory counts = resolver.resolve(source, clipId);
@@ -182,7 +200,8 @@ public final class DiscShrinkOrchestrator {
 						destination, null);
 				M2tsShrinkPlan clipShrink = new M2tsShrinkPlanner().plan(counts, clipId, config,
 						Math.max(1, clipPlan.targetBytes()), engine);
-				if (clipShrink.decision() == M2tsShrinkPlan.Decision.AUDIO_PID_REMOVAL_FITS_ESTIMATE) {
+				if (clipPlan.audioDownconversions().isEmpty()
+						&& clipShrink.decision() == M2tsShrinkPlan.Decision.AUDIO_PID_REMOVAL_FITS_ESTIMATE) {
 					log.info("Reducing {}.m2ts by removing unselected streams without video conversion", clipId);
 					writeFiltered(prepared, counts, clipPlan, outputM2ts, outputClpi);
 				} else {
@@ -194,6 +213,8 @@ public final class DiscShrinkOrchestrator {
 				if (!Files.isRegularFile(outputM2ts) || !Files.isRegularFile(outputClpi)) {
 					throw new IOException("Conversion did not produce a complete M2TS/CLPI pair");
 				}
+				Map<Integer, AudioAttributes> actualAudio = actualAudioAttributes(outputClpi,
+						clipPlan.audioDownconversions());
 				long outputBytes = Files.size(outputM2ts);
 				log.info("Finished {}.m2ts: source={} bytes, output={} bytes, saved={} bytes", clipId,
 						clipPlan.sourceBytes(), outputBytes, clipPlan.sourceBytes() - outputBytes);
@@ -205,6 +226,9 @@ public final class DiscShrinkOrchestrator {
 				}
 				changedClips.add(clipId);
 				keptPids.put(clipId, keep);
+				if (!actualAudio.isEmpty()) {
+					audioUpdates.put(clipId, actualAudio);
+				}
 			} catch (Exception e) {
 				log.warn(
 						"Could not reduce {}.m2ts; restoring original M2TS/CLPI pair. sourceM2ts={}, sourceClpi={}, outputM2ts={}, outputClpi={}, sourceBytes={}, targetBytes={}, engine={}, retainedPids={}, pidFilter={}",
@@ -224,7 +248,7 @@ public final class DiscShrinkOrchestrator {
 
 		if (!changedClips.isEmpty()) {
 			try {
-				publishMetadata(destination, inventory, changedClips, keptPids);
+				publishMetadata(destination, inventory, changedClips, keptPids, audioUpdates);
 			} catch (Exception e) {
 				log.warn("Metadata update failed; restoring all changed clips and metadata", e);
 				restoreChanged(source, destination, inventory, changedClips, e);
@@ -430,14 +454,7 @@ public final class DiscShrinkOrchestrator {
 			if (subPathIgs.contains(clipId)) {
 				log.debug("Clip {}: playlist references this clip as a menu SubPath", clipId);
 			}
-			List<DiscShrinkPlanner.Stream> streams = tracks.stream()
-					.map(t -> new DiscShrinkPlanner.Stream(t.pid(),
-							t.codingType() != null && t.codingType().isAudio() ? DiscShrinkPlanner.StreamKind.AUDIO
-									: t.codingType() != null && t.codingType().isSubtitle()
-											? DiscShrinkPlanner.StreamKind.SUBTITLE
-											: DiscShrinkPlanner.StreamKind.OTHER,
-							t.language()))
-					.toList();
+			List<DiscShrinkPlanner.Stream> streams = tracks.stream().map(DiscShrinkPlanner.Stream::new).toList();
 			clips.add(new DiscShrinkPlanner.Clip(clipId, clip.getValue(), streams, hasIgs, supported));
 		}
 		long fixed = 0;
@@ -646,8 +663,137 @@ public final class DiscShrinkOrchestrator {
 		return unsafe;
 	}
 
+	/** Preflight before copying; unsafe clips are removed from the reducible budget and the plan is rebuilt. */
+	private static Set<String> preflightAudio(Inventory inventory, DiscShrinkPlanner.Plan plan,
+			List<String> diagnostics) {
+		Set<String> unsafe = new HashSet<>();
+		Map<String, Map<Integer, AudioAttributes>> prospective = new LinkedHashMap<>();
+		for (var clip : plan.clips().values().stream().sorted(Comparator.comparing(DiscShrinkPlanner.ClipPlan::clipId))
+				.toList()) {
+			if (clip.audioDownconversions().isEmpty()) {
+				continue;
+			}
+			try {
+				var metadata = inventory.metadata().get(clip.clipId());
+				Map<Integer, AudioAttributes> source = readAudioAttributes(metadata.inventory().clpiPath(),
+						clip.audioDownconversions().keySet());
+				Map<Integer, AudioAttributes> updates = new LinkedHashMap<>();
+				for (var conversion : clip.audioDownconversions().entrySet()) {
+					int pid = conversion.getKey();
+					AudioAttributes original = source.get(pid);
+					var track = metadata.inventory().tracks().stream().filter(t -> t.pid() == pid).toList();
+					if (track.size() != 1 || track.getFirst().codingType() == null || track.getFirst().codingType()
+							.getCodingTypeByte() != Byte.toUnsignedInt(original.streamType())) {
+						throw new IOException("CLPI audio coding type disagrees with inventory for PID " + pid);
+					}
+					updates.put(pid, switch (conversion.getValue()) {
+					case DTS -> new AudioAttributes((byte) 0x82, original.channelLayout(), original.sampleRate());
+					case AC3_640_KBPS_5_1 -> new AudioAttributes((byte) 0x81, 6, 1);
+					case AC3_192_KBPS_STEREO -> new AudioAttributes((byte) 0x81, 3, 1);
+					});
+				}
+				prospective.put(clip.clipId(), updates);
+			} catch (IOException | RuntimeException e) {
+				unsafe.add(clip.clipId());
+				diagnostics.add("Clip " + clip.clipId() + ": audio CLPI preflight failed; copied unchanged: "
+						+ failureReason(e));
+			}
+		}
+		for (var playlist : inventory.playlistBytes().entrySet()) {
+			Set<String> references;
+			try {
+				references = playlistClipIds(playlist.getValue());
+			} catch (RuntimeException e) {
+				unsafe.addAll(prospective.keySet());
+				diagnostics.add("Playlist " + playlist.getKey() + " audio preflight failed: " + failureReason(e));
+				continue;
+			}
+			Map<String, Set<Integer>> retained = new LinkedHashMap<>();
+			Map<String, Map<Integer, AudioAttributes>> updates = new LinkedHashMap<>();
+			for (var clip : plan.clips().values()) {
+				if (clip.reducible() && references.contains(clip.clipId()) && !unsafe.contains(clip.clipId())) {
+					retained.put(clip.clipId(),
+							retainedPids(inventory.metadata().get(clip.clipId()).inventory(), clip));
+					if (prospective.containsKey(clip.clipId())) {
+						updates.put(clip.clipId(), prospective.get(clip.clipId()));
+					}
+				}
+			}
+			if (updates.isEmpty()) {
+				continue;
+			}
+			for (String id : updates.keySet()) {
+				try {
+					MplsShrinkFilter.preflightAudioUpdates(playlist.getValue(), Map.of(id, retained.get(id)),
+							dropsDolbyVision(inventory.metadata().get(id)), Map.of(id, updates.get(id)));
+				} catch (RuntimeException e) {
+					unsafe.add(id);
+					diagnostics.add("Playlist " + playlist.getKey() + ": clip " + id
+							+ " audio preflight failed; copied unchanged: " + failureReason(e));
+				}
+			}
+			// Replan after any singleton failure before checking combinations involving that clip.
+			if (updates.keySet().stream().anyMatch(unsafe::contains)) {
+				continue;
+			}
+			try {
+				boolean dropDv = retained.keySet().stream()
+						.anyMatch(id -> dropsDolbyVision(inventory.metadata().get(id)));
+				MplsShrinkFilter.preflightAudioUpdates(playlist.getValue(), retained, dropDv, updates);
+			} catch (RuntimeException e) {
+				unsafe.addAll(updates.keySet());
+				diagnostics.add("Playlist " + playlist.getKey()
+						+ " combined audio preflight failed; referenced conversion clips copied unchanged: "
+						+ failureReason(e));
+			}
+		}
+		return unsafe;
+	}
+
+	private static Map<Integer, AudioAttributes> readAudioAttributes(Path clpi, Set<Integer> pids) throws IOException {
+		if (pids.isEmpty()) {
+			return Map.of();
+		}
+		var streams = new ClipInfoParser().parse(clpi).getStreams();
+		if (streams == null) {
+			throw new IOException("Missing CLPI streams: " + clpi);
+		}
+		Map<Integer, AudioAttributes> result = new LinkedHashMap<>();
+		for (int pid : pids) {
+			var matches = streams.stream().filter(stream -> stream.getPid() == pid).toList();
+			if (matches.size() != 1 || matches.getFirst().getCodingType() == null
+					|| matches.getFirst().getAudioChannelLayout() == null
+					|| matches.getFirst().getSampleRate() == null) {
+				throw new IOException("Missing or ambiguous CLPI audio attributes for PID " + pid + " in " + clpi);
+			}
+			var stream = matches.getFirst();
+			result.put(pid, new AudioAttributes((byte) stream.getCodingType().getCodingTypeByte(),
+					stream.getAudioChannelLayout(), stream.getSampleRate()));
+		}
+		return result;
+	}
+
+	private static Map<Integer, AudioAttributes> actualAudioAttributes(Path clpi,
+			Map<Integer, AudioDownconversion> conversions) throws IOException {
+		Map<Integer, AudioAttributes> actual = readAudioAttributes(clpi, conversions.keySet());
+		for (var conversion : conversions.entrySet()) {
+			AudioAttributes attributes = actual.get(conversion.getKey());
+			boolean valid = switch (conversion.getValue()) {
+			case DTS -> Byte.toUnsignedInt(attributes.streamType()) == 0x82;
+			case AC3_640_KBPS_5_1 -> attributes.equals(new AudioAttributes((byte) 0x81, 6, 1));
+			case AC3_192_KBPS_STEREO -> attributes.equals(new AudioAttributes((byte) 0x81, 3, 1));
+			};
+			if (!valid) {
+				throw new IOException("Output CLPI audio attributes do not match " + conversion.getValue() + " for PID "
+						+ conversion.getKey() + " in " + clpi);
+			}
+		}
+		return actual;
+	}
+
 	private void publishMetadata(Path destination, Inventory inventory, Set<String> changed,
-			Map<String, Set<Integer>> keptPids) throws IOException {
+			Map<String, Set<Integer>> keptPids, Map<String, Map<Integer, AudioAttributes>> audioUpdates)
+			throws IOException {
 		Map<Path, byte[]> updates = new LinkedHashMap<>();
 		for (var playlist : inventory.playlistBytes().entrySet()) {
 			Map<String, Set<Integer>> relevant = new HashMap<>();
@@ -659,7 +805,13 @@ public final class DiscShrinkOrchestrator {
 			if (relevant.isEmpty())
 				continue;
 			boolean dropDv = relevant.keySet().stream().anyMatch(id -> dropsDolbyVision(inventory.metadata().get(id)));
-			byte[] filtered = MplsShrinkFilter.filter(playlist.getValue(), relevant, dropDv);
+			Map<String, Map<Integer, AudioAttributes>> relevantAudio = new HashMap<>();
+			for (String id : relevant.keySet()) {
+				if (audioUpdates.containsKey(id)) {
+					relevantAudio.put(id, audioUpdates.get(id));
+				}
+			}
+			byte[] filtered = MplsShrinkFilter.filter(playlist.getValue(), relevant, dropDv, relevantAudio);
 			if (!Arrays.equals(filtered, playlist.getValue()))
 				updates.put(destination.resolve(playlist.getKey()), filtered);
 		}
