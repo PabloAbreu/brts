@@ -52,7 +52,12 @@ public record M2tsShrinkInventory(Path m2tsPath, Path clpiPath, long sourceBytes
 
 	/** Byte size is exact for present source packets; it does not predict remux output overhead. */
 	public record Track(int pid, StreamCodingType codingType, String language, Integer declaredBitrateKbps,
-			long sourcePacketCount) {
+			long sourcePacketCount, Integer channels, Integer sampleRateHz) {
+		public Track(int pid, StreamCodingType codingType, String language, Integer declaredBitrateKbps,
+				long sourcePacketCount) {
+			this(pid, codingType, language, declaredBitrateKbps, sourcePacketCount, null, null);
+		}
+
 		public long sourceTransportBytes() {
 			return Math.multiplyExact(sourcePacketCount, 192L);
 		}

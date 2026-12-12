@@ -81,7 +81,7 @@ class M2tsShrinkCacheTest {
 	}
 
 	@Test
-	void sortsSelectionButDistinguishesNullAndEmptyAndIgnoresBitrateHints() throws Exception {
+	void sortsSelectionButDistinguishesNullAndEmpty() throws Exception {
 		Fixture fixture = fixture();
 		AtomicInteger discoveries = new AtomicInteger();
 		AtomicInteger extractions = new AtomicInteger();
@@ -90,7 +90,6 @@ class M2tsShrinkCacheTest {
 		config.setAudioPids(List.of(0x1102, 0x1100));
 		var first = cache.prepare(fixture.root, "00001", config, fixture.output, null);
 		config.setAudioPids(List.of(0x1100, 0x1102));
-		config.getMinimumAudioBitrateKbps().put(0x1100, 192);
 		assertThat(cache.prepare(fixture.root, "00001", config, fixture.output, null).cache().reference())
 				.isEqualTo(first.cache().reference());
 		assertThat(extractions).hasValue(1);

@@ -138,7 +138,7 @@ public class M2tsShrinkCli {
 
 		@Override
 		public String getDescription() {
-			return "Cache selected streams and plan shrink; --defer postpones encoding/muxing (other decisions: plan only)";
+			return "Cache selected streams, downconvert configured audio and shrink video when needed; --defer postpones conversion/muxing";
 		}
 
 		@Override
@@ -171,9 +171,9 @@ public class M2tsShrinkCli {
 				Files.writeString(reportPath, json);
 				System.out.println("M2TS shrink plan → " + reportPath);
 			}
-			if (plan.decision() != M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED) {
+			if (plan.decision() == M2tsShrinkPlan.Decision.AUDIO_PID_REMOVAL_FITS_ESTIMATE) {
 				System.err.println("Decision: " + plan.decision()
-						+ " (no conversion/muxing; extraction cache retained at " + cache.cache().directory() + ")");
+						+ " (selection-only estimate; extraction cache retained at " + cache.cache().directory() + ")");
 				return;
 			}
 			var converter = new BatchWholeM2tsConverter(opts.engine, executor, metadataReader);

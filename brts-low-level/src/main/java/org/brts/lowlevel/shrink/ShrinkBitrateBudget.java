@@ -42,8 +42,13 @@ public final class ShrinkBitrateBudget {
 				throw new IllegalArgumentException("Invalid packet count/codec for PID " + track.pid());
 			}
 			if (retainedPids.contains(track.pid()) && !track.codingType().isVideo()) {
-				retained = retained
-						.add(BigInteger.valueOf(track.sourcePacketCount()).multiply(BigInteger.valueOf(192)));
+				var converted = plan.audioConversionEstimates().get(track.pid());
+				if (converted != null) {
+					retained = retained.add(BigInteger.valueOf(converted.estimatedTransportBytes()));
+				} else {
+					retained = retained
+							.add(BigInteger.valueOf(track.sourcePacketCount()).multiply(BigInteger.valueOf(192)));
+				}
 			}
 		}
 		// In addition to planner safety, reserve 2% of target for fresh PES/PSI/adaptation overhead.

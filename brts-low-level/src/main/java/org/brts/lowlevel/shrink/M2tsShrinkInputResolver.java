@@ -71,8 +71,11 @@ public final class M2tsShrinkInputResolver {
 		var original = metadata.inventory();
 		return new M2tsShrinkInventory(original.m2tsPath(), original.clpiPath(), original.sourceBytes(),
 				original.duration90k(),
-				original.tracks().stream().map(t -> new M2tsShrinkInventory.Track(t.pid(), t.codingType(), t.language(),
-						t.declaredBitrateKbps(), counts.getOrDefault(t.pid(), 0L))).toList());
+				original.tracks().stream()
+						.map(t -> new M2tsShrinkInventory.Track(t.pid(), t.codingType(), t.language(),
+								t.declaredBitrateKbps(), counts.getOrDefault(t.pid(), 0L), t.channels(),
+								t.sampleRateHz()))
+						.toList());
 	}
 
 	/** Bounded metadata discovery only; full transport counts are supplied by extraction during shrink planning. */
@@ -131,7 +134,7 @@ public final class M2tsShrinkInputResolver {
 			if (stream.getLanguage() == null)
 				stream.setLanguage(clipStream.getLanguage());
 			return new M2tsShrinkInventory.Track(stream.getPid(), stream.getCodingType(), stream.getLanguage(),
-					stream.getBitrateKbps(), 0L);
+					stream.getBitrateKbps(), 0L, stream.getChannels(), stream.getSampleRateHz());
 		}).toList();
 		return new Metadata(new M2tsShrinkInventory(m2ts, clpi, bytes, duration90k, tracks), streamInfo,
 				clipInfo.getApplicationType(), clipInfo.isAtcDelta());

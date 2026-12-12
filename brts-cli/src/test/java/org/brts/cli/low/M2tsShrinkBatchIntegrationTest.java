@@ -125,8 +125,7 @@ class M2tsShrinkBatchIntegrationTest {
 		Path playlist = sourceRoot.resolve("BDMV/PLAYLIST/00000.mpls");
 		String playlistHash = SourceFingerprint.sha256(playlist);
 		Path selection = temp.resolve("shrink-config.json");
-		Files.writeString(selection, "{\"audioPids\":[4353],\"subtitlePids\":" + (subtitles ? "[4608]" : "[]")
-				+ ",\"audioDowngrades\":{}," + "\"minimumAudioBitrateKbps\":{},\"fixedAudioBitrateKbps\":{}}");
+		Files.writeString(selection, "{\"audioPids\":[4353],\"subtitlePids\":" + (subtitles ? "[4608]" : "[]") + "}");
 		Path destination = temp.resolve("destination");
 		Path report = temp.resolve("report.json");
 		// ABR needs several GOPs to converge; tiny two-second encodes can legitimately exceed the estimate.

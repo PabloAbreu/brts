@@ -92,15 +92,16 @@ class M2tsShrinkPlannerTest {
 	}
 
 	@Test
-	void unspecifiedAudioSelectionAllowsOnlyValidRetainedDowngrades() {
-		var inventory = inventory(20_000, track(0x1100, StreamCodingType.DTS, 10),
+	void unspecifiedAudioSelectionAllowsOnlyValidRetainedDownconversions() {
+		var inventory = inventory(20_000, track(0x1100, StreamCodingType.DTS_HD, 10, 6, 48_000, 1500),
 				track(0x1101, StreamCodingType.DOLBY_AC3, 10),
 				track(0x1200, StreamCodingType.PRESENTATION_GRAPHICS, 5));
 		var config = new M2tsShrinkConfig();
-		config.setAudioDowngrades(Map.of(0x1100, M2tsShrinkConfig.AudioDowngrade.DTS_TO_AC3));
+		config.setAudioDownconversions(Map.of(0x1100, M2tsShrinkConfig.AudioDownconversion.DTS));
 		var plan = planner.plan(inventory, "00001", config, 30_000, Engine.FFMPEG);
 		assertThat(plan.retainedAudioPids()).containsExactly(0x1100, 0x1101);
 		assertThat(plan.exactDroppedTransportBytes()).isZero();
+		assertThat(plan.plannedAudioDownconversions()).containsEntry(0x1100, M2tsShrinkConfig.AudioDownconversion.DTS);
 
 		for (var selection : List.of(List.<Integer>of(), List.of(0x1101))) {
 			config.setAudioPids(selection);
@@ -109,13 +110,13 @@ class M2tsShrinkPlannerTest {
 		}
 		config.setAudioPids(null);
 		for (int pid : List.of(0x1102, 0x1200)) {
-			config.setAudioDowngrades(Map.of(pid, M2tsShrinkConfig.AudioDowngrade.DTS_TO_AC3));
+			config.setAudioDownconversions(Map.of(pid, M2tsShrinkConfig.AudioDownconversion.DTS));
 			assertThatThrownBy(() -> config.validate(inventory)).isInstanceOf(IllegalArgumentException.class)
 					.hasMessageContaining("must be a retained audio PID");
 		}
-		config.setAudioDowngrades(Map.of(0x1101, M2tsShrinkConfig.AudioDowngrade.DTS_TO_AC3));
+		config.setAudioDownconversions(Map.of(0x1101, M2tsShrinkConfig.AudioDownconversion.DTS));
 		assertThatThrownBy(() -> config.validate(inventory)).isInstanceOf(IllegalArgumentException.class)
-				.hasMessageContaining("requires a DTS-family PID");
+				.hasMessageContaining("requires a DTS-HD HRA/MA");
 	}
 
 	@Test
@@ -135,7 +136,7 @@ class M2tsShrinkPlannerTest {
 		assertThat(plan.safetyReserveBytes()).isEqualTo(300);
 		assertThat(plan.retainedAudioPids()).containsExactly(0x1100);
 		assertThat(plan.removedPids()).containsExactlyInAnyOrder(0x1101, 0x1200);
-		assertThat(plan.status()).isEqualTo("PLAN_ONLY");
+		assertThat(plan.status()).isEqualTo("PLANNED");
 	}
 
 	@Test
@@ -152,36 +153,35 @@ class M2tsShrinkPlannerTest {
 	}
 
 	@Test
-	void validatesWhitelistTypeAndDowngradeCompatibility() {
+	void validatesWhitelistTypeAndDownconversionCompatibility() {
 		var inventory = inventory(10_000, track(0x1011, StreamCodingType.H264_AVC, 30),
-				track(0x1100, StreamCodingType.DOLBY_AC3, 10));
+				track(0x1100, StreamCodingType.DOLBY_AC3, 10, 6, 48_000, 448));
 		M2tsShrinkConfig config = new M2tsShrinkConfig();
 		config.setAudioPids(List.of(0x1011));
 		assertThatThrownBy(() -> planner.plan(inventory, "00001", config, 1_000, Engine.FFMPEG))
 				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("non-audio");
 
 		config.setAudioPids(List.of(0x1100));
-		config.setAudioDowngrades(Map.of(0x1100, M2tsShrinkConfig.AudioDowngrade.REMOVE_DTS_HD_EXTENSION));
-		assertThatThrownBy(() -> planner.plan(inventory, "00001", config, 1_000, Engine.FFMPEG))
-				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("DTS-HD");
+		config.setAudioDownconversions(Map.of(0x1100, M2tsShrinkConfig.AudioDownconversion.AC3_640_KBPS_5_1));
+		assertThat(planner.plan(inventory, "00001", config, 1_000, Engine.FFMPEG).plannedAudioDownconversions())
+				.containsEntry(0x1100, M2tsShrinkConfig.AudioDownconversion.AC3_640_KBPS_5_1);
 	}
 
 	@Test
-	void audioDowngradeAndMinimumRateHintsAreNotCreditedAsSavings() {
-		var inventory = inventory(50_000, track(0x1011, StreamCodingType.H264_AVC, 100),
-				track(0x1100, StreamCodingType.DTS, 100));
+	void audioDownconversionEstimateIsAppliedBeforeVideoBudgeting() {
+		var inventory = inventory(326_400, track(0x1011, StreamCodingType.H264_AVC, 100),
+				track(0x1100, StreamCodingType.DTS_HD, 1600, 6, 48_000, 2500));
 		M2tsShrinkConfig config = new M2tsShrinkConfig();
 		config.setAudioPids(List.of(0x1100));
-		config.setAudioDowngrades(Map.of(0x1100, M2tsShrinkConfig.AudioDowngrade.DTS_TO_AC3));
-		config.setMinimumAudioBitrateKbps(Map.of(0x1100, 768));
+		config.setAudioDownconversions(Map.of(0x1100, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
 
-		var plan = planner.plan(inventory, "00003", config, 49_000, Engine.NVENCC);
+		var plan = planner.plan(inventory, "00003", config, 300_000, Engine.NVENCC);
 
 		assertThat(plan.exactDroppedTransportBytes()).isZero();
-		assertThat(plan.estimatedBytesAfterPidRemoval()).isEqualTo(50_000);
-		assertThat(plan.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED);
-		assertThat(plan.warnings()).anyMatch(message -> message.contains("not executed"));
-		assertThat(plan.warnings()).anyMatch(message -> message.contains("not used for the exact source-PID"));
+		assertThat(plan.estimatedBytesAfterPidRemoval()).isEqualTo(326_400);
+		assertThat(plan.estimatedBytesAfterAudioDownconversion()).isLessThan(plan.estimatedBytesAfterPidRemoval());
+		assertThat(plan.audioConversionEstimates().get(0x1100).assumedBitrateKbps()).isEqualTo(192);
+		assertThat(plan.decision()).isEqualTo(M2tsShrinkPlan.Decision.AUDIO_CONVERSION_FITS_ESTIMATE);
 	}
 
 	@Test
@@ -199,6 +199,12 @@ class M2tsShrinkPlannerTest {
 	}
 
 	private static M2tsShrinkInventory.Track track(int pid, StreamCodingType type, long packets) {
-		return new M2tsShrinkInventory.Track(pid, type, "eng", null, packets);
+		return new M2tsShrinkInventory.Track(pid, type, "eng", null, packets, type != null && type.isAudio() ? 2 : null,
+				type != null && type.isAudio() ? 48_000 : null);
+	}
+
+	private static M2tsShrinkInventory.Track track(int pid, StreamCodingType type, long packets, int channels,
+			int sampleRate, int bitrate) {
+		return new M2tsShrinkInventory.Track(pid, type, "eng", bitrate, packets, channels, sampleRate);
 	}
 }

@@ -28,22 +28,28 @@ import java.util.Map;
 
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 
-/** Immutable analysis-only result. No conversion or filtering has been executed. */
+/** Immutable shrink plan with PID-removal and explicit audio-downconversion estimates. */
 public record M2tsShrinkPlan(String status, M2tsShrinkInput input, long targetBytes, long safetyReserveBytes,
-		long sourceBytes, long exactDroppedTransportBytes, long estimatedBytesAfterPidRemoval, Decision decision,
-		List<Integer> retainedAudioPids, List<Integer> retainedSubtitlePids, List<Integer> removedPids,
-		Map<Integer, M2tsShrinkConfig.AudioDowngrade> plannedAudioDowngrades, Engine engine, List<String> warnings) {
+		long sourceBytes, long exactDroppedTransportBytes, long estimatedBytesAfterPidRemoval,
+		long estimatedBytesAfterAudioDownconversion, Decision decision, List<Integer> retainedAudioPids,
+		List<Integer> retainedSubtitlePids, List<Integer> removedPids,
+		Map<Integer, M2tsShrinkConfig.AudioDownconversion> plannedAudioDownconversions,
+		Map<Integer, AudioConversionEstimate> audioConversionEstimates, Engine engine, List<String> warnings) {
 
 	public M2tsShrinkPlan {
 		retainedAudioPids = List.copyOf(retainedAudioPids);
 		retainedSubtitlePids = List.copyOf(retainedSubtitlePids);
 		removedPids = List.copyOf(removedPids);
-		plannedAudioDowngrades = Map.copyOf(plannedAudioDowngrades);
+		plannedAudioDownconversions = Map.copyOf(plannedAudioDownconversions);
+		audioConversionEstimates = Map.copyOf(audioConversionEstimates);
 		warnings = List.copyOf(warnings);
 	}
 
+	public record AudioConversionEstimate(int assumedBitrateKbps, long estimatedTransportBytes) {
+	}
+
 	public enum Decision {
-		AUDIO_PID_REMOVAL_FITS_ESTIMATE, VIDEO_CONVERSION_REQUIRED
+		AUDIO_PID_REMOVAL_FITS_ESTIMATE, AUDIO_CONVERSION_FITS_ESTIMATE, VIDEO_CONVERSION_REQUIRED
 	}
 
 	public record M2tsShrinkInput(String m2tsPath, String clpiPath, String clipId, long duration90k) {

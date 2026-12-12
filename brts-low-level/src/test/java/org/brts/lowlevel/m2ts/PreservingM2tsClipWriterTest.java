@@ -213,6 +213,54 @@ class PreservingM2tsClipWriterTest {
 	}
 
 	@Test
+	void convertedAudioPreservesFirstPtsAndAllowsOnlyOneOutputFrameOfDurationDrift() throws Exception {
+		var descriptor = new M2tsDescriptor.StreamEntry();
+		descriptor.setPid(0x1100);
+		descriptor.setSourceStreamTypeByte(StreamCodingType.DTS_HD.getCodingTypeByte());
+		descriptor.setStreamTypeByte(StreamCodingType.DOLBY_AC3.getCodingTypeByte());
+		descriptor.setSampleRateHz(48_000);
+		var source = timing(StreamCodingType.DTS_HD, List.of(90_000L, 180_000L, 270_000L));
+		var converted = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 90_000L, 180_000L));
+		PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, converted, 90_000, descriptor);
+
+		var shiftedStart = timing(StreamCodingType.DOLBY_AC3, List.of(1L, 90_001L, 180_001L));
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, shiftedStart,
+				90_000, descriptor)).isInstanceOf(IOException.class).hasMessageContaining("first PTS");
+		var tooShort = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 80_000L, 160_000L));
+		assertThatThrownBy(
+				() -> PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, tooShort, 90_000, descriptor))
+				.isInstanceOf(IOException.class).hasMessageContaining("one codec frame");
+	}
+
+	@Test
+	void convertedAudioClipUsesDeclaredOutputCodecAndLayout() throws Exception {
+		var source = clip(StreamCodingType.H264_AVC);
+		var sourceAudio = new ClipStream();
+		sourceAudio.setPid(0x1100);
+		sourceAudio.setCodingType(StreamCodingType.DTS_HD);
+		sourceAudio.setLanguage("eng");
+		sourceAudio.setAudioChannelLayout(0x0C);
+		sourceAudio.setSampleRate(0x04);
+		source.setStreams(List.of(source.getStreams().getFirst(), sourceAudio));
+		var output = clip(StreamCodingType.H264_AVC);
+		var outputAudio = new ClipStream();
+		outputAudio.setPid(0x1100);
+		outputAudio.setCodingType(StreamCodingType.DOLBY_AC3);
+		outputAudio.setLanguage("eng");
+		outputAudio.setAudioChannelLayout(0x03);
+		outputAudio.setSampleRate(0x01);
+		output.setStreams(List.of(output.getStreams().getFirst(), outputAudio));
+		var converted = new M2tsDescriptor.StreamEntry();
+		converted.setPid(0x1100);
+		converted.setSourceStreamTypeByte(StreamCodingType.DTS_HD.getCodingTypeByte());
+		converted.setStreamTypeByte(StreamCodingType.DOLBY_AC3.getCodingTypeByte());
+		converted.setChannels(2);
+		converted.setSampleRateHz(48_000);
+		PreservingM2tsClipWriter.validateClip(source, output, Set.of(0x1011, 0x1100),
+				List.of(video(0x1011, StreamCodingType.H264_AVC), converted));
+	}
+
+	@Test
 	void metaSchedulesSignedAudioDelayAndSourceVideoClock() throws Exception {
 		var descriptor = new M2tsDescriptor();
 		var video = new M2tsDescriptor.StreamEntry();

@@ -70,13 +70,17 @@ the batch. No Java-mux fallback is allowed for this preservation workflow.
 
 Supported input is one primary AVC/HEVC video (PID `0x1011`), retained AC3/E-AC3, Dolby TrueHD,
 DTS (including DTS-HD HRA, DTS-HD MA and DTS Express) audio, and PGS subtitles. Retained audio is
-copied unchanged. Audio transformations and bitrate hints, interactive/unknown streams,
-secondary video and unsupported retained codecs are rejected. No codec, frame rate, geometry or
-playback speed change is requested. PGS is extracted as timed SUP data while retaining its usual
-`.pgs` filename extension. Preservation validation may reject additional incompatible source layouts.
+copied unchanged unless its PID has an explicit `audioDownconversions` mode in the shrink config:
+AC-3 640 kbps 5.1, AC-3 192 kbps stereo, or DTS-HD core extraction. Audio output estimates are
+applied before video bitrate allocation. If audio/removal alone is estimated to fit, video is
+passed through unchanged; otherwise video is encoded using the remaining budget. Interactive/
+unknown streams, secondary video and unsupported retained codecs are rejected. No frame rate,
+geometry or playback-speed change is requested. PGS is extracted as timed SUP data while retaining
+its usual `.pgs` filename extension. Preservation validation may reject incompatible source layouts.
 
-The video rate is rounded down to 1–40000 kbps after planner safety, retained nonvideo packet
-bytes, a further 2% mux reserve and 192/184 transport expansion. This is a conservative budget,
+The video rate is rounded down to 1–40000 kbps after planner safety, unchanged nonvideo packet
+bytes, estimated output bytes for converted audio, a further 2% mux reserve and 192/184 transport
+expansion. This is a conservative budget,
 not a size guarantee: oversize output fails before publication, with no automatic bitrate retry.
 
 ## Whole-disc shrinking

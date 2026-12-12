@@ -145,6 +145,15 @@ public class M2tsDescriptor {
 		 */
 		private int streamTypeByte;
 
+		/** Original stream type when this audio PID is explicitly downconverted; null means byte-preserved. */
+		private Integer sourceStreamTypeByte;
+
+		/** Explicit shrink audio-converter target mode; null means byte-preserved. */
+		private String audioConversionMode;
+
+		/** Optional AudioUtils.AudioInfo JSON sidecar for metadata discovered from converted elementary audio. */
+		private String audioMetadataFile;
+
 		/** ISO 639-2 language tag (audio and subtitle streams). */
 		private String language;
 

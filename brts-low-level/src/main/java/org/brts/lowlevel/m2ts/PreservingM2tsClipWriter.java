@@ -43,6 +43,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.brts.common.m2ts.ExtractionCache;
+import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.m2ts.M2tsExtractor;
 import org.brts.common.m2ts.M2tsParser;
 import org.brts.common.m2ts.M2tsTiming;
@@ -54,12 +55,16 @@ import org.brts.common.m2ts.model.M2tsTimingManifest;
 import org.brts.common.m2ts.model.M2tsTimingManifest.StreamTiming;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.model.Timestamp;
+import org.brts.common.m2ts.AudioChannelLayoutConverter;
+import org.brts.common.utils.AudioUtils;
+import org.brts.common.utils.AudioUtils.AudioInfo;
 import org.brts.common.utils.TsMuxerUtils;
 import org.brts.lowlevel.clpi.ClpiRegenOptions;
 import org.brts.lowlevel.clpi.M2tsClpiRegenBuilder;
 import org.brts.lowlevel.model.clpi.ClipInfo;
 import org.brts.lowlevel.model.clpi.ClipStream;
 import org.brts.lowlevel.parser.ClipInfoParser;
+import org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion;
 import org.brts.common.video.FrameRate;
 import org.brts.lowlevel.utils.video.VideoStreamProbe;
 import org.brts.lowlevel.writer.ClipInfoWriter;
@@ -81,6 +86,7 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 	@Override
 	public void write(M2tsDescriptor descriptor, Path m2tsPath, Path clipPath) throws IOException {
 		validateFields(descriptor);
+		resolveAudioTransformationMetadata(descriptor);
 		Path source = absoluteFile(descriptor.getSourceM2ts());
 		Path sourceClpi = absoluteFile(descriptor.getSourceClpi());
 		Path manifestPath = absoluteFile(descriptor.getTimingManifest());
@@ -148,12 +154,28 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			require(type != null && isSupportedPreservationCodec(type), "Unsupported retained stream codec " + type);
 			var original = sourceInfo.getStreams().stream().filter(s -> s.getPid() == stream.getPid()).findFirst()
 					.orElseThrow(() -> new IOException("Requested PID absent from source: " + stream.getPid()));
-			require(original.getStreamTypeByte() == stream.getStreamTypeByte(), "Source codec must not change");
+			int sourceType = stream.getSourceStreamTypeByte() == null ? stream.getStreamTypeByte()
+					: stream.getSourceStreamTypeByte();
+			StreamCodingType sourceCodingType = StreamCodingType.fromByte(sourceType, false);
+			require(sourceCodingType != null && isSupportedPreservationCodec(sourceCodingType),
+					"Unsupported descriptor source stream type " + sourceType);
+			require(original.getStreamTypeByte() == sourceType, "Descriptor source codec does not match original");
+			if (stream.getSourceStreamTypeByte() != null) {
+				StreamCodingType outputType = StreamCodingType.fromByte(stream.getStreamTypeByte(), false);
+				require(outputType != null && outputType.isAudio() && type.isAudio(),
+						"Only explicit audio-to-audio transformations are supported");
+				require(stream.getAudioMetadataFile() != null,
+						"Transformed audio requires a probed output metadata sidecar");
+			} else {
+				require(original.getStreamTypeByte() == stream.getStreamTypeByte(), "Source codec must not change");
+			}
 			ClipStream clpiStream = originalClpi.getStreams().stream().filter(s -> s.getPid() == stream.getPid())
 					.findFirst().orElseThrow(() -> new IOException("Requested PID absent from source CLPI"));
-			require(clpiStream.getCodingType() == type, "Source CLPI codec disagrees with M2TS");
+			require(clpiStream.getCodingType() == StreamCodingType.fromByte(sourceType, false),
+					"Source CLPI codec disagrees with M2TS");
 			StreamTiming timing = timings.get(stream.getPid());
-			require(timing != null && timing.codingType() == type, "Missing/mismatched original stream timing");
+			require(timing != null && timing.codingType() == StreamCodingType.fromByte(sourceType, false),
+					"Missing/mismatched original stream timing");
 			validateTiming(timing);
 			absoluteFile(stream.getFile());
 			if (type.isVideo()) {
@@ -189,7 +211,7 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			Path originalEs = originalExtraction.resolve(timing.fileName());
 			if (timing.codingType() == StreamCodingType.DOLBY_AC3)
 				PreservationAc3Timeline.validate(originalEs, timing);
-			if (!timing.codingType().isVideo())
+			if (!timing.codingType().isVideo() && stream.getSourceStreamTypeByte() == null)
 				require(Files.mismatch(input, originalEs) == -1,
 						"Copied stream bytes differ from source extraction for PID " + stream.getPid());
 			if (timing.codingType() == StreamCodingType.PRESENTATION_GRAPHICS) {
@@ -229,8 +251,12 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			if (entry == video)
 				videoShift = shift;
 			// A constant shift cannot repair dropped samples, changed gaps or presentation cadence.
-			validatePresentation(original, muxed, shift, originalExtraction.resolve(original.fileName()),
-					stage.resolve("mux-check").resolve(muxed.fileName()), aliasRate);
+			if (entry.getSourceStreamTypeByte() != null) {
+				validateConvertedAudioPresentation(original, muxed, shift, entry);
+			} else {
+				validatePresentation(original, muxed, shift, originalExtraction.resolve(original.fileName()),
+						stage.resolve("mux-check").resolve(muxed.fileName()), aliasRate);
+			}
 		}
 		for (long shift : shifts.values())
 			require(Math.abs(Math.subtractExact(shift, videoShift)) <= 90,
@@ -260,9 +286,13 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			StreamTiming result = finalTimings.get(entry.getPid());
 			validateTiming(result);
 			require(Objects.equals(original.firstPts90k(), result.firstPts90k()), "Final presentation origin changed");
-			validatePresentation(original, result, 0, originalExtraction.resolve(original.fileName()),
-					stage.resolve("final-check").resolve(result.fileName()), aliasRate);
-			if (!original.codingType().isVideo())
+			if (entry.getSourceStreamTypeByte() != null) {
+				validateConvertedAudioPresentation(original, result, 0, entry);
+			} else {
+				validatePresentation(original, result, 0, originalExtraction.resolve(original.fileName()),
+						stage.resolve("final-check").resolve(result.fileName()), aliasRate);
+			}
+			if (!original.codingType().isVideo() && entry.getSourceStreamTypeByte() == null)
 				require(Files.mismatch(originalExtraction.resolve(original.fileName()),
 						stage.resolve("final-check").resolve(result.fileName())) == -1,
 						"Final copied ES/SUP bytes or PGS timestamps changed for PID " + entry.getPid());
@@ -286,8 +316,17 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			if (stream.getCodingType().isAudio()) {
 				var metadata = new ClpiRegenOptions.AudioOverrides();
 				metadata.setLanguage(stream.getLanguage());
-				metadata.setAudioChannelLayout(stream.getAudioChannelLayout());
-				metadata.setSampleRate(stream.getSampleRate());
+				var descriptorStream = descriptor.getStreams().stream().filter(s -> s.getPid() == stream.getPid())
+						.findFirst().orElseThrow();
+				if (descriptorStream.getSourceStreamTypeByte() != null) {
+					metadata.setAudioChannelLayout(
+							AudioChannelLayoutConverter.channelsToLayout(descriptorStream.getChannels()));
+					metadata.setSampleRate(
+							AudioUtils.sampleRateHzToBlurayAudioSampleRateCode(descriptorStream.getSampleRateHz()));
+				} else {
+					metadata.setAudioChannelLayout(stream.getAudioChannelLayout());
+					metadata.setSampleRate(stream.getSampleRate());
+				}
 				regenOptions.getAudioStreams().put(stream.getPid(), metadata);
 			} else if (stream.getCodingType() == StreamCodingType.PRESENTATION_GRAPHICS) {
 				var metadata = new ClpiRegenOptions.SubtitleOverrides();
@@ -319,13 +358,13 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 		clip.setTsRecordingEndPts(originalClpi.getTsRecordingEndPts());
 		clip.setDuration(originalClpi.getDuration());
 		AtcDeltaPreservation.copy(originalClpi, clip);
-		validateClip(originalClpi, clip, retained);
+		validateClip(originalClpi, clip, retained, descriptor.getStreams());
 		Path normalizedClpi = stage.resolve("normalized.clpi");
 		try (OutputStream out = Files.newOutputStream(normalizedClpi)) {
 			new ClipInfoWriter().write(clip, out);
 		}
 		ClipInfo reread = new ClipInfoParser().parse(normalizedClpi);
-		validateClip(originalClpi, reread, retained);
+		validateClip(originalClpi, reread, retained, descriptor.getStreams());
 		if (originalClpi.isAtcDelta()) {
 			AtcDeltaPreservation.validateTableBytes(sourceClpi, normalizedClpi);
 			var sourceArrival = AtcDeltaPreservation.arrivalBounds(source);
@@ -458,6 +497,57 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 						"Discontinuous/ambiguous decode timeline; preservation unsupported");
 			previous = decode;
 		}
+	}
+
+	private static void resolveAudioTransformationMetadata(M2tsDescriptor descriptor) throws IOException {
+		for (var stream : descriptor.getStreams()) {
+			if (stream.getSourceStreamTypeByte() == null)
+				continue;
+			require(stream.getAudioMetadataFile() != null,
+					"Transformed audio requires a probed output metadata sidecar");
+			require(stream.getAudioConversionMode() != null, "Transformed audio requires an explicit conversion mode");
+			Path metadataPath = absoluteFile(stream.getAudioMetadataFile());
+			Path audioPath = absoluteFile(stream.getFile());
+			require(metadataPath.getParent().equals(audioPath.getParent()),
+					"Converted audio metadata sidecar must be colocated with its elementary stream");
+			AudioInfo info = JsonMapperFactory.get().readValue(metadataPath.toFile(), AudioInfo.class);
+			AudioDownconversion mode;
+			try {
+				mode = AudioDownconversion.valueOf(stream.getAudioConversionMode());
+			} catch (IllegalArgumentException e) {
+				throw new IOException("Unsupported transformed-audio mode " + stream.getAudioConversionMode(), e);
+			}
+			require(info.streamTypeByte() == mode.getStreamTypeByte()
+					&& info.streamTypeByte() == stream.getStreamTypeByte() && info.channels() > 0
+					&& info.sampleRateHz() > 0,
+					"Converted audio metadata does not match descriptor output PID " + stream.getPid());
+			if (mode.getChannels() != null)
+				require(info.channels() == mode.getChannels() && info.sampleRateHz() == 48_000
+						&& info.bitrateKbps() == mode.getBitrateKbps(),
+						"Converted AC-3 output does not match the requested profile for PID " + stream.getPid());
+			stream.setChannels(info.channels());
+			stream.setSampleRateHz(info.sampleRateHz());
+			stream.setBitrateKbps(info.bitrateKbps() > 0 ? info.bitrateKbps() : stream.getBitrateKbps());
+		}
+	}
+
+	static void validateConvertedAudioPresentation(StreamTiming source, StreamTiming output, long shift,
+			M2tsDescriptor.StreamEntry descriptor) throws IOException {
+		require(output.codingType() == StreamCodingType.fromByte(descriptor.getStreamTypeByte(), false),
+				"Converted audio output codec differs from descriptor");
+		List<Long> sourcePts = source.pesTimings().stream().map(p -> p.pts90k()).sorted().toList();
+		List<Long> outputPts = output.pesTimings().stream().map(p -> Math.addExact(p.pts90k(), shift)).sorted()
+				.toList();
+		require(!sourcePts.isEmpty() && !outputPts.isEmpty() && sourcePts.getFirst().equals(outputPts.getFirst()),
+				"Converted audio first PTS differs from source");
+		long sourceSpan = sourcePts.getLast() - sourcePts.getFirst();
+		long outputSpan = outputPts.getLast() - outputPts.getFirst();
+		long samplesPerFrame = descriptor.getStreamTypeByte() == StreamCodingType.DOLBY_AC3.getCodingTypeByte() ? 1536
+				: 2048;
+		long frameTolerance = (samplesPerFrame * 90_000L + descriptor.getSampleRateHz() - 1)
+				/ descriptor.getSampleRateHz();
+		require(Math.abs(sourceSpan - outputSpan) <= frameTolerance,
+				"Converted audio duration differs from source by more than one codec frame");
 	}
 
 	static boolean isSupportedPreservationCodec(StreamCodingType type) {
@@ -664,7 +754,14 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 	}
 
 	static void validateClip(ClipInfo original, ClipInfo output, Set<Integer> retained) throws IOException {
+		validateClip(original, output, retained, List.of());
+	}
+
+	static void validateClip(ClipInfo original, ClipInfo output, Set<Integer> retained,
+			List<M2tsDescriptor.StreamEntry> descriptorStreams) throws IOException {
 		AtcDeltaPreservation.validateOutput(original, output);
+		Map<Integer, M2tsDescriptor.StreamEntry> requestedStreams = descriptorStreams.stream()
+				.collect(Collectors.toMap(M2tsDescriptor.StreamEntry::getPid, stream -> stream));
 		require(output.getStreams() != null && output.getStreams().size() == retained.size(),
 				"CLPI stream count differs: expected=" + retained.size() + ", output="
 						+ (output.getStreams() == null ? "null" : output.getStreams().size()) + ", retainedPids="
@@ -675,7 +772,13 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 					.orElseThrow(() -> new IOException("M2TS preservation: Regenerated CLPI has unknown PID "
 							+ stream.getPid() + ": outputStream=" + clipStreamDiagnostic(stream) + ", sourceStreams="
 							+ clipStreamsDiagnostic(original) + ", retainedPids=" + retained));
-			require(retained.contains(stream.getPid()) && source.getCodingType() == stream.getCodingType(),
+			M2tsDescriptor.StreamEntry requested = requestedStreams.get(stream.getPid());
+			boolean transformed = requested != null && requested.getSourceStreamTypeByte() != null;
+			StreamCodingType expectedType = transformed
+					? StreamCodingType.fromByte(requested.getStreamTypeByte(), false)
+					: source.getCodingType();
+			require(retained.contains(stream.getPid()) && expectedType == stream.getCodingType()
+					&& (transformed || source.getCodingType() == stream.getCodingType()),
 					"CLPI codec/PID changed: retained=" + retained.contains(stream.getPid()) + ", retainedPids="
 							+ retained + ", sourceStream=" + clipStreamDiagnostic(source) + ", outputStream="
 							+ clipStreamDiagnostic(stream));
@@ -704,10 +807,16 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			} else {
 				clipFieldDifference(differences, "language", source.getLanguage(), stream.getLanguage(), false);
 				if (stream.getCodingType().isAudio()) {
-					clipFieldDifference(differences, "audioChannelLayout", source.getAudioChannelLayout(),
+					Integer expectedLayout = transformed
+							? Integer.valueOf(AudioChannelLayoutConverter.channelsToLayout(requested.getChannels()))
+							: source.getAudioChannelLayout();
+					Integer expectedSampleRate = transformed
+							? Integer.valueOf(
+									AudioUtils.sampleRateHzToBlurayAudioSampleRateCode(requested.getSampleRateHz()))
+							: source.getSampleRate();
+					clipFieldDifference(differences, "audioChannelLayout", expectedLayout,
 							stream.getAudioChannelLayout(), false);
-					clipFieldDifference(differences, "sampleRate", source.getSampleRate(), stream.getSampleRate(),
-							false);
+					clipFieldDifference(differences, "sampleRate", expectedSampleRate, stream.getSampleRate(), false);
 				}
 			}
 			require(differences.isEmpty(),

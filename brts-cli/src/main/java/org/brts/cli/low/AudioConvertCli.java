@@ -25,13 +25,17 @@ package org.brts.cli.low;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.Objects;
 import java.util.function.Function;
 
 import org.brts.cli.BaseOptions;
 import org.brts.cli.FeatureRunner;
 import org.brts.common.model.StreamCodingType;
+import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.utils.AudioUtils;
 import org.brts.common.utils.AudioUtils.Ac3ConversionMode;
 import org.brts.common.utils.AudioUtils.AudioInfo;
@@ -65,6 +69,12 @@ public class AudioConvertCli {
 		/** AC-3 profiles use 48 kHz; DTS extracts a core only from DTS-HD HRA/MA. */
 		@Option(name = "--mode", required = true, metaVar = "MODE", usage = "AC3_640_KBPS_5_1, AC3_192_KBPS_STEREO (48 kHz), or DTS (DTS-HD core extraction only)")
 		ConversionMode mode;
+
+		@Option(name = "--metadata-output", usage = "Write probed output audio metadata JSON to this new file")
+		File metadataOutput;
+
+		@Option(name = "--resume-generated-output", usage = "Resume a generated batch output if its audio and metadata were already published")
+		boolean resumeGeneratedOutput;
 	}
 
 	@FunctionalInterface
@@ -127,6 +137,24 @@ public class AudioConvertCli {
 			} catch (IllegalArgumentException e) {
 				throw new IllegalArgumentException("Cannot convert audio '" + input + "': " + e.getMessage(), e);
 			}
+			if (opts.resumeGeneratedOutput && opts.metadataOutput == null)
+				throw new IllegalArgumentException("--resume-generated-output requires --metadata-output");
+			Path metadataPath = opts.metadataOutput == null ? null
+					: opts.metadataOutput.toPath().toAbsolutePath().normalize();
+			if (metadataPath != null && !opts.resumeGeneratedOutput && Files.exists(metadataPath))
+				throw new IOException("Audio metadata destination already exists: " + metadataPath);
+			if (opts.resumeGeneratedOutput && (Files.exists(output) || Files.exists(metadataPath))) {
+				if (Files.isRegularFile(output) && Files.isRegularFile(metadataPath)) {
+					AudioInfo outputInfo = probe.apply(output);
+					AudioInfo recordedInfo = JsonMapperFactory.get().readValue(metadataPath.toFile(), AudioInfo.class);
+					if (sameAudioInfo(outputInfo, recordedInfo) && matchesMode(outputInfo, opts.mode)) {
+						System.out.println("Audio conversion already complete → " + output + " (" + opts.mode + ")");
+						return;
+					}
+				}
+				Files.deleteIfExists(metadataPath);
+				Files.deleteIfExists(output);
+			}
 			if (opts.mode == ConversionMode.DTS) {
 				dtsConversion.convert(input, output);
 			} else if (sourceInfo.streamTypeByte() == StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte()
@@ -135,7 +163,44 @@ public class AudioConvertCli {
 			} else {
 				conversion.convert(input, output, opts.mode);
 			}
+			if (opts.metadataOutput != null) {
+				if (!Files.isDirectory(metadataPath.getParent()))
+					throw new IOException(
+							"Audio metadata parent directory does not exist: " + metadataPath.getParent());
+				AudioInfo outputInfo = probe.apply(output);
+				if (outputInfo == null || !matchesMode(outputInfo, opts.mode))
+					throw new IOException("Converted audio output does not match " + opts.mode + ": " + outputInfo);
+				Path temporaryMetadata = Files.createTempFile(metadataPath.getParent(), ".audio-metadata-", ".json");
+				try {
+					try (var writer = Files.newBufferedWriter(temporaryMetadata,
+							java.nio.charset.StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING,
+							StandardOpenOption.WRITE)) {
+						JsonMapperFactory.get().writeValue(writer, outputInfo);
+					}
+					Files.move(temporaryMetadata, metadataPath, StandardCopyOption.ATOMIC_MOVE);
+				} finally {
+					Files.deleteIfExists(temporaryMetadata);
+				}
+			}
 			System.out.println("Audio conversion complete → " + output + " (" + opts.mode + ")");
+		}
+
+		private static boolean sameAudioInfo(AudioInfo actual, AudioInfo recorded) {
+			return actual != null && recorded != null && actual.streamTypeByte() == recorded.streamTypeByte()
+					&& actual.channels() == recorded.channels() && actual.sampleRateHz() == recorded.sampleRateHz()
+					&& actual.bitrateKbps() == recorded.bitrateKbps()
+					&& Math.abs(actual.durationSeconds() - recorded.durationSeconds()) <= 0.001;
+		}
+
+		private static boolean matchesMode(AudioInfo info, ConversionMode mode) {
+			return switch (mode) {
+			case AC3_640_KBPS_5_1 -> info.streamTypeByte() == 0x81 && info.channels() == 6
+					&& info.sampleRateHz() == 48_000 && info.bitrateKbps() == 640;
+			case AC3_192_KBPS_STEREO -> info.streamTypeByte() == 0x81 && info.channels() == 2
+					&& info.sampleRateHz() == 48_000 && info.bitrateKbps() == 192;
+			case DTS -> info.streamTypeByte() == 0x82 && info.channels() > 0 && info.sampleRateHz() > 0
+					&& info.bitrateKbps() > 0 && info.bitrateKbps() <= 1509;
+			};
 		}
 	}
 }

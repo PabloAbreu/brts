@@ -201,19 +201,35 @@ class BatchWholeM2tsConverterTest {
 	}
 
 	@Test
-	void rejectsAudioTransformsAndBitrateHints() throws Exception {
-		var request = request();
+	void audioDownconversionRunsBeforeVideoAndUsesOutputCodecMetadata() throws Exception {
+		var original = request();
+		var config = new M2tsShrinkConfig();
+		config.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
+				original.inventory().sourceBytes(), original.inventory().duration90k(),
+				List.of(new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H264_AVC, null, null, 1000),
+						new M2tsShrinkInventory.Track(0x1102, StreamCodingType.DTS, "eng", null, 100, 2, 48_000),
+						new M2tsShrinkInventory.Track(0x1200, StreamCodingType.PRESENTATION_GRAPHICS, "fra", null,
+								10)));
+		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", config, 1_000_000, Engine.FFMPEG);
+		var request = new M2tsConversionRequest(inventory, plan, config, original.destinationRoot(), null, "00001",
+				true);
 		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
 		}, path -> metadata());
-		request.config().setFixedAudioBitrateKbps(Map.of(0x1102, 640));
-		assertThatThrownBy(() -> converter.prepare(request)).isInstanceOf(IllegalArgumentException.class)
-				.hasMessageContaining("bitrate hints");
-		request.config().setFixedAudioBitrateKbps(Map.of());
-		request.config().setMinimumAudioBitrateKbps(Map.of(0x1102, 640));
-		assertThatThrownBy(() -> converter.prepare(request)).isInstanceOf(IllegalArgumentException.class);
-		request.config().setMinimumAudioBitrateKbps(Map.of());
-		request.config().setAudioDowngrades(Map.of(0x1102, M2tsShrinkConfig.AudioDowngrade.DTS_TO_AC3));
-		assertThatThrownBy(() -> converter.prepare(request)).isInstanceOf(IllegalArgumentException.class);
+
+		var prepared = converter.prepare(request);
+		var batch = JsonMapperFactory.get().readValue(prepared.batchDescriptor().toFile(), BatchRunDescriptor.class);
+		var mux = JsonMapperFactory.get().readValue(prepared.muxDescriptor().toFile(), M2tsDescriptor.class);
+		assertThat(batch.getSteps()).extracting(s -> s.getCommand()).containsExactly("m2ts-extract", "audio-convert",
+				"video-convert", "m2ts-create");
+		assertThat(batch.getSteps().get(1).toCommandTokens()).containsSubsequence("--mode", "AC3_192_KBPS_STEREO",
+				"--metadata-output");
+		var convertedAudio = mux.getStreams().get(1);
+		assertThat(convertedAudio.getStreamTypeByte()).isEqualTo(StreamCodingType.DOLBY_AC3.getCodingTypeByte());
+		assertThat(convertedAudio.getSourceStreamTypeByte()).isEqualTo(StreamCodingType.DTS.getCodingTypeByte());
+		assertThat(convertedAudio.getChannels()).isEqualTo(2);
+		assertThat(convertedAudio.getSampleRateHz()).isEqualTo(48_000);
+		assertThat(convertedAudio.getAudioMetadataFile()).endsWith("audio_pid_1102.json");
 	}
 
 	@Test
@@ -440,6 +456,14 @@ class BatchWholeM2tsConverterTest {
 		var configured = new M2tsConversionRequest(request.inventory(), request.shrinkPlan(), explicitSelection,
 				request.destinationRoot(), null, "00001", false, request.extractionCache());
 		assertThat(converter.prepare(configured).workspace()).isNotEqualTo(prepared.workspace());
+		var convertedConfig = new M2tsShrinkConfig();
+		convertedConfig
+				.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		var convertedPlan = new M2tsShrinkPlanner().plan(request.inventory(), "00001", convertedConfig, 1_000_000,
+				Engine.FFMPEG);
+		var convertedRequest = new M2tsConversionRequest(request.inventory(), convertedPlan, convertedConfig,
+				request.destinationRoot(), null, "00001", false, request.extractionCache());
+		assertThat(converter.prepare(convertedRequest).workspace()).isNotEqualTo(prepared.workspace());
 	}
 
 	@Test
@@ -735,7 +759,7 @@ class BatchWholeM2tsConverterTest {
 		Files.write(clpi, new byte[1]);
 		var inventory = new M2tsShrinkInventory(source, clpi, 2_000_000, 900_000, List.of(
 				new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H264_AVC, null, null, 1000),
-				new M2tsShrinkInventory.Track(0x1102, StreamCodingType.DTS, "eng", null, 100),
+				new M2tsShrinkInventory.Track(0x1102, StreamCodingType.DTS, "eng", null, 100, 2, 48_000),
 				new M2tsShrinkInventory.Track(0x1200, StreamCodingType.PRESENTATION_GRAPHICS, "fra", null, 10)));
 		var config = new M2tsShrinkConfig();
 		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", config, 1_000_000, Engine.FFMPEG);
@@ -749,7 +773,10 @@ class BatchWholeM2tsConverterTest {
 
 	private M2tsInfo metadata() {
 		var info = new M2tsInfo();
-		info.setStreams(List.of(stream(0x1011, StreamCodingType.H264_AVC), stream(0x1102, StreamCodingType.DTS),
+		var audio = stream(0x1102, StreamCodingType.DTS);
+		audio.setChannels(2);
+		audio.setSampleRateHz(48_000);
+		info.setStreams(List.of(stream(0x1011, StreamCodingType.H264_AVC), audio,
 				stream(0x1200, StreamCodingType.PRESENTATION_GRAPHICS)));
 		return info;
 	}

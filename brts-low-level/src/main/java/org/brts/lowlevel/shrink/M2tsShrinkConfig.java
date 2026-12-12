@@ -24,12 +24,13 @@
 package org.brts.lowlevel.shrink;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import lombok.Data;
+import lombok.Getter;
 import lombok.NoArgsConstructor;
+import lombok.RequiredArgsConstructor;
 
 /** Stream selection for {@code m2ts-shrink}; transformations/hints are analysis-only. */
 @Data
@@ -41,21 +42,21 @@ public class M2tsShrinkConfig {
 	/** PGS/text subtitle PIDs to retain. Missing/null retains all subtitle tracks; empty retains none. */
 	private List<Integer> subtitlePids;
 
-	/** Optional transformations for retained audio tracks; execution is not implemented yet. */
-	private Map<Integer, AudioDowngrade> audioDowngrades = new LinkedHashMap<>();
-
-	/** Optional positive lower-bound rate hints, in kbps, for variable-rate audio. */
-	private Map<Integer, Integer> minimumAudioBitrateKbps = new LinkedHashMap<>();
-
-	/** Optional exact/fixed audio bitrate declarations, in kbps. */
-	private Map<Integer, Integer> fixedAudioBitrateKbps = new LinkedHashMap<>();
+	/** Explicit conversion target for each retained audio PID; omitted PIDs are copied unchanged. */
+	private Map<Integer, AudioDownconversion> audioDownconversions = new java.util.LinkedHashMap<>();
 
 	/**
 	 * Audio transformations represented in plans. DTS-HD core mode means removing the HD extension while retaining the
 	 * lossy DTS core.
 	 */
-	public enum AudioDowngrade {
-		REMOVE_DTS_HD_EXTENSION, DTS_TO_AC3
+	@RequiredArgsConstructor
+	@Getter
+	public enum AudioDownconversion {
+		AC3_640_KBPS_5_1(640, 6, 0x81), AC3_192_KBPS_STEREO(192, 2, 0x81), DTS(1509, null, 0x82);
+
+		private final int bitrateKbps;
+		private final Integer channels;
+		private final int streamTypeByte;
 	}
 
 	/** Validates shape and PID-level consistency against streams discovered in the M2TS/CLPI pair. */
@@ -77,58 +78,32 @@ public class M2tsShrinkConfig {
 				throw new IllegalArgumentException("subtitlePids contains unknown or non-subtitle PID " + pid);
 			}
 		}
-		if (audioDowngrades != null) {
-			for (var entry : audioDowngrades.entrySet()) {
-				int pid = requirePid(entry.getKey(), "audioDowngrades");
+		if (audioDownconversions != null) {
+			for (var entry : audioDownconversions.entrySet()) {
+				int pid = requirePid(entry.getKey(), "audioDownconversions");
 				var track = inventory.track(pid);
 				if ((audioPids != null && !selectedAudio.contains(pid)) || track == null || track.codingType() == null
 						|| !track.codingType().isAudio()) {
-					throw new IllegalArgumentException("audioDowngrades PID " + pid + " must be a retained audio PID");
-				}
-				AudioDowngrade downgrade = entry.getValue();
-				if (downgrade == null) {
-					throw new IllegalArgumentException("audioDowngrades PID " + pid + " must have an operation");
-				}
-				if (downgrade == AudioDowngrade.REMOVE_DTS_HD_EXTENSION
-						&& track.codingType() != org.brts.common.model.StreamCodingType.DTS_HD
-						&& track.codingType() != org.brts.common.model.StreamCodingType.DTS_HD_MASTER_AUDIO) {
-					throw new IllegalArgumentException("REMOVE_DTS_HD_EXTENSION requires a DTS-HD PID; got " + pid);
-				}
-				if (downgrade == AudioDowngrade.DTS_TO_AC3
-						&& track.codingType() != org.brts.common.model.StreamCodingType.DTS
-						&& track.codingType() != org.brts.common.model.StreamCodingType.DTS_HD
-						&& track.codingType() != org.brts.common.model.StreamCodingType.DTS_HD_MASTER_AUDIO) {
-					throw new IllegalArgumentException("DTS_TO_AC3 requires a DTS-family PID; got " + pid);
-				}
-			}
-		}
-		validateBitrateHints(inventory, minimumAudioBitrateKbps, "minimumAudioBitrateKbps", "Minimum");
-		validateBitrateHints(inventory, fixedAudioBitrateKbps, "fixedAudioBitrateKbps", "Fixed");
-		if (minimumAudioBitrateKbps != null && fixedAudioBitrateKbps != null) {
-			for (Integer pid : minimumAudioBitrateKbps.keySet()) {
-				if (fixedAudioBitrateKbps.containsKey(pid)) {
 					throw new IllegalArgumentException(
-							"PID " + pid + " cannot have both fixed and minimum bitrate hints");
+							"audioDownconversions PID " + pid + " must be a retained audio PID");
 				}
+				AudioDownconversion mode = entry.getValue();
+				if (mode == null)
+					throw new IllegalArgumentException("audioDownconversions PID " + pid + " must have a mode");
+				validateDownconversion(track, pid, mode);
 			}
 		}
 	}
 
-	private static void validateBitrateHints(M2tsShrinkInventory inventory, Map<Integer, Integer> hints, String field,
-			String label) {
-		if (hints == null) {
+	private static void validateDownconversion(M2tsShrinkInventory.Track track, int pid, AudioDownconversion mode) {
+		if (mode == AudioDownconversion.DTS) {
+			if (track.codingType() != org.brts.common.model.StreamCodingType.DTS_HD
+					&& track.codingType() != org.brts.common.model.StreamCodingType.DTS_HD_MASTER_AUDIO) {
+				throw new IllegalArgumentException("DTS core extraction requires a DTS-HD HRA/MA PID; got " + pid);
+			}
 			return;
 		}
-		for (var entry : hints.entrySet()) {
-			int pid = requirePid(entry.getKey(), field);
-			var track = inventory.track(pid);
-			if (track == null || track.codingType() == null || !track.codingType().isAudio()) {
-				throw new IllegalArgumentException(field + " contains unknown or non-audio PID " + pid);
-			}
-			if (entry.getValue() == null || entry.getValue() <= 0) {
-				throw new IllegalArgumentException(label + " audio bitrate for PID " + pid + " must be positive");
-			}
-		}
+		// Channel/no-op metadata is validated against the extracted ES by audio-convert's FFmpeg probe.
 	}
 
 	private static List<Integer> normalized(List<Integer> pids, String field) {

@@ -172,7 +172,8 @@ public final class M2tsShrinkCache {
 		var tracks = manifest.info().getStreams().stream().filter(stream -> stream.getCodingType() != null)
 				.map(stream -> new M2tsShrinkInventory.Track(stream.getPid(), stream.getCodingType(),
 						stream.getLanguage(), stream.getBitrateKbps(),
-						validated.timing().sourcePacketCounts().getOrDefault(stream.getPid(), 0L)))
+						validated.timing().sourcePacketCounts().getOrDefault(stream.getPid(), 0L), stream.getChannels(),
+						stream.getSampleRateHz()))
 				.toList();
 		var inventory = new M2tsShrinkInventory(Path.of(source.path()), Path.of(clpi.path()), source.size(),
 				manifest.duration90k(), tracks);

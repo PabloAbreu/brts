@@ -29,17 +29,21 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.Files;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.brts.cli.LowLevelDispatcher;
+import org.brts.common.json.JsonMapperFactory;
 import org.brts.cli.low.AudioConvertCli.Convert;
 import org.brts.cli.low.AudioConvertCli.ConversionMode;
 import org.brts.cli.low.AudioConvertCli.ConvertOptions;
 import org.brts.common.utils.AudioUtils.AudioInfo;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -48,6 +52,9 @@ import org.kohsuke.args4j.CmdLineParser;
 
 /** CLI tests use injected probes and conversions, never native media processing. */
 class AudioConvertCliTest {
+	@TempDir
+	Path temp;
+
 	private static ConvertOptions options(ConversionMode mode) throws CmdLineException {
 		ConvertOptions options = new ConvertOptions();
 		new CmdLineParser(options).parseArgument("--input", "source audio.thd", "--output", "converted audio.ac3",
@@ -181,6 +188,40 @@ class AudioConvertCliTest {
 				(input, output) -> calls.add("dts"));
 		runner.execute(options(ConversionMode.DTS));
 		assertThat(calls).containsExactly("dts");
+	}
+
+	@Test
+	void writesProbedConvertedAudioMetadataWhenRequested() throws Exception {
+		Path input = Files.writeString(temp.resolve("source.dts"), "source");
+		Path output = temp.resolve("core.dts");
+		Path metadata = temp.resolve("core.json");
+		ConvertOptions options = new ConvertOptions();
+		new CmdLineParser(options).parseArgument("--input", input.toString(), "--output", output.toString(), "--mode",
+				"DTS", "--metadata-output", metadata.toString(), "--resume-generated-output", "--no-banner",
+				"--no-exit-on-failure");
+		List<AudioInfo> probes = new ArrayList<>();
+		AtomicInteger conversions = new AtomicInteger();
+		Convert runner = new Convert(path -> {
+			AudioInfo info = path.equals(input) ? new AudioInfo(10, 0x86, 6, 96_000, 4000)
+					: new AudioInfo(10, 0x82, 6, 48_000, 1509);
+			probes.add(info);
+			return info;
+		}, (source, destination, mode) -> {
+			throw new AssertionError("DTS mode must use core extraction");
+		}, (source, destination) -> {
+			throw new AssertionError("DTS mode must not use TrueHD conversion");
+		}, (source, destination) -> {
+			conversions.incrementAndGet();
+			Files.writeString(destination, "core");
+		});
+
+		runner.execute(options);
+		runner.execute(options);
+
+		assertThat(probes).hasSize(4);
+		assertThat(conversions).hasValue(1);
+		assertThat(JsonMapperFactory.get().readValue(metadata.toFile(), AudioInfo.class))
+				.isEqualTo(new AudioInfo(10, 0x82, 6, 48_000, 1509));
 	}
 
 	@ParameterizedTest

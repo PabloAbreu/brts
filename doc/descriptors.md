@@ -26,8 +26,12 @@ Examples:
 `low m2ts-shrink --config` accepts [the shrink example](../examples/m2ts-shrink-config.json).
 Missing/null `audioPids` and `subtitlePids` retain all tracks in that category; empty arrays
 retain none. `audioDowngrades`, `minimumAudioBitrateKbps` and `fixedAudioBitrateKbps` remain
-analysis inputs, but any nonempty value is rejected when video execution is requested.
-Audio streams selected for execution are copied unchanged.
+are replaced by `audioDownconversions`, a map from retained audio PID to an explicit mode:
+`AC3_640_KBPS_5_1`, `AC3_192_KBPS_STEREO`, or `DTS` (DTS-HD core extraction). Unlisted retained
+audio PIDs are copied unchanged. AC-3 modes use the audio-converter's fixed profiles; `DTS` is
+valid only for DTS-HD HRA/MA sources. Source channel/no-op checks are made by probing the extracted
+audio elementary stream at execution, not inferred from potentially incomplete PMT metadata. Old
+downgrade/hint fields are no longer supported.
 
 Shrink planning requires `--output` even with `--defer` or a decision that needs no video
 conversion. Before making that decision, a cache miss extracts primary video and configured
@@ -44,23 +48,33 @@ workspace inside the canonical output root on the same filesystem. Caches, large
 and publication staging cannot escape that root through symlinks or cross-filesystem mounts.
 Small metadata reports may be stored elsewhere.
 
-For video-required plans, preparation writes `m2ts-descriptor.json`, `cache-reference.json`
-and `batch-run.json` to the job workspace. All media, descriptor and destination paths in the
+For conversion plans, preparation writes `m2ts-descriptor.json`, `cache-reference.json` and
+`batch-run.json` to the job workspace. All media, descriptor and destination paths in the
 generated batch are absolute. Its `preflightSteps` validate the already complete pinned cache
-on every initial run and resume; its two ordinary `steps` convert video at the calculated
-bitrate using the same codec, then create the output pair. There is no ordinary extraction
-step, and the timing manifest already exists in the cache before execution.
+on every initial run and resume. Ordinary steps convert each explicitly selected audio PID,
+optionally convert video, then create the output pair. If PID removal and audio downconversion
+are estimated to meet the target, video is copied unchanged and not re-encoded. The timing
+manifest already exists in the cache before execution.
+
+Audio output bytes are estimated before video bitrate allocation: AC-3 uses the selected profile
+rate and duration, while DTS core is budgeted at 1,509 kbps. Existing transport/mux reserves are
+applied separately. These are estimates, not size guarantees; final oversize output is rejected
+without an automatic retry.
 
 The generated `M2tsDescriptor` enables opt-in preservation using **all four** fields:
 `sourceM2ts` and `sourceClpi` (original pair), `timingManifest` (timed extraction manifest),
 and positive `maximumOutputBytes` (hard final M2TS byte limit). Its stream entries retain
-source PIDs, coding types, languages and video format/frame rate; only the video file points
-to the converted elementary stream. Extracted filenames use `pid_%04x` and the standard codec
-extension, including `.pgs` containing timed SUP for PGS. The preservation writer requires
+source PIDs, source/output coding types, languages and video format/frame rate; transformed audio
+entries carry a probed metadata sidecar. Generated `audio-convert` steps use
+`--resume-generated-output` so interrupted conversions can validate and reuse a completed
+audio/sidecar pair or discard an incomplete partial pair and regenerate it. Extracted filenames
+use `pid_%04x` and the standard codec extension, including `.pgs` containing timed SUP for PGS.
+The preservation writer requires
 tsMuxeR, validates source/timing compatibility and publishes only a validated M2TS/CLPI pair.
 The shrink preservation path supports retained AC3/E-AC3, Dolby TrueHD, DTS/DTS-HD HRA/DTS-HD
-MA/DTS Express audio and PGS; audio elementary streams are copied unchanged. Strict timing and
-layout validation may still reject incompatible source streams.
+MA/DTS Express audio and PGS. Unchanged audio/PGS retain strict byte/timing validation. Explicitly
+converted audio may change codec and elementary bytes; its source first PTS is preserved and its
+duration must remain within one codec frame. Video checks remain strict.
 Ordinary descriptors without preservation fields retain the existing writer behavior.
 
 `sourceM2tsSha256`, `sourceClpiSha256` and timing `sourceSha256` are optional content

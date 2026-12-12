@@ -41,6 +41,7 @@ import org.brts.cli.LowLevelDispatcher;
 import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.m2ts.ExtractionCache;
 import org.brts.common.m2ts.M2tsTiming;
+import org.brts.common.m2ts.model.M2tsDescriptor;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
@@ -141,6 +142,28 @@ class M2tsShrinkCliTest {
 	}
 
 	@Test
+	void audioDownconversionFitBuildsAudioOnlyMuxBatch() throws Exception {
+		var options = conversionOptions();
+		options.targetBytes = 1_600_000;
+		options.config
+				.setAudioDownconversions(Map.of(0x1100, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		options.report = temp.resolve("audio-only-report.json").toFile();
+		AtomicInteger calls = new AtomicInteger();
+		runner(options, calls).execute(options);
+		assertThat(calls).hasValue(1);
+		var report = JsonMapperFactory.get().readValue(options.report, M2tsShrinkPlan.class);
+		assertThat(report.decision()).isEqualTo(M2tsShrinkPlan.Decision.AUDIO_CONVERSION_FITS_ESTIMATE);
+		Path batchPath = findBatch(options.output);
+		var batch = JsonMapperFactory.get().readValue(batchPath.toFile(), BatchRunDescriptor.class);
+		assertThat(batch.getSteps()).extracting(step -> step.getCommand()).containsExactly("audio-convert",
+				"m2ts-create");
+		var mux = JsonMapperFactory.get().readValue(batchPath.getParent().resolve("m2ts-descriptor.json").toFile(),
+				M2tsDescriptor.class);
+		assertThat(mux.getStreams().get(0).getFile()).endsWith("pid_1011.h264");
+		assertThat(mux.getStreams().get(1).getStreamTypeByte()).isEqualTo(0x81);
+	}
+
+	@Test
 	void rejectsOutsideWorkspaceBeforeCacheResolution() throws Exception {
 		var options = conversionOptions();
 		options.workDir = temp.resolve("outside-work");
@@ -220,13 +243,15 @@ class M2tsShrinkCliTest {
 		audio.setCodingType(StreamCodingType.DOLBY_AC3);
 		audio.setStreamTypeByte(0x81);
 		audio.setLanguage("eng");
+		audio.setChannels(6);
+		audio.setSampleRateHz(48_000);
 		var info = new M2tsInfo();
 		info.setSourcePath(source.toString());
 		info.setTotalPackets(10_000);
 		info.setStreams(List.of(video, audio));
-		var inventory = new M2tsShrinkInventory(source, clpi, Files.size(source), 900_000,
-				List.of(new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H264_AVC, null, null, 5000),
-						new M2tsShrinkInventory.Track(0x1100, StreamCodingType.DOLBY_AC3, "eng", null, 4000)));
+		var inventory = new M2tsShrinkInventory(source, clpi, Files.size(source), 900_000, List.of(
+				new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H264_AVC, null, null, 5000),
+				new M2tsShrinkInventory.Track(0x1100, StreamCodingType.DOLBY_AC3, "eng", null, 4000, 6, 48_000)));
 		Path directory = Files.createDirectories(output.resolve(".brts-shrink/cache/" + clip + "/fixture"))
 				.toRealPath();
 		var timings = new ArrayList<M2tsTimingManifest.StreamTiming>();
