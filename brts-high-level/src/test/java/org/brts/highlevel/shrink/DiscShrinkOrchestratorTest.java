@@ -79,6 +79,150 @@ import ch.qos.logback.core.read.ListAppender;
 class DiscShrinkOrchestratorTest {
 
 	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void belowMinimumKeepsOriginalPairAndMetadataAndStillEnforcesDiscLimit(boolean overLimit, @TempDir Path temp)
+			throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		writeAudioClpi(source.resolve("BDMV/CLIPINF/00001.clpi"), StreamCodingType.DTS_HD_MASTER_AUDIO, 6, 4);
+		writeAudioPlaylist(source.resolve("BDMV/PLAYLIST/00010.mpls"), StreamCodingType.DTS_HD_MASTER_AUDIO, 6, 4);
+		for (String relative : List.of("CLIPINF/00001.clpi", "PLAYLIST/00010.mpls")) {
+			Path backup = source.resolve("BDMV/BACKUP").resolve(relative);
+			Files.createDirectories(backup.getParent());
+			Files.copy(source.resolve("BDMV").resolve(relative), backup);
+		}
+		long sourceBytes;
+		try (var files = Files.walk(source)) {
+			sourceBytes = files.filter(Files::isRegularFile).mapToLong(path -> path.toFile().length()).sum();
+		}
+		long target = overLimit ? sourceBytes - 1 : 100_000;
+		var counts = audioMetadata(source, "00001").inventory();
+		var prepared = mock(M2tsShrinkCache.Prepared.class, RETURNS_DEEP_STUBS);
+		var clipPlan = mock(M2tsShrinkPlan.class);
+		when(clipPlan.decision()).thenReturn(M2tsShrinkPlan.Decision.VIDEO_BITRATE_BELOW_MINIMUM);
+		when(clipPlan.warnings())
+				.thenReturn(List.of("Calculated video bitrate 999 kbps is below the configured minimum "
+						+ "1000 kbps; the target may not be met"));
+		int[] metadataWrites = { 0 };
+		Logger logger = (Logger) LoggerFactory.getLogger(DiscShrinkOrchestrator.class);
+		var appender = new ListAppender<ILoggingEvent>();
+		appender.start();
+		logger.addAppender(appender);
+		try (var resolvers = mockConstruction(M2tsShrinkInputResolver.class, (mock, context) -> {
+			when(mock.resolve(source, "00001")).thenReturn(counts);
+		}); var caches = mockConstruction(M2tsShrinkCache.class, (mock, context) -> {
+			when(mock.prepare(eq(source), eq("00001"), any(), eq(output), any())).thenReturn(prepared);
+		}); var planners = mockConstruction(M2tsShrinkPlanner.class, (mock, context) -> {
+			when(mock.plan(any(), eq("00001"), any(), anyLong(), eq(Engine.FFMPEG))).thenReturn(clipPlan);
+		}); var converters = mockConstruction(BatchWholeM2tsConverter.class)) {
+			var orchestrator = new DiscShrinkOrchestrator(path -> {
+				throw new AssertionError("Skipped clips must not execute a batch");
+			}, (root, id) -> audioMetadata(root, id), (path, bytes) -> metadataWrites[0]++);
+			if (overLimit) {
+				assertThatThrownBy(() -> orchestrator.shrink(source, output, audioRule("DTS"), target, Engine.FFMPEG))
+						.isInstanceOf(IOException.class).hasMessageContaining("output retained at " + output)
+						.hasMessageContaining("clips changed=0, failed reductions=0")
+						.hasMessageContaining("Clip 00001.m2ts reduction skipped").hasMessageContaining("999 kbps")
+						.hasMessageContaining("1000 kbps");
+			} else {
+				var result = orchestrator.shrink(source, output, audioRule("DTS"), target, Engine.FFMPEG);
+				assertThat(result.withinLimit()).isTrue();
+				assertThat(result.diagnostics()).anySatisfy(s -> assertThat(s).contains("00001.m2ts reduction skipped",
+						"999 kbps", "1000 kbps", "target may not be met"));
+			}
+			assertThat(converters.constructed()).isEmpty();
+			assertThat(metadataWrites[0]).isZero();
+			assertThat(appender.list).anySatisfy(event -> {
+				assertThat(event.getLevel()).isEqualTo(Level.WARN);
+				assertThat(event.getFormattedMessage()).contains("00001.m2ts reduction skipped", "999 kbps",
+						"1000 kbps");
+			});
+		} finally {
+			logger.detachAppender(appender);
+			appender.stop();
+		}
+		for (String relative : List.of("STREAM/00001.m2ts", "CLIPINF/00001.clpi", "PLAYLIST/00010.mpls",
+				"BACKUP/CLIPINF/00001.clpi", "BACKUP/PLAYLIST/00010.mpls")) {
+			assertThat(Files.readAllBytes(output.resolve("BDMV").resolve(relative)))
+					.isEqualTo(Files.readAllBytes(source.resolve("BDMV").resolve(relative)));
+		}
+		assertThat(output.resolve(".brts-shrink")).doesNotExist();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void belowMinimumDoesNotChangeMetadataForSkippedClipWhenAnotherClipIsConverted(boolean overLimit,
+			@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		writeAudioClpi(source.resolve("BDMV/CLIPINF/00001.clpi"), StreamCodingType.DTS_HD_MASTER_AUDIO, 6, 4);
+		Files.copy(source.resolve("BDMV/STREAM/00001.m2ts"), source.resolve("BDMV/STREAM/00002.m2ts"));
+		Files.copy(source.resolve("BDMV/CLIPINF/00001.clpi"), source.resolve("BDMV/CLIPINF/00002.clpi"));
+		writeAudioPlaylist(source.resolve("BDMV/PLAYLIST/00010.mpls"), StreamCodingType.DTS_HD_MASTER_AUDIO, 6, 4,
+				"00001", "00002");
+		Path backupPlaylist = source.resolve("BDMV/BACKUP/PLAYLIST/00010.mpls");
+		Files.createDirectories(backupPlaylist.getParent());
+		Files.copy(source.resolve("BDMV/PLAYLIST/00010.mpls"), backupPlaylist);
+		Path backupClpi = source.resolve("BDMV/BACKUP/CLIPINF/00001.clpi");
+		Files.createDirectories(backupClpi.getParent());
+		Files.copy(source.resolve("BDMV/CLIPINF/00001.clpi"), backupClpi);
+		long sourceBytes;
+		try (var files = Files.walk(source)) {
+			sourceBytes = files.filter(Files::isRegularFile).mapToLong(path -> path.toFile().length()).sum();
+		}
+		long target = overLimit ? sourceBytes - 7 : 100_000;
+		var prepared = mock(M2tsShrinkCache.Prepared.class, RETURNS_DEEP_STUBS);
+		var skipped = mock(M2tsShrinkPlan.class);
+		when(skipped.decision()).thenReturn(M2tsShrinkPlan.Decision.VIDEO_BITRATE_BELOW_MINIMUM);
+		when(skipped.warnings()).thenReturn(List.of("Calculated video bitrate 999 kbps below minimum 1000 kbps"));
+		var converted = mock(M2tsShrinkPlan.class);
+		when(converted.decision()).thenReturn(M2tsShrinkPlan.Decision.AUDIO_CONVERSION_FITS_ESTIMATE);
+		try (var resolvers = mockConstruction(M2tsShrinkInputResolver.class, (mock, context) -> {
+			when(mock.resolve(eq(source), any()))
+					.thenAnswer(call -> audioMetadata(source, call.getArgument(1)).inventory());
+		}); var caches = mockConstruction(M2tsShrinkCache.class, (mock, context) -> {
+			when(mock.prepare(eq(source), any(), any(), eq(output), any())).thenReturn(prepared);
+		}); var planners = mockConstruction(M2tsShrinkPlanner.class, (mock, context) -> {
+			when(mock.plan(any(), eq("00001"), any(), anyLong(), any())).thenReturn(skipped);
+			when(mock.plan(any(), eq("00002"), any(), anyLong(), any())).thenReturn(converted);
+		}); var converters = mockConstruction(BatchWholeM2tsConverter.class, (mock, context) -> {
+			doAnswer(call -> {
+				var request = (org.brts.lowlevel.shrink.WholeM2tsConverter.M2tsConversionRequest) call.getArgument(0);
+				assertThat(request.clipId()).isEqualTo("00002");
+				Files.writeString(output.resolve("BDMV/STREAM/00002.m2ts"), "converted");
+				writeAudioClpi(output.resolve("BDMV/CLIPINF/00002.clpi"), StreamCodingType.DTS, 6, 4);
+				return null;
+			}).when(mock).convert(any());
+		})) {
+			var orchestrator = new DiscShrinkOrchestrator(path -> {
+				throw new AssertionError("Conversion is mocked");
+			}, (root, id) -> audioMetadata(root, id));
+			if (overLimit) {
+				assertThatThrownBy(() -> orchestrator.shrink(source, output, audioRule("DTS"), target, Engine.FFMPEG))
+						.isInstanceOf(IOException.class).hasMessageContaining("output retained at " + output)
+						.hasMessageContaining("clips changed=1, failed reductions=0")
+						.hasMessageContaining("00001.m2ts reduction skipped").hasMessageContaining("999 kbps")
+						.hasMessageContaining("1000 kbps");
+			} else {
+				var result = orchestrator.shrink(source, output, audioRule("DTS"), target, Engine.FFMPEG);
+				assertThat(result.withinLimit()).isTrue();
+				assertThat(result.diagnostics()).anySatisfy(
+						s -> assertThat(s).contains("00001.m2ts reduction skipped", "999 kbps", "1000 kbps"));
+			}
+			assertThat(converters.constructed()).hasSize(1);
+		}
+		assertOriginalPair(source, output);
+		assertThat(Files.readAllBytes(output.resolve("BDMV/BACKUP/CLIPINF/00001.clpi")))
+				.isEqualTo(Files.readAllBytes(backupClpi));
+		for (String relative : List.of("BDMV/PLAYLIST/00010.mpls", "BDMV/BACKUP/PLAYLIST/00010.mpls")) {
+			var items = new MoviePlaylistParser().parse(output.resolve(relative)).getPlayItems();
+			assertThat(items.get(0).getStreams().getFirst().getCodingType())
+					.isEqualTo(StreamCodingType.DTS_HD_MASTER_AUDIO);
+			assertThat(items.get(1).getStreams().getFirst().getCodingType()).isEqualTo(StreamCodingType.DTS);
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "DTS", "AC3_640_KBPS_5_1", "AC3_192_KBPS_STEREO" })
 	void convertsFittingClipAndPublishesActualAttributesToBothPlaylists(String mode, @TempDir Path temp)
 			throws Exception {

@@ -20,8 +20,27 @@ command (options are parsed with args4j).
 and `--output`, a separate destination disc root, for **all planning**. Filtering is supplied
 with `--config`. The planner JSON is printed to stdout or written with `--report`;
 execution details (bitrate, batch, workspace and output paths) follow on stderr.
-Only `VIDEO_CONVERSION_REQUIRED` executes video conversion. Other decisions remain
-analysis-only and do not publish filtered media, but still require output storage for planning.
+Only `VIDEO_CONVERSION_REQUIRED` executes video conversion. Audio-only decisions may execute
+audio conversion, while selection-only decisions remain analysis-only. A below-minimum skip
+copies the original clip as described below.
+
+### Minimum shrink video bitrate
+
+For whole-M2TS and disc shrinking, `brts.shrink.video.minimum.bitrate.kbps` sets the minimum
+calculated video bitrate in kbps. Its default is `1000`; valid values are integers from `1` to
+`40000`, inclusive. The minimum itself is inclusive: a calculated rate equal to the minimum is
+allowed, while a lower rate skips the entire clip reduction rather than raising the bitrate to
+the floor. The original M2TS and CLPI are copied unchanged, without audio conversion, subtitle
+removal or other stream reductions. The requested size may therefore not be achieved. This
+setting applies only when video conversion is required; audio-only and PID-removal decisions and
+direct `convert-video` operations are unaffected.
+
+`BrtsFileConfig` resolves this setting in increasing precedence: the bundled classpath
+`brts.conf`, `/etc/default/brts.conf`, `~/.brts/brts.conf`, the file named by the JVM property
+`-Dbrts.conf=PATH`, the environment variable `BRTS_SHRINK_VIDEO_MINIMUM_BITRATE_KBPS`, and
+finally the JVM property `-Dbrts.shrink.video.minimum.bitrate.kbps=VALUE`. Environment and JVM
+property overrides apply to keys registered by a loaded configuration file. The shrink
+`--config` JSON selects streams and audio conversions; it does not set this property.
 
 Before deciding whether video conversion is needed, planning extracts the primary video and
 selected retained audio/subtitles with timing, counting **every transport PID in that same
@@ -41,9 +60,13 @@ source aliases and cross-filesystem mounts are rejected. All large media, caches
 and publication staging stay under that root on the same filesystem, not in the source tree
 or OS temporary directory. A small `--report` may be written elsewhere.
 
-Immediate execution is the default. `--defer` prepares the cache and mux/batch descriptors,
+Immediate execution is the default. Normally, `--defer` prepares the cache and mux/batch descriptors,
 including the selected extraction/count pass on a cache miss, but performs no video encoding,
-sampling or muxing. Run the generated descriptor with
+sampling or muxing. For a below-minimum skip, even `--defer` instead copies the original
+M2TS/CLPI pair to the output immediately and creates no batch; extraction cache may already exist.
+Publishing this unchanged pair requires hard-link support on the output filesystem; if publication
+fails, the command reports the error rather than overwriting existing destination files.
+Run a generated descriptor with
 `low batch-run --descriptor ABSOLUTE-BATCH-PATH`; add `--resume` after a failed batch to keep
 its completed ordinary-step prefix. Every initial run and resume first validates the pinned
 cache in preflight, then runs the remaining ordinary steps: `video-convert`, followed by
@@ -62,7 +85,8 @@ or active jobs, and do not modify cached elementary streams.
 
 Video conversion publishes only `BDMV/STREAM/CLIP-ID.m2ts` and
 `BDMV/CLIPINF/CLIP-ID.clpi`. Existing destination files and source-root aliases (including
-symlinks) are rejected. Source files, playlists and the rest of the disc are not copied or modified.
+symlinks) are rejected. Except for the original M2TS/CLPI pair on a below-minimum skip, the
+source disc is not copied; source files and playlists are never modified.
 
 `--engine` supports FFMPEG, NVENCC, VCEENCC and QSVENCC; the configured/default engine is used
 when omitted. The encoder and tsMuxeR are required only when executing, not while generating
@@ -78,10 +102,12 @@ unknown streams, secondary video and unsupported retained codecs are rejected. N
 geometry or playback-speed change is requested. PGS is extracted as timed SUP data while retaining
 its usual `.pgs` filename extension. Preservation validation may reject incompatible source layouts.
 
-The video rate is rounded down to 1–40000 kbps after planner safety, unchanged nonvideo packet
+The calculated video rate is rounded down and capped at 40000 kbps after planner safety, unchanged nonvideo packet
 bytes, estimated output bytes for converted audio, a further 2% mux reserve and 192/184 transport
-expansion. This is a conservative budget,
-not a size guarantee: oversize output fails before publication, with no automatic bitrate retry.
+expansion. A rate below the configured minimum,
+including when no positive rate is available, skips reduction instead of being clamped upward.
+This is a conservative budget, not a size guarantee: oversize converted output fails before
+publication, with no automatic bitrate retry.
 
 ## Whole-disc shrinking
 
@@ -97,6 +123,12 @@ empty. This preflight does not predict minimum encoded video sizes, so final siz
 applies to conversion failures or reductions that exceed their budgets.
 The source is not modified. `--engine` accepts the same engines as `low m2ts-shrink`; when omitted,
 the configured `brts.video.converter.engine` is used.
+
+A clip below the configured floor is copied as its
+original M2TS/CLPI pair, without audio or subtitle changes or clip/playlist metadata changes for
+that skip. Other clips can still be reduced, but budgets are not redistributed. The disc may
+therefore exceed the requested target: the hard whole-disc size limit remains enforced, and an
+overrun fails after retaining the generated output for examination.
 
 An optional `--descriptor` JSON file selects audio and subtitle languages independently and can
 specify global, ordered audio downgrade rules. Global

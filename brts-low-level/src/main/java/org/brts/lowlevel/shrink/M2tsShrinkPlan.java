@@ -49,7 +49,10 @@ public record M2tsShrinkPlan(String status, M2tsShrinkInput input, long targetBy
 	}
 
 	public enum Decision {
-		AUDIO_PID_REMOVAL_FITS_ESTIMATE, AUDIO_CONVERSION_FITS_ESTIMATE, VIDEO_CONVERSION_REQUIRED
+		AUDIO_PID_REMOVAL_FITS_ESTIMATE,
+		AUDIO_CONVERSION_FITS_ESTIMATE,
+		VIDEO_CONVERSION_REQUIRED,
+		VIDEO_BITRATE_BELOW_MINIMUM
 	}
 
 	public record M2tsShrinkInput(String m2tsPath, String clpiPath, String clipId, long duration90k) {

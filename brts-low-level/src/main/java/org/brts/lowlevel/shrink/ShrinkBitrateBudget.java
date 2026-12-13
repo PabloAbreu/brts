@@ -26,12 +26,38 @@ package org.brts.lowlevel.shrink;
 import java.math.BigInteger;
 import java.util.Set;
 
+import org.brts.common.utils.BrtsFileConfig;
+
 /** Conservative transport budget; the final writer's byte limit remains authoritative. */
 public final class ShrinkBitrateBudget {
+	public static final String MINIMUM_BITRATE_PROPERTY = "brts.shrink.video.minimum.bitrate.kbps";
+	public static final int DEFAULT_MINIMUM_BITRATE_KBPS = 1000;
+	private static final int MAXIMUM_BITRATE_KBPS = 40_000;
+
 	private ShrinkBitrateBudget() {
 	}
 
+	public static int minimumBitrateKbps() {
+		int minimum = BrtsFileConfig.getInstance().parseIntProperty(MINIMUM_BITRATE_PROPERTY,
+				DEFAULT_MINIMUM_BITRATE_KBPS);
+		if (minimum < 1 || minimum > MAXIMUM_BITRATE_KBPS) {
+			throw new IllegalArgumentException(
+					MINIMUM_BITRATE_PROPERTY + " must be between 1 and " + MAXIMUM_BITRATE_KBPS + " kbps: " + minimum);
+		}
+		return minimum;
+	}
+
 	public static int calculate(M2tsShrinkInventory inventory, M2tsShrinkPlan plan, Set<Integer> retainedPids) {
+		int rate = availableBitrateKbps(inventory, plan, retainedPids);
+		if (rate == 0) {
+			throw new IllegalArgumentException("Target cannot accommodate retained streams, overhead and 1 kbps video");
+		}
+		return rate;
+	}
+
+	/** Returns zero when the budget cannot accommodate a positive bitrate. */
+	public static int availableBitrateKbps(M2tsShrinkInventory inventory, M2tsShrinkPlan plan,
+			Set<Integer> retainedPids) {
 		if (inventory.duration90k() <= 0 || plan.targetBytes() <= 0 || plan.safetyReserveBytes() < 0) {
 			throw new IllegalArgumentException("Positive duration/target and nonnegative safety reserve are required");
 		}
@@ -58,9 +84,6 @@ public final class ShrinkBitrateBudget {
 		BigInteger rate = available.multiply(BigInteger.valueOf(184)).multiply(BigInteger.valueOf(8 * 90_000L))
 				.divide(BigInteger.valueOf(192)).divide(BigInteger.valueOf(inventory.duration90k()))
 				.divide(BigInteger.valueOf(1000));
-		if (available.signum() <= 0 || rate.signum() <= 0) {
-			throw new IllegalArgumentException("Target cannot accommodate retained streams, overhead and 1 kbps video");
-		}
-		return rate.min(BigInteger.valueOf(40_000)).intValueExact();
+		return rate.max(BigInteger.ZERO).min(BigInteger.valueOf(MAXIMUM_BITRATE_KBPS)).intValueExact();
 	}
 }

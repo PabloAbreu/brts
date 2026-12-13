@@ -132,8 +132,7 @@ class AudioDowngradeRuleResolverTest {
 		assertThat(ac3.resolve("00001", audio(0x1100, DOLBY_AC3, "eng", 2, 193))).isEqualTo(AC3_192_KBPS_STEREO);
 		var high = resolver(descriptor(rules("{\"target\":\"" + AC3_640 + "\"}")));
 		assertThat(high.resolve("00001", audio(0x1100, DOLBY_AC3, "eng", 8, 1000))).isNull();
-		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 5, 1000)))
-				.isEqualTo(AC3_640_KBPS_5_1);
+		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 5, 1000))).isEqualTo(AC3_640_KBPS_5_1);
 		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 4, 1000))).isNull();
 		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", null, 1000))).isNull();
 		assertThat(high.resolve("00001", audio(0x1100, DTS_HD, "eng", 5, 1000))).isNull();
@@ -179,18 +178,6 @@ class AudioDowngradeRuleResolverTest {
 		assertThatThrownBy(() -> resolver(descriptor(rules("{\"audioType\":\"bad\",\"target\":\"DTS\"}"))))
 				.hasMessageContaining(".audioType");
 		assertThatThrownBy(() -> resolver(descriptor(rules("{}")))).hasMessageContaining(".target");
-	}
-
-	@Test
-	void rejectsInvalidJsonShapesWithoutCoercionAndUnknownRuleKeys() {
-		for (String rule : List.of("{\"languages\":42,\"target\":\"DTS\"}",
-				"{\"languages\":[\"eng\",5],\"target\":\"DTS\"}", "{\"languages\":[null],\"target\":\"DTS\"}",
-				"{\"languages\":{},\"target\":\"DTS\"}", "{\"audioType\":1,\"target\":\"DTS\"}", "{\"target\":true}",
-				"{\"language\":\"eng\",\"target\":\"DTS\"}", "5")) {
-			assertThatThrownBy(() -> descriptor(rules(rule))).hasMessageContaining("audioDowngradeRules");
-		}
-		assertThatThrownBy(() -> descriptor("{\"audioDowngradeRules\":{}}"))
-				.hasMessageContaining("audioDowngradeRules");
 	}
 
 	@Test

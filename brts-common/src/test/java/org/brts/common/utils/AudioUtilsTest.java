@@ -28,16 +28,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.bytedeco.ffmpeg.global.avcodec.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.OutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -132,26 +129,89 @@ class AudioUtilsTest {
 	}
 
 	@Test
-	void buildsCommandForClassicDolbyCore() {
-		List<String> command = AudioUtils.buildTrueHdToAc3Command("/usr/bin/ffmpeg", Path.of("source.thd"),
-				Path.of("output.ac3"));
+	void retriesUndetectedThdWithTrueHdDemuxer() {
+		var failed = new AudioUtils.AudioInfo(-1, 0, 0, 0, 0);
+		List<Boolean> attempts = new ArrayList<>();
+		var result = AudioUtils.probeAudio(Path.of("source.THD"), forced -> {
+			attempts.add(forced);
+			return forced ? trueHdInfo() : failed;
+		});
+		assertThat(attempts).containsExactly(false, true);
+		assertThat(result.info()).isEqualTo(trueHdInfo());
+		assertThat(result.forcedTrueHd()).isTrue();
+	}
 
-		assertThat(command).containsSubsequence("-i", "source.thd", "-map", "0:a:0", "-ac", "6", "-ar", "48000", "-c:a",
-				"ac3", "-b:a", "640k", "-f", "ac3", "output.ac3");
-		assertThat(command.getFirst()).isEqualTo("/usr/bin/ffmpeg");
+	@Test
+	void retriesTrueHdWithMissingSampleRate() {
+		List<Boolean> attempts = new ArrayList<>();
+		var incomplete = new AudioUtils.AudioInfo(-1, 0x83, 8, 0, 0);
+		var result = AudioUtils.probeAudio(Path.of("source.thd"), forced -> {
+			attempts.add(forced);
+			return forced ? trueHdInfo() : incomplete;
+		});
+		assertThat(attempts).containsExactly(false, true);
+		assertThat(result.info()).isEqualTo(trueHdInfo());
+		assertThat(result.forcedTrueHd()).isTrue();
+	}
+
+	@Test
+	void doesNotForceTrueHdForDetectedAudioOrOtherExtensions() {
+		List<Boolean> attempts = new ArrayList<>();
+		var detected = AudioUtils.probeAudio(Path.of("source.thd"), forced -> {
+			attempts.add(forced);
+			return ac3Info();
+		});
+		assertThat(detected.info()).isEqualTo(ac3Info());
+		assertThat(detected.forcedTrueHd()).isFalse();
+		assertThat(attempts).containsExactly(false);
+
+		attempts.clear();
+		var failed = new AudioUtils.AudioInfo(-1, 0, 0, 0, 0);
+		var container = AudioUtils.probeAudio(Path.of("source.mkv"), forced -> {
+			attempts.add(forced);
+			return failed;
+		});
+		assertThat(container.info()).isEqualTo(failed);
+		assertThat(container.forcedTrueHd()).isFalse();
+		assertThat(attempts).containsExactly(false);
+	}
+
+	@Test
+	void rejectsIncompleteOrWrongForcedProbeResults() {
+		var failed = new AudioUtils.AudioInfo(-1, 0, 0, 0, 0);
+		for (var unusable : List.of(failed, ac3Info(), new AudioUtils.AudioInfo(-1, 0x83, 0, 48_000, 0),
+				new AudioUtils.AudioInfo(-1, 0x83, 8, 0, 0))) {
+			var result = AudioUtils.probeAudio(Path.of("source.thd"), forced -> forced ? unusable : failed);
+			assertThat(result.info()).isEqualTo(failed);
+			assertThat(result.forcedTrueHd()).isFalse();
+		}
+	}
+
+	@Test
+	void rejectsInvalidThdContents(@TempDir Path tempDir) throws Exception {
+		Path source = Files.writeString(tempDir.resolve("invalid.thd"), "not an audio stream");
+		AudioUtils.AudioInfo info = AudioUtils.probeAudioInfo(source);
+		assertThat(info.channels()).isZero();
+		assertThat(info.streamTypeByte()).isZero();
+		assertThat(info.sampleRateHz()).isZero();
+		assertThat(info.durationSeconds()).isEqualTo(-1.0);
 	}
 
 	@Test
 	void buildsCommandsForBothAc3ConversionModes() {
 		List<String> surround = AudioUtils.buildAc3ConversionCommand("ffmpeg", Path.of("source.pcm"),
-				Path.of("surround.ac3"), AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1);
+				Path.of("surround.ac3"), AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1, false);
 		List<String> stereo = AudioUtils.buildAc3ConversionCommand("ffmpeg", Path.of("source.pcm"),
-				Path.of("stereo.ac3"), AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO);
+				Path.of("stereo.ac3"), AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO, false);
 
 		assertThat(surround).containsSubsequence("-ac", "6", "-ar", "48000", "-c:a", "ac3", "-b:a", "640k", "-f", "ac3",
 				"surround.ac3");
 		assertThat(stereo).containsSubsequence("-ac", "2", "-ar", "48000", "-c:a", "ac3", "-b:a", "192k", "-f", "ac3",
 				"stereo.ac3");
+		assertThat(stereo).doesNotContain("truehd");
+		assertThat(AudioUtils.buildAc3ConversionCommand("ffmpeg", Path.of("source.thd"), Path.of("stereo.ac3"),
+				AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO, true))
+				.containsSubsequence("-f", "truehd", "-i", "source.thd");
 	}
 
 	@Test
@@ -162,7 +222,7 @@ class AudioUtilsTest {
 		AudioUtils.AudioInfo expectedInfo = new AudioUtils.AudioInfo(10, 0x81, 2, 48_000, 192);
 
 		AudioUtils.convertToAc3UsingProcessRunner(source, destination, AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO,
-				"/usr/bin/ffmpeg", (command, processName, operation) -> {
+				false, "/usr/bin/ffmpeg", (command, processName, operation) -> {
 					launchedCommand.set(command);
 					Files.writeString(Path.of(command.getLast()), "encoded ac3");
 				}, path -> expectedInfo);
@@ -170,69 +230,6 @@ class AudioUtilsTest {
 		assertThat(Files.readString(destination)).isEqualTo("encoded ac3");
 		assertThat(launchedCommand.get()).containsSubsequence("-ac", "2", "-b:a", "192k");
 		assertThat(directoryNames(tempDir)).containsExactlyInAnyOrder("source.pcm", "converted.ac3");
-	}
-
-	@Test
-	void convertsTrueHdAndPublishesOnlyValidatedAc3(@TempDir Path tempDir) throws Exception {
-		Path source = Files.writeString(tempDir.resolve("source.thd"), "source");
-		Path destination = tempDir.resolve("core.ac3");
-		AtomicReference<List<String>> launchedCommand = new AtomicReference<>();
-		ProcessUtils.ProcessLauncher launcher = command -> {
-			launchedCommand.set(command);
-			Files.writeString(Path.of(command.getLast()), "encoded ac3");
-			return new FakeProcess(0, "");
-		};
-
-		AudioUtils.downgradeTrueHdToAc3UsingProcessRunner(source, destination, trueHdInfo(), "/usr/bin/ffmpeg",
-				(command, processName, operation) -> ProcessUtils.run(command, processName, operation, launcher),
-				path -> ac3Info());
-
-		assertThat(Files.readString(destination)).isEqualTo("encoded ac3");
-		assertThat(launchedCommand.get()).isNotNull();
-		assertThat(directoryNames(tempDir)).containsExactlyInAnyOrder("source.thd", "core.ac3");
-	}
-
-	@Test
-	void reportsFfmpegFailureAndRemovesTemporaryOutput(@TempDir Path tempDir) throws Exception {
-		Path source = Files.writeString(tempDir.resolve("source.thd"), "source");
-		Path destination = tempDir.resolve("core.ac3");
-		ProcessUtils.ProcessLauncher launcher = command -> {
-			Files.writeString(Path.of(command.getLast()), "partial output");
-			return new FakeProcess(1, "encoder failed");
-		};
-
-		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3UsingProcessRunner(source, destination, trueHdInfo(),
-				"/usr/bin/ffmpeg",
-				(command, processName, operation) -> ProcessUtils.run(command, processName, operation, launcher),
-				path -> ac3Info())).isInstanceOf(IOException.class).hasMessageContaining("encoder failed");
-
-		assertThat(Files.exists(destination)).isFalse();
-		assertThat(directoryNames(tempDir)).containsExactly("source.thd");
-	}
-
-	@Test
-	void rejectsNonTrueHdInputBeforeLaunchingFfmpeg(@TempDir Path tempDir) throws Exception {
-		Path source = Files.writeString(tempDir.resolve("source.ac3"), "source");
-		Path destination = tempDir.resolve("core.ac3");
-
-		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3UsingProcessRunner(source, destination, ac3Info(),
-				"/usr/bin/ffmpeg", (command, processName, operation) -> {
-					throw new AssertionError("FFmpeg must not be launched for non-TrueHD input");
-				}, path -> ac3Info())).isInstanceOf(IllegalArgumentException.class)
-				.hasMessageContaining("not a Dolby TrueHD");
-	}
-
-	@Test
-	void refusesToOverwriteExistingDestination(@TempDir Path tempDir) throws Exception {
-		Path source = Files.writeString(tempDir.resolve("source.thd"), "source");
-		Path destination = Files.writeString(tempDir.resolve("core.ac3"), "keep this");
-
-		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3UsingProcessRunner(source, destination, trueHdInfo(),
-				"/usr/bin/ffmpeg", (command, processName, operation) -> {
-					throw new AssertionError("FFmpeg must not be launched when destination exists");
-				}, path -> ac3Info())).isInstanceOf(IllegalArgumentException.class)
-				.hasMessageContaining("already exists");
-		assertThat(Files.readString(destination)).isEqualTo("keep this");
 	}
 
 	@Test
@@ -356,6 +353,35 @@ class AudioUtilsTest {
 		assertThat(AudioUtils.probeAudioInfo(destination).streamTypeByte()).isEqualTo(0x82);
 	}
 
+	@Test
+	void probesAndConvertsGeneratedTrueHd(@TempDir Path tempDir) throws Exception {
+		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
+		assumeTrue(ffmpeg != null, "ffmpeg is required");
+		Process encoderList = new ProcessBuilder(ffmpeg, "-hide_banner", "-encoders").redirectErrorStream(true).start();
+		String encoders = new String(encoderList.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+		assumeTrue(encoderList.waitFor() == 0 && encoders.contains(" truehd "), "FFmpeg TrueHD encoder is required");
+		Path source = tempDir.resolve("source.thd");
+		// Older FFmpeg TrueHD encoders silently downmix 7.1 input to their supported 5.1 layout.
+		ProcessUtils.run(List.of(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+				"anullsrc=channel_layout=5.1:sample_rate=48000", "-t", "1", "-c:a", "truehd", "-strict", "-2", "-f",
+				"truehd", source.toString()), "ffmpeg", "generating TrueHD test stream");
+
+		AudioUtils.AudioInfo info = AudioUtils.probeAudioInfo(source);
+		assertThat(info.streamTypeByte()).isEqualTo(0x83);
+		assertThat(info.channels()).isEqualTo(6);
+		assertThat(info.sampleRateHz()).isEqualTo(48_000);
+		Path surround = tempDir.resolve("surround.ac3");
+		Path stereo = tempDir.resolve("stereo.ac3");
+		AudioUtils.convertToAc3(source, surround, AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1);
+		AudioUtils.convertToAc3(source, stereo, AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO);
+		assertThat(AudioUtils.probeAudioInfo(surround).channels()).isEqualTo(6);
+		assertThat(AudioUtils.probeAudioInfo(stereo).channels()).isEqualTo(2);
+		Path missingCore = tempDir.resolve("missing-core.ac3");
+		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3(source, missingCore)).isInstanceOf(IOException.class)
+				.hasMessageContaining("No embedded AC-3");
+		assertThat(missingCore).doesNotExist();
+	}
+
 	private static AudioUtils.AudioInfo dtsInfo() {
 		return new AudioUtils.AudioInfo(10, 0x82, 6, 48_000, 1_509);
 	}
@@ -374,57 +400,4 @@ class AudioUtilsTest {
 		}
 	}
 
-	private static final class FakeProcess extends Process {
-		private final int exitCode;
-		private final ByteArrayInputStream output;
-
-		private FakeProcess(int exitCode, String output) {
-			this.exitCode = exitCode;
-			this.output = new ByteArrayInputStream(output.getBytes(StandardCharsets.UTF_8));
-		}
-
-		@Override
-		public OutputStream getOutputStream() {
-			return new ByteArrayOutputStream();
-		}
-
-		@Override
-		public ByteArrayInputStream getInputStream() {
-			return output;
-		}
-
-		@Override
-		public ByteArrayInputStream getErrorStream() {
-			return new ByteArrayInputStream(new byte[0]);
-		}
-
-		@Override
-		public int waitFor() {
-			return exitCode;
-		}
-
-		@Override
-		public boolean waitFor(long timeout, TimeUnit unit) {
-			return true;
-		}
-
-		@Override
-		public int exitValue() {
-			return exitCode;
-		}
-
-		@Override
-		public void destroy() {
-		}
-
-		@Override
-		public Process destroyForcibly() {
-			return this;
-		}
-
-		@Override
-		public boolean isAlive() {
-			return false;
-		}
-	}
 }

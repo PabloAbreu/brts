@@ -200,6 +200,14 @@ public final class DiscShrinkOrchestrator {
 						destination, null);
 				M2tsShrinkPlan clipShrink = new M2tsShrinkPlanner().plan(counts, clipId, config,
 						Math.max(1, clipPlan.targetBytes()), engine);
+				if (clipShrink.decision() == M2tsShrinkPlan.Decision.VIDEO_BITRATE_BELOW_MINIMUM) {
+					copyPair(sourceM2ts, sourceClpi, outputM2ts, outputClpi);
+					String diagnostic = "Clip " + clipId + ".m2ts reduction skipped; original M2TS/CLPI pair kept: "
+							+ String.join("; ", clipShrink.warnings());
+					log.warn("{}", diagnostic);
+					diagnostics.add(diagnostic);
+					continue;
+				}
 				if (clipPlan.audioDownconversions().isEmpty()
 						&& clipShrink.decision() == M2tsShrinkPlan.Decision.AUDIO_PID_REMOVAL_FITS_ESTIMATE) {
 					log.info("Reducing {}.m2ts by removing unselected streams without video conversion", clipId);

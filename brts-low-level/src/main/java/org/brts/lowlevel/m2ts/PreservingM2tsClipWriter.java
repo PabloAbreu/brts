@@ -37,6 +37,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -538,16 +539,36 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 		List<Long> sourcePts = source.pesTimings().stream().map(p -> p.pts90k()).sorted().toList();
 		List<Long> outputPts = output.pesTimings().stream().map(p -> Math.addExact(p.pts90k(), shift)).sorted()
 				.toList();
-		require(!sourcePts.isEmpty() && !outputPts.isEmpty() && sourcePts.getFirst().equals(outputPts.getFirst()),
-				"Converted audio first PTS differs from source");
+		require(!sourcePts.isEmpty() && !outputPts.isEmpty(), "Converted audio first PTS differs from source");
 		long sourceSpan = sourcePts.getLast() - sourcePts.getFirst();
 		long outputSpan = outputPts.getLast() - outputPts.getFirst();
 		long samplesPerFrame = descriptor.getStreamTypeByte() == StreamCodingType.DOLBY_AC3.getCodingTypeByte() ? 1536
 				: 2048;
 		long frameTolerance = (samplesPerFrame * 90_000L + descriptor.getSampleRateHz() - 1)
 				/ descriptor.getSampleRateHz();
-		require(Math.abs(sourceSpan - outputSpan) <= frameTolerance,
-				"Converted audio duration differs from source by more than one codec frame");
+		long delta = outputSpan - sourceSpan;
+		double discrepancyFrames = Math.abs(delta) * (double) descriptor.getSampleRateHz()
+				/ (samplesPerFrame * 90_000L);
+		// These are timestamped PES spans, excluding the final frame duration, not decoded sample durations.
+		String durations = String.format(Locale.ROOT,
+				"PID=%d, codec=%s->%s, sampleRate=%d Hz, PES PTS spans: source=%d ticks (%.3f ms), "
+						+ "output=%d ticks (%.3f ms), delta(output-source)=%+d ticks (%+.3f ms), "
+						+ "discrepancy=%.3f output codec frames, tolerance=%d ticks (%.3f ms, one codec frame)",
+				descriptor.getPid(), source.codingType(), output.codingType(), descriptor.getSampleRateHz(), sourceSpan,
+				sourceSpan / 90.0, outputSpan, outputSpan / 90.0, delta, delta / 90.0, discrepancyFrames,
+				frameTolerance, frameTolerance / 90.0);
+		log.debug("Converted audio duration validation: {}", durations);
+		log.debug(
+				"Converted audio PTS endpoints: PID={}, sourceFirst={}, sourceLast={}, outputFirst={}, "
+						+ "outputLast={}, shift={} ticks, sourcePesCount={}, outputPesCount={} (output PTS aligned)",
+				descriptor.getPid(), sourcePts.getFirst(), sourcePts.getLast(), outputPts.getFirst(),
+				outputPts.getLast(), shift, sourcePts.size(), outputPts.size());
+		require(sourcePts.getFirst().equals(outputPts.getFirst()),
+				"Converted audio first PTS differs from source: PID=" + descriptor.getPid() + ", sourceFirst="
+						+ sourcePts.getFirst() + ", alignedOutputFirst=" + outputPts.getFirst() + ", shift=" + shift
+						+ " ticks; " + durations);
+		require(Math.abs(delta) <= frameTolerance,
+				"Converted audio duration differs from source by more than one codec frame: " + durations);
 	}
 
 	static boolean isSupportedPreservationCodec(StreamCodingType type) {

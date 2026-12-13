@@ -31,6 +31,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -51,6 +52,12 @@ import org.brts.lowlevel.model.clpi.ClipStream;
 import org.brts.lowlevel.model.clpi.EpMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class PreservingM2tsClipWriterTest {
 	@TempDir
@@ -225,11 +232,76 @@ class PreservingM2tsClipWriterTest {
 
 		var shiftedStart = timing(StreamCodingType.DOLBY_AC3, List.of(1L, 90_001L, 180_001L));
 		assertThatThrownBy(() -> PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, shiftedStart,
-				90_000, descriptor)).isInstanceOf(IOException.class).hasMessageContaining("first PTS");
+				90_000, descriptor)).isInstanceOf(IOException.class).hasMessageContaining("first PTS")
+				.hasMessageContaining("sourceFirst=90000, alignedOutputFirst=90001, shift=90000 ticks");
 		var tooShort = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 80_000L, 160_000L));
 		assertThatThrownBy(
 				() -> PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, tooShort, 90_000, descriptor))
 				.isInstanceOf(IOException.class).hasMessageContaining("one codec frame");
+	}
+
+	@Test
+	void trueHdToAc3ReportsSignedDurationDiscrepancyWithoutRelaxingOneFrameLimit() throws Exception {
+		var descriptor = new M2tsDescriptor.StreamEntry();
+		descriptor.setPid(0x1100);
+		descriptor.setSourceStreamTypeByte(StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte());
+		descriptor.setStreamTypeByte(StreamCodingType.DOLBY_AC3.getCodingTypeByte());
+		descriptor.setSampleRateHz(48_000);
+		var source = timing(StreamCodingType.DOLBY_TRUEHD, List.of(90_000L, 180_000L, 270_000L));
+		for (long delta : List.of(0L, -2880L, 2880L)) {
+			var output = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 90_000L, 180_000L + delta));
+			PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, output, 90_000, descriptor);
+		}
+		for (long delta : List.of(-2881L, 2881L, -5760L, 5760L)) {
+			var output = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 90_000L, 180_000L + delta));
+			assertThatThrownBy(() -> PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, output, 90_000,
+					descriptor)).isInstanceOf(IOException.class)
+					.hasMessageContaining("Converted audio duration differs from source by more than one codec frame")
+					.hasMessageContaining("PID=4352, codec=DOLBY_TRUEHD->DOLBY_AC3, sampleRate=48000 Hz")
+					.hasMessageContaining("PES PTS spans: source=180000 ticks (2000.000 ms)")
+					.hasMessageContaining(String.format(Locale.ROOT, "output=%d ticks (%.3f ms)", 180_000 + delta,
+							(180_000 + delta) / 90.0))
+					.hasMessageContaining(String.format(Locale.ROOT, "delta(output-source)=%+d ticks (%+.3f ms)", delta,
+							delta / 90.0))
+					.hasMessageContaining(String.format(Locale.ROOT, "discrepancy=%.3f output codec frames",
+							Math.abs(delta) / 2880.0))
+					.hasMessageContaining("tolerance=2880 ticks (32.000 ms, one codec frame)");
+		}
+	}
+
+	@Test
+	void convertedAudioLogsDurationsAndAlignedPtsEndpointsAtDebug() throws Exception {
+		var descriptor = new M2tsDescriptor.StreamEntry();
+		descriptor.setPid(0x1100);
+		descriptor.setSourceStreamTypeByte(StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte());
+		descriptor.setStreamTypeByte(StreamCodingType.DOLBY_AC3.getCodingTypeByte());
+		descriptor.setSampleRateHz(48_000);
+		var source = timing(StreamCodingType.DOLBY_TRUEHD, List.of(90_000L, 180_000L, 270_000L));
+		var output = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 90_000L, 177_120L));
+		Logger logger = (Logger) LoggerFactory.getLogger(PreservingM2tsClipWriter.class);
+		Level originalLevel = logger.getLevel();
+		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		appender.start();
+		logger.addAppender(appender);
+		try {
+			logger.setLevel(Level.DEBUG);
+			PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, output, 90_000, descriptor);
+			assertThat(appender.list).allMatch(event -> event.getLevel() == Level.DEBUG);
+			assertThat(appender.list).extracting(ILoggingEvent::getFormattedMessage).anySatisfy(message -> {
+				assertThat(message).contains("Converted audio duration validation:", "PID=4352",
+						"source=180000 ticks (2000.000 ms)", "output=177120 ticks (1968.000 ms)",
+						"delta(output-source)=-2880 ticks (-32.000 ms)", "discrepancy=1.000 output codec frames",
+						"tolerance=2880 ticks (32.000 ms, one codec frame)");
+			}).anySatisfy(message -> {
+				assertThat(message).contains("sourceFirst=90000, sourceLast=270000, outputFirst=90000",
+						"outputLast=267120, shift=90000 ticks, sourcePesCount=3, outputPesCount=3",
+						"output PTS aligned");
+			});
+		} finally {
+			logger.detachAppender(appender);
+			logger.setLevel(originalLevel);
+			appender.stop();
+		}
 	}
 
 	@Test

@@ -171,7 +171,15 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		if (cache != null) {
 			validateCacheRequest(cache, request, source, sourceClpi, outputRoot, retained);
 		}
-		int bitrate = videoConversion ? ShrinkBitrateBudget.calculate(inventory, plan, retained) : 0;
+		int bitrate = videoConversion ? ShrinkBitrateBudget.availableBitrateKbps(inventory, plan, retained) : 0;
+		if (videoConversion) {
+			int minimum = ShrinkBitrateBudget.minimumBitrateKbps();
+			if (bitrate < minimum) {
+				throw new IllegalArgumentException(
+						"Calculated video bitrate " + bitrate + " kbps is below the configured minimum " + minimum
+								+ " kbps; keep the original M2TS/CLPI pair unchanged");
+			}
+		}
 		log.debug("Calculated bitrate for clip ID {}: {}", request.clipId(), bitrate);
 		M2tsInfo info = cache == null ? metadataReader.read(source) : cache.manifest().info();
 		if (info.getStreams() == null || info.getStreams().size() != inventory.tracks().size()) {

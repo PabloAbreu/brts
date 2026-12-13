@@ -33,11 +33,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.function.Function;
 
 import org.brts.common.model.StreamCodingType;
 import org.bytedeco.ffmpeg.avcodec.AVPacket;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
+import org.bytedeco.ffmpeg.avformat.AVInputFormat;
 import org.bytedeco.ffmpeg.avformat.AVStream;
 import org.bytedeco.ffmpeg.avutil.AVDictionary;
 
@@ -97,6 +100,9 @@ public class AudioUtils {
 
 	/** Sentinel returned when the probe fails completely. */
 	private static final AudioInfo PROBE_FAILED = new AudioInfo(-1.0, 0, 0, 0, 0);
+
+	static record ProbedAudio(AudioInfo info, boolean forcedTrueHd) {
+	}
 
 	/**
 	 * Validates a conversion that must neither expand channels nor re-encode an already matching AC-3 profile. Unknown
@@ -158,14 +164,53 @@ public class AudioUtils {
 	 * <p>
 	 * Uses FFmpeg's {@code avformat_open_input} / {@code avformat_find_stream_info} to inspect the first audio stream
 	 * in the file. All fields are filled with best-effort values; absent information is represented as {@code -1.0}
-	 * (duration) or {@code 0} (integer fields). This method never throws.
+	 * (duration) or {@code 0} (integer fields). If autodetection cannot determine channels or the TrueHD sample rate
+	 * for a {@code .thd} file, retries with the raw TrueHD demuxer. A TrueHD demuxer guess without usable channels and
+	 * sample rate is treated as a failed probe. This method never throws.
 	 *
 	 * @param audioPath path to the audio file (elementary stream or container)
 	 * @return probed audio info, or a sentinel with {@code durationSeconds=-1.0} and all-zero integer fields on failure
 	 */
 	public static AudioInfo probeAudioInfo(Path audioPath) {
+		return probeAudio(audioPath).info();
+	}
+
+	private static ProbedAudio probeAudio(Path audioPath) {
+		return probeAudio(audioPath, forceTrueHd -> probeAudioInfo(audioPath, forceTrueHd));
+	}
+
+	static ProbedAudio probeAudio(Path audioPath, Function<Boolean, AudioInfo> probe) {
+		AudioInfo info = probe.apply(false);
+		boolean usable = info.channels() > 0
+				&& (info.streamTypeByte() != StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte()
+						|| info.sampleRateHz() > 0);
+		if (usable || !isTrueHdElementaryStream(audioPath)) {
+			return new ProbedAudio(info, false);
+		}
+		log.debug("probeAudioInfo: retrying '{}' with the raw TrueHD demuxer", audioPath);
+		AudioInfo forced = probe.apply(true);
+		if (forced.streamTypeByte() != StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte() || forced.channels() <= 0
+				|| forced.sampleRateHz() <= 0) {
+			return new ProbedAudio(info, false);
+		}
+		return new ProbedAudio(forced, true);
+	}
+
+	private static boolean isTrueHdElementaryStream(Path path) {
+		return path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".thd");
+	}
+
+	private static AudioInfo probeAudioInfo(Path audioPath, boolean requireTrueHd) {
+		AVInputFormat inputFormat = null;
+		if (requireTrueHd) {
+			inputFormat = av_find_input_format("truehd");
+			if (inputFormat == null || inputFormat.isNull()) {
+				log.debug("probeAudioInfo: raw TrueHD demuxer unavailable for '{}'", audioPath);
+				return PROBE_FAILED;
+			}
+		}
 		AVFormatContext fmtCtx = new AVFormatContext(null);
-		int ret = avformat_open_input(fmtCtx, audioPath.toString(), null, null);
+		int ret = avformat_open_input(fmtCtx, audioPath.toString(), inputFormat, null);
 		if (ret < 0) {
 			log.debug("probeAudioInfo: avformat_open_input failed for '{}': {}", audioPath, ret);
 			return PROBE_FAILED;
@@ -193,6 +238,12 @@ public class AudioUtils {
 					int sampleRate = stream.codecpar().sample_rate();
 					long bitRate = stream.codecpar().bit_rate();
 					int bitrateKbps = bitRate > 0 ? (int) (bitRate / 1000) : 0;
+					// Selecting the raw demuxer can set codec_id even when no valid TrueHD header was found.
+					if ((requireTrueHd && codecId != AV_CODEC_ID_TRUEHD)
+							|| (codecId == AV_CODEC_ID_TRUEHD && (channels <= 0 || sampleRate <= 0))) {
+						log.debug("probeAudioInfo: TrueHD probe did not identify usable audio in '{}'", audioPath);
+						return PROBE_FAILED;
+					}
 
 					log.debug("probeAudioInfo: '{}' codecId={} -> streamType=0x{} ch={} sampleRate={} bitrateKbps={}",
 							audioPath, codecId, Integer.toHexString(streamTypeByte), channels, sampleRate, bitrateKbps);
@@ -202,6 +253,8 @@ public class AudioUtils {
 			}
 
 			// No audio stream found — try container-level duration as a fallback
+			if (requireTrueHd)
+				return PROBE_FAILED;
 			double duration = fmtCtx.duration() > 0 ? fmtCtx.duration() / 1_000_000.0 : -1.0;
 			log.debug("probeAudioInfo: no audio stream found in '{}', container duration={}s", audioPath, duration);
 			return new AudioInfo(duration, 0, 0, 0, 0);
@@ -211,27 +264,28 @@ public class AudioUtils {
 	}
 
 	/**
-	 * Converts a Dolby TrueHD elementary stream to a raw Dolby Digital AC-3 elementary stream at 640 kbps, 48 kHz, and
-	 * six channels. Sources with more than six channels are downmixed by FFmpeg; other channel layouts are mapped to
-	 * the six-channel output requested from the encoder.
+	 * Extracts the embedded AC-3 frames from a Blu-ray TrueHD/AC-3 elementary stream without decoding or re-encoding.
+	 * The core's original bitrate, sample rate, channel layout and encoded bytes are preserved.
 	 *
 	 * <p>
 	 * The destination must not already exist. The output is first written to a temporary file beside the destination
-	 * and published only after FFmpeg exits successfully and the resulting stream is verified.
+	 * and published only after the entire mixed stream has been parsed successfully.
 	 *
-	 * @param sourcePath      readable Dolby TrueHD elementary-stream file
+	 * @param sourcePath      readable Blu-ray TrueHD/AC-3 elementary-stream file
 	 * @param destinationPath destination for the raw {@code .ac3} elementary stream; must not exist
-	 * @throws IllegalArgumentException if the paths are unusable or the source is not readable Dolby TrueHD
-	 * @throws IllegalStateException    if FFmpeg is unavailable or produces an invalid output
-	 * @throws IOException              if process execution or file operations fail
+	 * @throws IllegalArgumentException if the paths are unusable
+	 * @throws IOException              if the stream is malformed, truncated or lacks an AC-3 core, or I/O fails
 	 */
 	public static void downgradeTrueHdToAc3(Path sourcePath, Path destinationPath) throws IOException {
 		validatePaths(sourcePath, destinationPath);
-		AudioInfo sourceInfo = probeAudioInfo(sourcePath);
-		illegalArg(sourceInfo.streamTypeByte() != StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte(),
-				"Source is not a readable Dolby TrueHD audio stream: '" + sourcePath + "'");
-
-		downgradeTrueHdToAc3(sourcePath, destinationPath, sourceInfo, ffmpeg(), AudioUtils::probeAudioInfo);
+		Path temporary = Files.createTempFile(destinationPath.toAbsolutePath().getParent(), ".truehd-to-ac3-", ".ac3");
+		try {
+			TrueHdAc3Extractor.extract(sourcePath, temporary);
+			Files.move(temporary, destinationPath);
+			log.debug("downgradeTrueHdToAc3: extracted '{}' to '{}'", sourcePath, destinationPath);
+		} finally {
+			Files.deleteIfExists(temporary);
+		}
 	}
 
 	private static String ffmpeg() {
@@ -348,20 +402,22 @@ public class AudioUtils {
 	public static void convertToAc3(Path sourcePath, Path destinationPath, Ac3ConversionMode mode) throws IOException {
 		validatePaths(sourcePath, destinationPath);
 		Objects.requireNonNull(mode, "mode");
-		AudioInfo sourceInfo = probeAudioInfo(sourcePath);
+		ProbedAudio probe = probeAudio(sourcePath);
+		AudioInfo sourceInfo = probe.info();
 		illegalArg(sourceInfo.channels() < 1, "Source is not a readable audio stream: '" + sourcePath + "'");
-		convertToAc3UsingProcessRunner(sourcePath, destinationPath, mode, ffmpeg(), ProcessUtils::run,
-				AudioUtils::probeAudioInfo);
+		convertToAc3UsingProcessRunner(sourcePath, destinationPath, mode, probe.forcedTrueHd(), ffmpeg(),
+				ProcessUtils::run, AudioUtils::probeAudioInfo);
 	}
 
 	static void convertToAc3UsingProcessRunner(Path sourcePath, Path destinationPath, Ac3ConversionMode mode,
-			String ffmpeg, ProcessUtils.ProcessRunner processRunner, AudioInfoProbe outputProbe) throws IOException {
+			boolean forceTrueHd, String ffmpeg, ProcessUtils.ProcessRunner processRunner, AudioInfoProbe outputProbe)
+			throws IOException {
 		validatePaths(sourcePath, destinationPath);
 
 		Path parent = destinationPath.toAbsolutePath().getParent();
 		Path temporary = Files.createTempFile(parent, ".audio-to-ac3-", ".ac3");
 		try {
-			List<String> command = buildAc3ConversionCommand(ffmpeg, sourcePath, temporary, mode);
+			List<String> command = buildAc3ConversionCommand(ffmpeg, sourcePath, temporary, mode, forceTrueHd);
 			processRunner.run(command, "ffmpeg", "converting audio to AC-3");
 			illegalState(!Files.isRegularFile(temporary) || Files.size(temporary) == 0,
 					"FFmpeg completed without producing a non-empty AC-3 stream for '" + sourcePath + "'");
@@ -378,59 +434,21 @@ public class AudioUtils {
 	}
 
 	static List<String> buildAc3ConversionCommand(String ffmpeg, Path sourcePath, Path destinationPath,
-			Ac3ConversionMode mode) {
+			Ac3ConversionMode mode, boolean forceTrueHd) {
 		List<String> command = new ArrayList<>();
 		command.add(ffmpeg);
-		command.addAll(List.of("-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", sourcePath.toString(),
-				"-map", "0:a:0", "-vn", "-ac", Integer.toString(mode.channels), "-ar",
-				Integer.toString(SAMPLE_RATE_48000_HZ), "-c:a", "ac3", "-b:a", mode.bitrateKbps + "k", "-f", "ac3",
-				destinationPath.toString()));
+		command.addAll(List.of("-nostdin", "-hide_banner", "-loglevel", "error", "-y"));
+		if (forceTrueHd)
+			command.addAll(List.of("-f", "truehd"));
+		command.addAll(List.of("-i", sourcePath.toString(), "-map", "0:a:0", "-vn", "-ac",
+				Integer.toString(mode.channels), "-ar", Integer.toString(SAMPLE_RATE_48000_HZ), "-c:a", "ac3", "-b:a",
+				mode.bitrateKbps + "k", "-f", "ac3", destinationPath.toString()));
 		return List.copyOf(command);
 	}
 
 	@FunctionalInterface
 	interface AudioInfoProbe {
 		AudioInfo probe(Path path);
-	}
-
-	static void downgradeTrueHdToAc3(Path sourcePath, Path destinationPath, AudioInfo sourceInfo, String ffmpeg,
-			AudioInfoProbe outputProbe) throws IOException {
-		downgradeTrueHdToAc3UsingProcessRunner(sourcePath, destinationPath, sourceInfo, ffmpeg, ProcessUtils::run,
-				outputProbe);
-	}
-
-	static void downgradeTrueHdToAc3UsingProcessRunner(Path sourcePath, Path destinationPath, AudioInfo sourceInfo,
-			String ffmpeg, ProcessUtils.ProcessRunner processRunner, AudioInfoProbe outputProbe) throws IOException {
-		validatePaths(sourcePath, destinationPath);
-		illegalArg(sourceInfo.streamTypeByte() != StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte(),
-				"Source is not a Dolby TrueHD audio stream: '" + sourcePath + "'");
-
-		Path parent = destinationPath.toAbsolutePath().getParent();
-		Path temporary = Files.createTempFile(parent, ".truehd-to-ac3-", ".ac3");
-		try {
-			List<String> command = buildTrueHdToAc3Command(ffmpeg, sourcePath, temporary);
-			processRunner.run(command, "ffmpeg", "converting TrueHD audio");
-			illegalState(!Files.isRegularFile(temporary) || Files.size(temporary) == 0,
-					"FFmpeg completed without producing a non-empty AC-3 stream for '" + sourcePath + "'");
-			AudioInfo outputInfo = outputProbe.probe(temporary);
-			illegalState(
-					outputInfo.streamTypeByte() != StreamCodingType.DOLBY_AC3.getCodingTypeByte()
-							|| outputInfo.channels() != 6 || outputInfo.sampleRateHz() != SAMPLE_RATE_48000_HZ,
-					"FFmpeg output is not a 48 kHz, six-channel AC-3 stream: '" + temporary + "'");
-			Files.move(temporary, destinationPath);
-			log.debug("downgradeTrueHdToAc3: converted '{}' to '{}'", sourcePath, destinationPath);
-		} finally {
-			Files.deleteIfExists(temporary);
-		}
-	}
-
-	static List<String> buildTrueHdToAc3Command(String ffmpeg, Path sourcePath, Path destinationPath) {
-		List<String> command = new ArrayList<>();
-		command.add(ffmpeg);
-		command.addAll(List.of("-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", sourcePath.toString(),
-				"-map", "0:a:0", "-vn", "-ac", "6", "-ar", Integer.toString(SAMPLE_RATE_48000_HZ), "-c:a", "ac3",
-				"-b:a", "640k", "-f", "ac3", destinationPath.toString()));
-		return List.copyOf(command);
 	}
 
 	private static void validatePaths(Path sourcePath, Path destinationPath) {

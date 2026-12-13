@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntSupplier;
 
 import org.brts.common.model.StreamCodingType;
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
@@ -38,6 +39,16 @@ import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 public final class M2tsShrinkPlanner {
 
 	public static final int SAFETY_RESERVE_PERCENT = 2;
+
+	private final IntSupplier minimumBitrate;
+
+	public M2tsShrinkPlanner() {
+		this(ShrinkBitrateBudget::minimumBitrateKbps);
+	}
+
+	M2tsShrinkPlanner(IntSupplier minimumBitrate) {
+		this.minimumBitrate = minimumBitrate;
+	}
 
 	public M2tsShrinkPlan plan(M2tsShrinkInventory inventory, String clipId, M2tsShrinkConfig config, long targetBytes,
 			Engine engine) {
@@ -99,11 +110,30 @@ public final class M2tsShrinkPlanner {
 				"Source packet counts precisely measure input PID bytes, not future remux overhead or encoder output");
 		if (conversions.containsValue(M2tsShrinkConfig.AudioDownconversion.DTS))
 			warnings.add("DTS core output is budgeted at 1,509 kbps as a conservative upper bound");
-		return new M2tsShrinkPlan("PLANNED",
+		var result = new M2tsShrinkPlan("PLANNED",
 				new M2tsShrinkPlan.M2tsShrinkInput(inventory.m2tsPath().toString(), inventory.clpiPath().toString(),
 						clipId, inventory.duration90k()),
 				targetBytes, reserve, inventory.sourceBytes(), removedBytes, afterRemoval, afterAudio, decision,
 				retainedAudio, retainedSubtitles, removed, conversions, conversionEstimates, engine, warnings);
+		if (decision == M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED) {
+			int minimum = minimumBitrate.getAsInt();
+			if (minimum < 1 || minimum > 40_000) {
+				throw new IllegalArgumentException(
+						"Minimum video bitrate must be between 1 and 40000 kbps: " + minimum);
+			}
+			Set<Integer> retained = new HashSet<>(retainedAudio);
+			retained.addAll(retainedSubtitles);
+			int bitrate = ShrinkBitrateBudget.availableBitrateKbps(inventory, result, retained);
+			if (bitrate < minimum) {
+				warnings.add("Calculated video bitrate " + bitrate + " kbps is below the configured minimum " + minimum
+						+ " kbps; keep the original M2TS/CLPI pair unchanged; the target may not be met");
+				return new M2tsShrinkPlan(result.status(), result.input(), targetBytes, reserve,
+						inventory.sourceBytes(), removedBytes, afterRemoval, afterAudio,
+						M2tsShrinkPlan.Decision.VIDEO_BITRATE_BELOW_MINIMUM, retainedAudio, retainedSubtitles, removed,
+						conversions, conversionEstimates, engine, warnings);
+			}
+		}
+		return result;
 	}
 
 	private static long estimateTransportBytes(int bitrateKbps, long duration90k) {

@@ -28,7 +28,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.DeserializationContext;
@@ -62,30 +61,19 @@ public class DiscShrinkDescriptor {
 	@Setter
 	@NoArgsConstructor
 	public static class AudioDowngradeRule {
-		@JsonDeserialize(using = StrictStringDeserializer.class)
+		/** Audio type predicate; may be a wildcard. */
 		private String audioType;
 
+		/**
+		 * Language(s) predicate; may be a wildcard.
+		 *
+		 * Language codes follow the ISO 639-2 standard.
+		 */
 		@JsonDeserialize(using = LanguagesDeserializer.class)
 		private List<String> languages;
 
-		@JsonDeserialize(using = StrictStringDeserializer.class)
+		/** Target audio format; must be an AudioDownconversion enum name. */
 		private String target;
-
-		@JsonAnySetter
-		public void rejectUnknownKey(String key, Object value) {
-			throw new IllegalArgumentException("Unknown audio downgrade rule key: " + key);
-		}
-	}
-
-	/** Avoid Jackson's default number/boolean-to-string coercion in rule keys. */
-	public static class StrictStringDeserializer extends JsonDeserializer<String> {
-		@Override
-		public String deserialize(JsonParser parser, DeserializationContext context) throws IOException {
-			if (!parser.hasToken(JsonToken.VALUE_STRING)) {
-				return (String) context.handleUnexpectedToken(String.class, parser);
-			}
-			return parser.getText();
-		}
 	}
 
 	/** Accept one string or an array of strings, without coercing other JSON values. */

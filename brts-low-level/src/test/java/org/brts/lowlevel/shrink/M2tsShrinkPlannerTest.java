@@ -29,11 +29,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.model.StreamCodingType;
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class M2tsShrinkPlannerTest {
 
@@ -146,7 +150,7 @@ class M2tsShrinkPlannerTest {
 		M2tsShrinkConfig config = new M2tsShrinkConfig();
 		config.setAudioPids(List.of());
 
-		var plan = planner.plan(inventory, "00002", config, 50_000, Engine.FFMPEG);
+		var plan = new M2tsShrinkPlanner(() -> 1).plan(inventory, "00002", config, 50_000, Engine.FFMPEG);
 
 		assertThat(plan.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED);
 		assertThat(plan.exactDroppedTransportBytes()).isEqualTo(20L * 192);
@@ -192,6 +196,128 @@ class M2tsShrinkPlannerTest {
 		config.setAudioPids(List.of(0x1100, 0x1100));
 		assertThatThrownBy(() -> planner.plan(inventory, "00001", config, 1_000, Engine.FFMPEG))
 				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("duplicate PID");
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "135735, 999, VIDEO_BITRATE_BELOW_MINIMUM", "135871, 1000, VIDEO_CONVERSION_REQUIRED",
+			"136008, 1001, VIDEO_CONVERSION_REQUIRED" })
+	void videoFloorIsInclusive(long target, int bitrate, M2tsShrinkPlan.Decision decision) {
+		var inventory = oneSecondInventory(track(0x1011, StreamCodingType.H264_AVC, 1000));
+		var plan = new M2tsShrinkPlanner(() -> 1000).plan(inventory, "00001", new M2tsShrinkConfig(), target,
+				Engine.FFMPEG);
+
+		assertThat(ShrinkBitrateBudget.availableBitrateKbps(inventory, plan, Set.of(0x1011))).isEqualTo(bitrate);
+		assertThat(plan.decision()).isEqualTo(decision);
+		if (bitrate < 1000) {
+			assertThat(plan.warnings()).anySatisfy(warning -> assertThat(warning).contains("999 kbps", "1000 kbps",
+					"original", "target may not be met"));
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "998, VIDEO_CONVERSION_REQUIRED", "999, VIDEO_CONVERSION_REQUIRED",
+			"1000, VIDEO_BITRATE_BELOW_MINIMUM", "2000, VIDEO_BITRATE_BELOW_MINIMUM" })
+	void configurableThresholdChangesDecision(int minimum, M2tsShrinkPlan.Decision decision) {
+		var inventory = oneSecondInventory(track(0x1011, StreamCodingType.H264_AVC, 1000));
+		var plan = new M2tsShrinkPlanner(() -> minimum).plan(inventory, "00001", new M2tsShrinkConfig(), 135735,
+				Engine.FFMPEG);
+		assertThat(plan.decision()).isEqualTo(decision);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { -1, 0, 40001 })
+	void invalidConfiguredThresholdIsRejectedForVideo(int minimum) {
+		var inventory = oneSecondInventory(track(0x1011, StreamCodingType.H264_AVC, 1000));
+		assertThatThrownBy(() -> new M2tsShrinkPlanner(() -> minimum).plan(inventory, "00001", new M2tsShrinkConfig(),
+				135871, Engine.FFMPEG)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("between 1 and 40000");
+	}
+
+	@Test
+	void zeroOrNegativeVideoCapacityIsAnExplicitSkip() {
+		var inventory = oneSecondInventory(track(0x1011, StreamCodingType.H264_AVC, 1000),
+				track(0x1100, StreamCodingType.DOLBY_AC3, 100));
+		for (long target : List.of(1L, 20_000L)) {
+			var plan = new M2tsShrinkPlanner(() -> 1000).plan(inventory, "00001", new M2tsShrinkConfig(), target,
+					Engine.FFMPEG);
+			assertThat(plan.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_BITRATE_BELOW_MINIMUM);
+			assertThat(plan.retainedAudioPids()).containsExactly(0x1100);
+			assertThat(plan.warnings()).anySatisfy(warning -> assertThat(warning).contains("0 kbps", "1000 kbps"));
+			assertThat(ShrinkBitrateBudget.availableBitrateKbps(inventory, plan, Set.of(0x1100))).isZero();
+			assertThatThrownBy(() -> ShrinkBitrateBudget.calculate(inventory, plan, Set.of(0x1100)))
+					.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Target cannot");
+		}
+	}
+
+	@Test
+	void retainedAndConvertedAudioAffectVideoDecision() {
+		var inventory = oneSecondInventory(track(0x1011, StreamCodingType.H264_AVC, 1000),
+				track(0x1100, StreamCodingType.DTS_HD, 600, 6, 48_000, 2500));
+		var retained = new M2tsShrinkConfig();
+		var removed = new M2tsShrinkConfig();
+		removed.setAudioPids(List.of());
+		var converted = new M2tsShrinkConfig();
+		converted.setAudioDownconversions(Map.of(0x1100, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		var subject = new M2tsShrinkPlanner(() -> 1000);
+		var retainedPlan = subject.plan(inventory, "00001", retained, 250_000, Engine.FFMPEG);
+		var removedPlan = subject.plan(inventory, "00001", removed, 250_000, Engine.FFMPEG);
+		var convertedPlan = subject.plan(inventory, "00001", converted, 250_000, Engine.FFMPEG);
+		assertThat(retainedPlan.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_BITRATE_BELOW_MINIMUM);
+		assertThat(removedPlan.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED);
+		assertThat(convertedPlan.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED);
+		assertThat(convertedPlan.audioConversionEstimates().get(0x1100).estimatedTransportBytes())
+				.isLessThan(600 * 192L);
+		assertThat(ShrinkBitrateBudget.availableBitrateKbps(inventory, retainedPlan, Set.of(0x1100))).isLessThan(1000);
+		assertThat(ShrinkBitrateBudget.availableBitrateKbps(inventory, convertedPlan, Set.of(0x1100)))
+				.isGreaterThanOrEqualTo(1000);
+	}
+
+	@Test
+	void audioOnlyAndPidRemovalDoNotConsultVideoThreshold() {
+		var inventory = oneSecondInventory(track(0x1011, StreamCodingType.H264_AVC, 1000),
+				track(0x1100, StreamCodingType.DTS_HD, 600, 6, 48_000, 2500));
+		var subject = new M2tsShrinkPlanner(() -> {
+			throw new AssertionError("Video threshold was consulted");
+		});
+		var removal = new M2tsShrinkConfig();
+		removal.setAudioPids(List.of());
+		assertThat(subject.plan(inventory, "00001", removal, 2_000_000, Engine.FFMPEG).decision())
+				.isEqualTo(M2tsShrinkPlan.Decision.AUDIO_PID_REMOVAL_FITS_ESTIMATE);
+		var conversion = new M2tsShrinkConfig();
+		conversion.setAudioDownconversions(Map.of(0x1100, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		assertThat(subject.plan(inventory, "00001", conversion, 2_000_000, Engine.FFMPEG).decision())
+				.isEqualTo(M2tsShrinkPlan.Decision.AUDIO_CONVERSION_FITS_ESTIMATE);
+	}
+
+	@Test
+	void malformedVideoBudgetStillFailsInsteadOfSkipping() {
+		var negativePackets = inventory(1_000_000, track(0x1011, StreamCodingType.H264_AVC, -1));
+		assertThatThrownBy(() -> new M2tsShrinkPlanner(() -> 1000).plan(negativePackets, "00001",
+				new M2tsShrinkConfig(), 135871, Engine.FFMPEG)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("packet count");
+		var invalidDuration = new M2tsShrinkInventory(Path.of("source.m2ts"), Path.of("source.clpi"), 1_000_000, 0,
+				List.of(track(0x1011, StreamCodingType.H264_AVC, 1000)));
+		assertThatThrownBy(() -> new M2tsShrinkPlanner(() -> 1000).plan(invalidDuration, "00001",
+				new M2tsShrinkConfig(), 135871, Engine.FFMPEG)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("duration");
+		assertThatThrownBy(() -> new M2tsShrinkPlanner(() -> 1000).plan(invalidDuration, "00001",
+				new M2tsShrinkConfig(), 0, Engine.FFMPEG)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("targetBytes");
+	}
+
+	@Test
+	void maximumConfiguredFloorAllowsTheCappedVideoRate() {
+		var inventory = new M2tsShrinkInventory(Path.of("source.m2ts"), Path.of("source.clpi"), Long.MAX_VALUE, 1,
+				List.of(track(0x1011, StreamCodingType.H264_AVC, 1)));
+		var plan = new M2tsShrinkPlanner(() -> 40_000).plan(inventory, "00001", new M2tsShrinkConfig(),
+				Long.MAX_VALUE / 2, Engine.FFMPEG);
+		assertThat(plan.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED);
+		assertThat(ShrinkBitrateBudget.availableBitrateKbps(inventory, plan, Set.of(0x1011))).isEqualTo(40_000);
+	}
+
+	private static M2tsShrinkInventory oneSecondInventory(M2tsShrinkInventory.Track... tracks) {
+		return new M2tsShrinkInventory(Path.of("source.m2ts"), Path.of("source.clpi"), 1_000_000, 90_000,
+				List.of(tracks));
 	}
 
 	private static M2tsShrinkInventory inventory(long bytes, M2tsShrinkInventory.Track... tracks) {
