@@ -46,6 +46,7 @@ import org.brts.common.m2ts.model.M2tsTimingManifest.SegmentTiming;
 import org.brts.common.m2ts.model.M2tsTimingManifest.StreamTiming;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.model.Timestamp;
+import org.brts.common.utils.AudioUtils.AudioInfo;
 import org.brts.lowlevel.clpi.ClpiRegenOptions;
 import org.brts.lowlevel.model.clpi.ClipInfo;
 import org.brts.lowlevel.model.clpi.ClipStream;
@@ -62,6 +63,39 @@ import ch.qos.logback.core.read.ListAppender;
 class PreservingM2tsClipWriterTest {
 	@TempDir
 	Path temp;
+
+	@Test
+	void transformedTrueHdCoreUsesActualMetadataAndEncodesRemainStrict() throws Exception {
+		Path audio = Files.writeString(temp.resolve("audio.ac3"), "audio");
+		Path metadata = temp.resolve("audio.json");
+		var entry = new M2tsDescriptor.StreamEntry();
+		entry.setPid(0x1100);
+		entry.setFile(audio.toString());
+		entry.setAudioMetadataFile(metadata.toString());
+		entry.setSourceStreamTypeByte(0x83);
+		entry.setStreamTypeByte(0x81);
+		entry.setAudioConversionMode("AC3_640_KBPS_5_1");
+		var descriptor = new M2tsDescriptor();
+		descriptor.setStreams(List.of(entry));
+		for (int channels : List.of(1, 2, 6)) {
+			JsonMapperFactory.get().writeValue(metadata.toFile(), new AudioInfo(10, 0x81, channels, 48_000, 448));
+			PreservingM2tsClipWriter.resolveAudioTransformationMetadata(descriptor);
+			assertThat(entry.getChannels()).isEqualTo(channels);
+			assertThat(entry.getBitrateKbps()).isEqualTo(448);
+			assertThat(entry.getSampleRateHz()).isEqualTo(48_000);
+		}
+		entry.setSourceStreamTypeByte(0x86);
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.resolveAudioTransformationMetadata(descriptor))
+				.isInstanceOf(IOException.class).hasMessageContaining("requested profile");
+		entry.setSourceStreamTypeByte(0x83);
+		for (AudioInfo invalid : List.of(new AudioInfo(10, 0x82, 2, 48_000, 448),
+				new AudioInfo(10, 0x81, 2, 44_100, 448), new AudioInfo(10, 0x81, 0, 48_000, 448),
+				new AudioInfo(10, 0x81, 2, 48_000, 0))) {
+			JsonMapperFactory.get().writeValue(metadata.toFile(), invalid);
+			assertThatThrownBy(() -> PreservingM2tsClipWriter.resolveAudioTransformationMetadata(descriptor))
+					.isInstanceOf(IOException.class);
+		}
+	}
 
 	@Test
 	void acceptsSingleAvcOrHevcSourceVideo() throws Exception {

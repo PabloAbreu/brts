@@ -133,8 +133,8 @@ class AudioDowngradeRuleResolverTest {
 		var high = resolver(descriptor(rules("{\"target\":\"" + AC3_640 + "\"}")));
 		assertThat(high.resolve("00001", audio(0x1100, DOLBY_AC3, "eng", 8, 1000))).isNull();
 		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 5, 1000))).isEqualTo(AC3_640_KBPS_5_1);
-		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 4, 1000))).isNull();
-		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", null, 1000))).isNull();
+		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 4, 1000))).isEqualTo(AC3_640_KBPS_5_1);
+		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", null, 1000))).isEqualTo(AC3_640_KBPS_5_1);
 		assertThat(high.resolve("00001", audio(0x1100, DTS_HD, "eng", 5, 1000))).isNull();
 		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 6, null))).isEqualTo(AC3_640_KBPS_5_1);
 		var impossible = resolver(descriptor(rules("{\"audioType\":\"TrueHD\",\"target\":\"DTS\"}")));

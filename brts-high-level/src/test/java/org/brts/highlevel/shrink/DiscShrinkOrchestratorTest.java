@@ -270,7 +270,7 @@ class DiscShrinkOrchestratorTest {
 			var expected = mode.equals("DTS") ? new MplsShrinkFilter.AudioAttributes((byte) 0x82, 6, 4)
 					: new MplsShrinkFilter.AudioAttributes((byte) 0x81, layout, 1);
 			mpls.verify(() -> MplsShrinkFilter.preflightAudioUpdates(any(), any(), eq(false),
-					eq(Map.of("00001", Map.of(0x1100, expected)))), org.mockito.Mockito.atLeast(2));
+					eq(Map.of("00001", Map.of(0x1100, expected))), any()), org.mockito.Mockito.atLeast(2));
 			verify(planners.constructed().getFirst()).plan(eq(counts), eq("00001"),
 					org.mockito.ArgumentMatchers.argThat(config -> config.getAudioDownconversions()
 							.equals(Map.of(0x1100, M2tsShrinkConfig.AudioDownconversion.valueOf(mode)))),
@@ -286,6 +286,51 @@ class DiscShrinkOrchestratorTest {
 			assertThat(audio.getCodingType()).isEqualTo(resultType);
 			assertThat(audio.getAudioChannelLayout()).isEqualTo(layout);
 			assertThat(audio.getSampleRate()).isEqualTo(sample);
+		}
+		assertThat(Files.readAllBytes(output.resolve("BDMV/BACKUP/CLIPINF/00001.clpi")))
+				.isEqualTo(Files.readAllBytes(output.resolve("BDMV/CLIPINF/00001.clpi")));
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 3, 6 })
+	void publishesActualTrueHdCoreLayout(int layout, @TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		writeAudioClpi(source.resolve("BDMV/CLIPINF/00001.clpi"), StreamCodingType.DOLBY_TRUEHD, 6, 1);
+		writeAudioPlaylist(source.resolve("BDMV/PLAYLIST/00010.mpls"), StreamCodingType.DOLBY_TRUEHD, 6, 1);
+		for (String relative : List.of("CLIPINF/00001.clpi", "PLAYLIST/00010.mpls")) {
+			Path backup = source.resolve("BDMV/BACKUP").resolve(relative);
+			Files.createDirectories(backup.getParent());
+			Files.copy(source.resolve("BDMV").resolve(relative), backup);
+		}
+		var counts = audioMetadata(source, "00001", StreamCodingType.DOLBY_TRUEHD).inventory();
+		var prepared = mock(M2tsShrinkCache.Prepared.class, RETURNS_DEEP_STUBS);
+		var clipPlan = mock(M2tsShrinkPlan.class);
+		when(clipPlan.decision()).thenReturn(M2tsShrinkPlan.Decision.AUDIO_CONVERSION_FITS_ESTIMATE);
+		try (var resolvers = mockConstruction(M2tsShrinkInputResolver.class, (mock, context) -> {
+			when(mock.resolve(source, "00001")).thenReturn(counts);
+		}); var caches = mockConstruction(M2tsShrinkCache.class, (mock, context) -> {
+			when(mock.prepare(eq(source), eq("00001"), any(), eq(output), any())).thenReturn(prepared);
+		}); var planners = mockConstruction(M2tsShrinkPlanner.class, (mock, context) -> {
+			when(mock.plan(eq(counts), eq("00001"), any(), anyLong(), eq(Engine.FFMPEG))).thenReturn(clipPlan);
+		}); var converters = mockConstruction(BatchWholeM2tsConverter.class, (mock, context) -> {
+			doAnswer(invocation -> {
+				Files.writeString(output.resolve("BDMV/STREAM/00001.m2ts"), "converted");
+				writeAudioClpi(output.resolve("BDMV/CLIPINF/00001.clpi"), StreamCodingType.DOLBY_AC3, layout, 1);
+				return null;
+			}).when(mock).convert(any());
+		})) {
+			var result = new DiscShrinkOrchestrator(path -> {
+			}, (root, id) -> audioMetadata(root, id, StreamCodingType.DOLBY_TRUEHD)).shrink(source, output,
+					audioRule("AC3_640_KBPS_5_1"), 100_000, Engine.FFMPEG);
+			assertThat(result.withinLimit()).isTrue();
+			assertThat(converters.constructed()).hasSize(1);
+		}
+		for (String relative : List.of("BDMV/PLAYLIST/00010.mpls", "BDMV/BACKUP/PLAYLIST/00010.mpls")) {
+			var stream = new MoviePlaylistParser().parse(output.resolve(relative)).getPlayItems().getFirst()
+					.getStreams().getFirst();
+			assertThat(stream.getCodingType()).isEqualTo(StreamCodingType.DOLBY_AC3);
+			assertThat(stream.getAudioChannelLayout()).isEqualTo(layout);
 		}
 		assertThat(Files.readAllBytes(output.resolve("BDMV/BACKUP/CLIPINF/00001.clpi")))
 				.isEqualTo(Files.readAllBytes(output.resolve("BDMV/CLIPINF/00001.clpi")));
@@ -472,12 +517,12 @@ class DiscShrinkOrchestratorTest {
 			}, (root, id) -> audioMetadata(root, id)).shrink(source, output, audioRule("DTS"), 100_000, Engine.FFMPEG);
 			var attributes = new MplsShrinkFilter.AudioAttributes((byte) 0x82, 6, 4);
 			var one = Map.of(0x1100, attributes);
-			mpls.verify(() -> MplsShrinkFilter.preflightAudioUpdates(any(), any(), eq(false), eq(Map.of("00001", one))),
-					org.mockito.Mockito.atLeastOnce());
-			mpls.verify(() -> MplsShrinkFilter.preflightAudioUpdates(any(), any(), eq(false), eq(Map.of("00002", one))),
-					org.mockito.Mockito.atLeastOnce());
+			mpls.verify(() -> MplsShrinkFilter.preflightAudioUpdates(any(), any(), eq(false), eq(Map.of("00001", one)),
+					any()), org.mockito.Mockito.atLeastOnce());
+			mpls.verify(() -> MplsShrinkFilter.preflightAudioUpdates(any(), any(), eq(false), eq(Map.of("00002", one)),
+					any()), org.mockito.Mockito.atLeastOnce());
 			mpls.verify(() -> MplsShrinkFilter.preflightAudioUpdates(any(), any(), eq(false),
-					eq(Map.of("00001", one, "00002", one))), org.mockito.Mockito.atLeastOnce());
+					eq(Map.of("00001", one, "00002", one)), any()), org.mockito.Mockito.atLeastOnce());
 			assertThat(result.diagnostics()).anyMatch(s -> s.contains("00002.m2ts reduction failed"));
 		}
 		assertThat(Files.readAllBytes(output.resolve("BDMV/STREAM/00002.m2ts")))
@@ -1110,10 +1155,15 @@ class DiscShrinkOrchestratorTest {
 	}
 
 	private static M2tsShrinkInputResolver.Metadata audioMetadata(Path root, String id) throws IOException {
+		return audioMetadata(root, id, StreamCodingType.DTS_HD_MASTER_AUDIO);
+	}
+
+	private static M2tsShrinkInputResolver.Metadata audioMetadata(Path root, String id, StreamCodingType type)
+			throws IOException {
 		var base = metadata(root, id, 900_000, ClipInfo.APPLICATION_TYPE_MOVIE, false);
 		var tracks = List.of(new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H264_AVC, null, null, 0),
-				new M2tsShrinkInventory.Track(0x1100, StreamCodingType.DTS_HD_MASTER_AUDIO, "eng", 2000, 0, 6, 48000));
-		base.info().getStreams().get(1).setCodingType(StreamCodingType.DTS_HD_MASTER_AUDIO);
+				new M2tsShrinkInventory.Track(0x1100, type, "eng", 2000, 0, 6, 48000));
+		base.info().getStreams().get(1).setCodingType(type);
 		return new M2tsShrinkInputResolver.Metadata(
 				new M2tsShrinkInventory(base.inventory().m2tsPath(), base.inventory().clpiPath(),
 						base.inventory().sourceBytes(), base.inventory().duration90k(), tracks),

@@ -96,7 +96,9 @@ Supported input is one primary AVC/HEVC video (PID `0x1011`), retained AC3/E-AC3
 DTS (including DTS-HD HRA, DTS-HD MA and DTS Express) audio, and PGS subtitles. Retained audio is
 copied unchanged unless its PID has an explicit `audioDownconversions` mode in the shrink config:
 AC-3 640 kbps 5.1, AC-3 192 kbps stereo, or DTS-HD core extraction. Audio output estimates are
-applied before video bitrate allocation. If audio/removal alone is estimated to fit, video is
+applied before video bitrate allocation. For TrueHD, the AC-3 640 mode extracts the embedded AC-3
+core without re-encoding, preserving its actual bitrate and channels; planning conservatively
+estimates 640 kbps. Other sources are encoded to the named profile. If audio/removal alone is estimated to fit, video is
 passed through unchanged; otherwise video is encoded using the remaining budget. Interactive/
 unknown streams, secondary video and unsupported retained codecs are rejected. No frame rate,
 geometry or playback-speed change is requested. PGS is extracted as timed SUP data while retaining
@@ -160,7 +162,7 @@ source/target combination are allowed. Structurally shadowed rules are rejected 
 earlier rule's target would be incompatible. Unsupported or unsafe clips remain unchanged.
 
 For example, [the disc-shrink config](../examples/disc-shrink-config.json) extracts DTS cores
-from English DTS-HD, converts eligible English TrueHD to AC-3 640 kbps 5.1, and converts eligible
+from English DTS-HD, extracts the original AC-3 core from eligible English TrueHD, and converts eligible
 Spanish audio of any type to AC-3 192 kbps stereo; French audio is retained without conversion.
 See the [disc-shrink descriptor](descriptors.md#disc-shrink-descriptor) for the exact JSON shape,
 wildcards, ordering, validation and compatibility requirements.

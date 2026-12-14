@@ -28,8 +28,10 @@ Missing/null `audioPids` and `subtitlePids` retain all tracks in that category; 
 retain none. `audioDowngrades`, `minimumAudioBitrateKbps` and `fixedAudioBitrateKbps` remain
 are replaced by `audioDownconversions`, a map from retained audio PID to an explicit mode:
 `AC3_640_KBPS_5_1`, `AC3_192_KBPS_STEREO`, or `DTS` (DTS-HD core extraction). Unlisted retained
-audio PIDs are copied unchanged. AC-3 modes use the audio-converter's fixed profiles; `DTS` is
-valid only for DTS-HD HRA/MA sources. Source channel/no-op checks are made by probing the extracted
+audio PIDs are copied unchanged. AC-3 modes use the audio-converter's fixed profiles, except that
+`AC3_640_KBPS_5_1` extracts the embedded AC-3 core from TrueHD without re-encoding and preserves
+its bitrate and channels. The core must be usable AC-3 at 48 kHz; planning reserves 640 kbps.
+`DTS` is valid only for DTS-HD HRA/MA sources. Source channel/no-op checks are made by probing the extracted
 audio elementary stream at execution, not inferred from potentially incomplete PMT metadata. Old
 downgrade/hint fields are no longer supported.
 
@@ -178,7 +180,7 @@ per-playlist language overrides, and global audio downgrade rules. For example,
 ```
 
 It retains English, French and Spanish audio plus tracks with unknown language. Eligible English
-DTS-HD is reduced to DTS core; eligible English TrueHD becomes AC-3 640 kbps 5.1; eligible Spanish
+DTS-HD is reduced to DTS core; eligible English TrueHD yields its original AC-3 core; eligible Spanish
 audio of any type becomes AC-3 192 kbps stereo. French and unknown-language audio match no rule and
 are not converted. Subtitle filtering is not specified, so all subtitles are retained. The rules
 can be reused even when a disc contains none of the specified languages or source types.
@@ -215,13 +217,14 @@ Compatibility is deliberately conservative, using available inventory metadata w
 probing during rule selection:
 
 - `DTS` applies only to DTS-HD HRA/MA and extracts the DTS core.
-- Both AC-3 modes require a known source channel count at least as large as the target: six for
+- AC-3 encodes require a known source channel count at least as large as the target: six for
   `AC3_640_KBPS_5_1`, two for `AC3_192_KBPS_STEREO`. Unknown or insufficient counts skip the rule.
+  TrueHD with `AC3_640_KBPS_5_1` extracts its core instead, regardless of source channel count.
 - AC-3 640 never applies to AC-3 input. AC-3 192 applies to AC-3 input only when the source bitrate
   is known and greater than 192 kbps; an unknown or lower/equal bitrate skips the rule.
 
 Blu-ray inventory metadata often does not provide an exact channel count for TrueHD or DTS-HD,
-so these AC-3 conversions may be skipped even when the elementary stream has enough channels.
+so AC-3 encodes may be skipped even when the elementary stream has enough channels.
 No additional audio probing is performed to fill in missing values.
 
 Later rules are rejected as structurally shadowed if one earlier rule's type predicate **and**
@@ -236,7 +239,8 @@ Unsupported or unsafe clips, including those for which playlist metadata cannot 
 are kept unchanged rather than partially converted. Lower-level runtime validation remains
 authoritative; failed clip conversions restore the original M2TS/CLPI pair. Successful conversions
 update playlist audio metadata from actual output CLPI; metadata publication failures trigger
-rollback. The final whole-output size limit still applies.
+rollback. Extracted-core layouts are unknown during preflight; actual multi-angle compatibility is
+checked before playlist publication. The final whole-output size limit still applies.
 
 ### CLPI regeneration and UHD metadata
 

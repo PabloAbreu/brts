@@ -500,7 +500,7 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 		}
 	}
 
-	private static void resolveAudioTransformationMetadata(M2tsDescriptor descriptor) throws IOException {
+	static void resolveAudioTransformationMetadata(M2tsDescriptor descriptor) throws IOException {
 		for (var stream : descriptor.getStreams()) {
 			if (stream.getSourceStreamTypeByte() == null)
 				continue;
@@ -522,7 +522,12 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 					&& info.streamTypeByte() == stream.getStreamTypeByte() && info.channels() > 0
 					&& info.sampleRateHz() > 0,
 					"Converted audio metadata does not match descriptor output PID " + stream.getPid());
-			if (mode.getChannels() != null)
+			boolean trueHdCore = stream.getSourceStreamTypeByte() == StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte()
+					&& mode == AudioDownconversion.AC3_640_KBPS_5_1;
+			if (trueHdCore)
+				require(info.sampleRateHz() == 48_000 && info.bitrateKbps() > 0,
+						"Extracted AC-3 core has invalid sample rate or bitrate for PID " + stream.getPid());
+			else if (mode.getChannels() != null)
 				require(info.channels() == mode.getChannels() && info.sampleRateHz() == 48_000
 						&& info.bitrateKbps() == mode.getBitrateKbps(),
 						"Converted AC-3 output does not match the requested profile for PID " + stream.getPid());

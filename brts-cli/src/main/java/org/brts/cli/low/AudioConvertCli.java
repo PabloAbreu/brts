@@ -68,7 +68,7 @@ public class AudioConvertCli {
 		File output;
 
 		/** AC-3 profiles use 48 kHz; DTS extracts a core only from DTS-HD HRA/MA. */
-		@Option(name = "--mode", required = true, metaVar = "MODE", usage = "AC3_640_KBPS_5_1, AC3_192_KBPS_STEREO (48 kHz), or DTS (DTS-HD core extraction only)")
+		@Option(name = "--mode", required = true, metaVar = "MODE", usage = "AC3_640_KBPS_5_1 (extracts the original AC-3 core from TrueHD), AC3_192_KBPS_STEREO (48 kHz), or DTS (DTS-HD core extraction only)")
 		ConversionMode mode;
 
 		@Option(name = "--metadata-output", usage = "Write probed output audio metadata JSON to this new file")
@@ -129,10 +129,13 @@ public class AudioConvertCli {
 			Path input = opts.input.toPath();
 			Path output = opts.output.toPath();
 			AudioInfo sourceInfo = probe.apply(input);
+			boolean trueHdCore = sourceInfo != null
+					&& sourceInfo.streamTypeByte() == StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte()
+					&& opts.mode == ConversionMode.AC3_640_KBPS_5_1;
 			try {
 				if (opts.mode == ConversionMode.DTS) {
 					AudioUtils.validateDtsCoreExtraction(sourceInfo);
-				} else {
+				} else if (!trueHdCore) {
 					AudioUtils.validateAc3Conversion(sourceInfo, opts.mode.ac3Mode());
 				}
 			} catch (IllegalArgumentException e) {
@@ -148,7 +151,7 @@ public class AudioConvertCli {
 				if (Files.isRegularFile(output) && Files.isRegularFile(metadataPath)) {
 					AudioInfo outputInfo = probe.apply(output);
 					AudioInfo recordedInfo = JsonMapperFactory.get().readValue(metadataPath.toFile(), AudioInfo.class);
-					if (sameAudioInfo(outputInfo, recordedInfo) && matchesMode(outputInfo, opts.mode)) {
+					if (sameAudioInfo(outputInfo, recordedInfo) && matchesMode(outputInfo, opts.mode, trueHdCore)) {
 						System.out.println("Audio conversion already complete → " + output + " (" + opts.mode + ")");
 						return;
 					}
@@ -158,8 +161,7 @@ public class AudioConvertCli {
 			}
 			if (opts.mode == ConversionMode.DTS) {
 				dtsConversion.convert(input, output);
-			} else if (sourceInfo.streamTypeByte() == StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte()
-					&& opts.mode == ConversionMode.AC3_640_KBPS_5_1) {
+			} else if (trueHdCore) {
 				trueHdConversion.convert(input, output);
 			} else {
 				conversion.convert(input, output, opts.mode);
@@ -169,7 +171,7 @@ public class AudioConvertCli {
 					throw new IOException(
 							"Audio metadata parent directory does not exist: " + metadataPath.getParent());
 				AudioInfo outputInfo = probe.apply(output);
-				if (outputInfo == null || !matchesMode(outputInfo, opts.mode))
+				if (outputInfo == null || !matchesMode(outputInfo, opts.mode, trueHdCore))
 					throw new IOException("Converted audio output does not match " + opts.mode + ": " + outputInfo);
 				Path temporaryMetadata = Files.createTempFile(metadataPath.getParent(), ".audio-metadata-", ".json");
 				try {
@@ -192,7 +194,11 @@ public class AudioConvertCli {
 					&& Math.abs(actual.durationSeconds() - recorded.durationSeconds()) <= 0.001;
 		}
 
-		private static boolean matchesMode(AudioInfo info, ConversionMode mode) {
+		private static boolean matchesMode(AudioInfo info, ConversionMode mode, boolean trueHdCore) {
+			if (trueHdCore) {
+				return info.streamTypeByte() == StreamCodingType.DOLBY_AC3.getCodingTypeByte() && info.channels() > 0
+						&& info.sampleRateHz() == 48_000 && info.bitrateKbps() > 0;
+			}
 			return switch (mode) {
 			case AC3_640_KBPS_5_1 -> info.streamTypeByte() == 0x81 && info.channels() == 6
 					&& info.sampleRateHz() == 48_000 && info.bitrateKbps() == 640;

@@ -139,6 +139,22 @@ class MplsShrinkFilterAudioTest {
 	}
 
 	@Test
+	void dynamicCoreLayoutIsDeferredButActualAnglesMustMatch() throws Exception {
+		byte[] source = fixture(true, false, 3, 5, audio(1, 0x1100, 0x81, 0x31));
+		AudioAttributes estimate = new AudioAttributes((byte) 0x81, 6, 1);
+		Map<String, Map<Integer, AudioAttributes>> updates = Map.of("00001", Map.of(0x1100, estimate));
+		Map<String, Set<Integer>> dynamic = Map.of("00001", Set.of(0x1100));
+		assertThrows(IllegalArgumentException.class,
+				() -> MplsShrinkFilter.preflightAudioUpdates(source, Map.of(), false, updates));
+		assertDoesNotThrow(() -> MplsShrinkFilter.preflightAudioUpdates(source, Map.of(), false, updates, dynamic));
+		assertUnsafe(source, updates, "differing multi-angle");
+		assertDoesNotThrow(() -> filter(source, Map.of("00001", Map.of(0x1100, AC3))));
+		AudioAttributes wrongCodec = new AudioAttributes((byte) 0x82, 6, 1);
+		assertThrows(IllegalArgumentException.class, () -> MplsShrinkFilter.preflightAudioUpdates(source, Map.of(),
+				false, Map.of("00001", Map.of(0x1100, wrongCodec)), dynamic));
+	}
+
+	@Test
 	void rewritesEveryOccurrenceAndValidatesEachItem() throws Exception {
 		byte[] source = fixture(false, false, 3, 5, audio(1, 0x1100, 0x86, 0x61));
 		int pl = u32(source, 8), item = pl + 10, end = item + 2 + u16(source, item);

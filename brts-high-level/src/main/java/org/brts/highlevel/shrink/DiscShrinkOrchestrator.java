@@ -222,7 +222,7 @@ public final class DiscShrinkOrchestrator {
 					throw new IOException("Conversion did not produce a complete M2TS/CLPI pair");
 				}
 				Map<Integer, AudioAttributes> actualAudio = actualAudioAttributes(outputClpi,
-						clipPlan.audioDownconversions());
+						clipPlan.audioDownconversions(), inventory.metadata().get(clipId).inventory());
 				long outputBytes = Files.size(outputM2ts);
 				log.info("Finished {}.m2ts: source={} bytes, output={} bytes, saved={} bytes", clipId,
 						clipPlan.sourceBytes(), outputBytes, clipPlan.sourceBytes() - outputBytes);
@@ -676,6 +676,7 @@ public final class DiscShrinkOrchestrator {
 			List<String> diagnostics) {
 		Set<String> unsafe = new HashSet<>();
 		Map<String, Map<Integer, AudioAttributes>> prospective = new LinkedHashMap<>();
+		Map<String, Set<Integer>> dynamicLayouts = new LinkedHashMap<>();
 		for (var clip : plan.clips().values().stream().sorted(Comparator.comparing(DiscShrinkPlanner.ClipPlan::clipId))
 				.toList()) {
 			if (clip.audioDownconversions().isEmpty()) {
@@ -693,6 +694,9 @@ public final class DiscShrinkOrchestrator {
 					if (track.size() != 1 || track.getFirst().codingType() == null || track.getFirst().codingType()
 							.getCodingTypeByte() != Byte.toUnsignedInt(original.streamType())) {
 						throw new IOException("CLPI audio coding type disagrees with inventory for PID " + pid);
+					}
+					if (isTrueHdCore(track.getFirst().codingType(), conversion.getValue())) {
+						dynamicLayouts.computeIfAbsent(clip.clipId(), ignored -> new HashSet<>()).add(pid);
 					}
 					updates.put(pid, switch (conversion.getValue()) {
 					case DTS -> new AudioAttributes((byte) 0x82, original.channelLayout(), original.sampleRate());
@@ -733,7 +737,8 @@ public final class DiscShrinkOrchestrator {
 			for (String id : updates.keySet()) {
 				try {
 					MplsShrinkFilter.preflightAudioUpdates(playlist.getValue(), Map.of(id, retained.get(id)),
-							dropsDolbyVision(inventory.metadata().get(id)), Map.of(id, updates.get(id)));
+							dropsDolbyVision(inventory.metadata().get(id)), Map.of(id, updates.get(id)),
+							dynamicLayouts);
 				} catch (RuntimeException e) {
 					unsafe.add(id);
 					diagnostics.add("Playlist " + playlist.getKey() + ": clip " + id
@@ -747,7 +752,7 @@ public final class DiscShrinkOrchestrator {
 			try {
 				boolean dropDv = retained.keySet().stream()
 						.anyMatch(id -> dropsDolbyVision(inventory.metadata().get(id)));
-				MplsShrinkFilter.preflightAudioUpdates(playlist.getValue(), retained, dropDv, updates);
+				MplsShrinkFilter.preflightAudioUpdates(playlist.getValue(), retained, dropDv, updates, dynamicLayouts);
 			} catch (RuntimeException e) {
 				unsafe.addAll(updates.keySet());
 				diagnostics.add("Playlist " + playlist.getKey()
@@ -782,13 +787,18 @@ public final class DiscShrinkOrchestrator {
 	}
 
 	private static Map<Integer, AudioAttributes> actualAudioAttributes(Path clpi,
-			Map<Integer, AudioDownconversion> conversions) throws IOException {
+			Map<Integer, AudioDownconversion> conversions, M2tsShrinkInventory inventory) throws IOException {
 		Map<Integer, AudioAttributes> actual = readAudioAttributes(clpi, conversions.keySet());
 		for (var conversion : conversions.entrySet()) {
 			AudioAttributes attributes = actual.get(conversion.getKey());
 			boolean valid = switch (conversion.getValue()) {
 			case DTS -> Byte.toUnsignedInt(attributes.streamType()) == 0x82;
-			case AC3_640_KBPS_5_1 -> attributes.equals(new AudioAttributes((byte) 0x81, 6, 1));
+			case AC3_640_KBPS_5_1 -> {
+				boolean core = inventory.tracks().stream().anyMatch(track -> track.pid() == conversion.getKey()
+						&& isTrueHdCore(track.codingType(), conversion.getValue()));
+				yield core ? Byte.toUnsignedInt(attributes.streamType()) == 0x81 && attributes.sampleRate() == 1
+						: attributes.equals(new AudioAttributes((byte) 0x81, 6, 1));
+			}
 			case AC3_192_KBPS_STEREO -> attributes.equals(new AudioAttributes((byte) 0x81, 3, 1));
 			};
 			if (!valid) {
@@ -797,6 +807,10 @@ public final class DiscShrinkOrchestrator {
 			}
 		}
 		return actual;
+	}
+
+	private static boolean isTrueHdCore(StreamCodingType type, AudioDownconversion mode) {
+		return type == StreamCodingType.DOLBY_TRUEHD && mode == AudioDownconversion.AC3_640_KBPS_5_1;
 	}
 
 	private void publishMetadata(Path destination, Inventory inventory, Set<String> changed,

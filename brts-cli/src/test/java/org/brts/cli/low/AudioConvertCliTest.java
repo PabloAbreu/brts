@@ -25,6 +25,7 @@ package org.brts.cli.low;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -42,6 +43,8 @@ import org.brts.cli.low.AudioConvertCli.Convert;
 import org.brts.cli.low.AudioConvertCli.ConversionMode;
 import org.brts.cli.low.AudioConvertCli.ConvertOptions;
 import org.brts.common.utils.AudioUtils.AudioInfo;
+import org.brts.common.utils.AudioUtils;
+import org.brts.common.utils.ProcessUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -138,7 +141,7 @@ class AudioConvertCliTest {
 	@Test
 	void rejectsInvalidTasksBeforeEitherConverterRuns() throws Exception {
 		for (AudioInfo info : new AudioInfo[] { null, new AudioInfo(-1, 0, 0, 0, 0),
-				new AudioInfo(10, 0x83, 2, 48_000, 2000), new AudioInfo(10, 0x81, 6, 48_000, 640) }) {
+				new AudioInfo(10, 0x82, 2, 48_000, 2000), new AudioInfo(10, 0x81, 6, 48_000, 640) }) {
 			Convert runner = new Convert(input -> info, (input, output, mode) -> {
 				throw new AssertionError("Generic conversion must not run");
 			}, (input, output) -> {
@@ -222,6 +225,100 @@ class AudioConvertCliTest {
 		assertThat(conversions).hasValue(1);
 		assertThat(JsonMapperFactory.get().readValue(metadata.toFile(), AudioInfo.class))
 				.isEqualTo(new AudioInfo(10, 0x82, 6, 48_000, 1509));
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2, 6 })
+	void acceptsAndResumesTrueHdCoreWithActualProperties(int channels) throws Exception {
+		Path input = Files.writeString(temp.resolve("source.thd"), "source");
+		Path output = temp.resolve("core.ac3");
+		Path metadata = temp.resolve("core.json");
+		ConvertOptions options = new ConvertOptions();
+		new CmdLineParser(options).parseArgument("--input", input.toString(), "--output", output.toString(), "--mode",
+				"AC3_640_KBPS_5_1", "--metadata-output", metadata.toString(), "--resume-generated-output");
+		AudioInfo core = new AudioInfo(10, 0x81, channels, 48_000, 448);
+		AtomicInteger conversions = new AtomicInteger();
+		Convert runner = new Convert(path -> path.equals(input) ? new AudioInfo(10, 0x83, 0, 48_000, 0) : core,
+				(source, destination, mode) -> {
+					throw new AssertionError("must not re-encode");
+				}, (source, destination) -> {
+					conversions.incrementAndGet();
+					Files.writeString(destination, "core");
+				}, (source, destination) -> {
+					throw new AssertionError("not DTS");
+				});
+		runner.execute(options);
+		runner.execute(options);
+		assertThat(conversions).hasValue(1);
+		assertThat(JsonMapperFactory.get().readValue(metadata.toFile(), AudioInfo.class)).isEqualTo(core);
+		JsonMapperFactory.get().writeValue(metadata.toFile(), new AudioInfo(10, 0x81, channels, 48_000, 640));
+		runner.execute(options);
+		assertThat(conversions).hasValue(2);
+	}
+
+	@Test
+	void trueHdCoreStillRejectsInvalidOutputAndOtherSourcesRemainStrict() throws Exception {
+		for (AudioInfo core : List.of(new AudioInfo(10, 0x82, 2, 48_000, 448), new AudioInfo(10, 0x81, 2, 44_100, 448),
+				new AudioInfo(10, 0x81, 0, 48_000, 448), new AudioInfo(10, 0x81, 2, 48_000, 0))) {
+			Path input = temp.resolve("source.thd");
+			Path output = temp.resolve("core.ac3");
+			ConvertOptions options = new ConvertOptions();
+			new CmdLineParser(options).parseArgument("--input", input.toString(), "--output", output.toString(),
+					"--mode", "AC3_640_KBPS_5_1", "--metadata-output", temp.resolve("core.json").toString());
+			Convert runner = new Convert(path -> path.equals(input) ? new AudioInfo(10, 0x83, 2, 48_000, 0) : core,
+					(source, destination, mode) -> {
+					}, (source, destination) -> {
+					}, (source, destination) -> {
+					});
+			assertThatThrownBy(() -> runner.execute(options)).isInstanceOf(IOException.class)
+					.hasMessageContaining("does not match");
+		}
+		Path input = temp.resolve("source.dts");
+		Path output = temp.resolve("encoded.ac3");
+		ConvertOptions options = new ConvertOptions();
+		new CmdLineParser(options).parseArgument("--input", input.toString(), "--output", output.toString(), "--mode",
+				"AC3_640_KBPS_5_1", "--metadata-output", temp.resolve("encoded.json").toString());
+		Convert runner = new Convert(path -> path.equals(input) ? new AudioInfo(10, 0x82, 6, 48_000, 1509)
+				: new AudioInfo(10, 0x81, 6, 48_000, 448), (source, destination, mode) -> {
+				}, (source, destination) -> {
+				}, (source, destination) -> {
+				});
+		assertThatThrownBy(() -> runner.execute(options)).isInstanceOf(IOException.class)
+				.hasMessageContaining("does not match");
+	}
+
+	@Test
+	void extractsAndProbesReal448KbpsCoreWithoutReencoding() throws Exception {
+		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
+		assumeTrue(ffmpeg != null, "FFmpeg is needed to generate AC-3 test frames");
+		Path reference = temp.resolve("reference.ac3");
+		ProcessUtils.run(List.of(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+				"anullsrc=channel_layout=5.1:sample_rate=48000", "-t", "0.2", "-c:a", "ac3", "-b:a", "448k", "-f",
+				"ac3", reference.toString()), "ffmpeg", "generating AC-3 test frames");
+		byte[] core = Files.readAllBytes(reference);
+		byte[] mixed = new byte[10 + core.length];
+		mixed[0] = (byte) 0x80;
+		mixed[1] = 5;
+		System.arraycopy(core, 0, mixed, 10, core.length);
+		Path input = Files.write(temp.resolve("source.thd"), mixed);
+		Path output = temp.resolve("core.ac3");
+		Path metadata = temp.resolve("core.json");
+		ConvertOptions options = new ConvertOptions();
+		new CmdLineParser(options).parseArgument("--input", input.toString(), "--output", output.toString(), "--mode",
+				"AC3_640_KBPS_5_1", "--metadata-output", metadata.toString(), "--resume-generated-output");
+		Convert runner = new Convert(
+				path -> path.equals(input) ? new AudioInfo(0.2, 0x83, 6, 48_000, 0) : AudioUtils.probeAudioInfo(path),
+				(source, destination, mode) -> {
+					throw new AssertionError("must not re-encode");
+				}, AudioUtils::downgradeTrueHdToAc3, (source, destination) -> {
+					throw new AssertionError("not DTS");
+				});
+		runner.execute(options);
+		runner.execute(options);
+		assertThat(Files.mismatch(output, reference)).isEqualTo(-1);
+		AudioInfo info = JsonMapperFactory.get().readValue(metadata.toFile(), AudioInfo.class);
+		assertThat(info.channels()).isEqualTo(6);
+		assertThat(info.bitrateKbps()).isEqualTo(448);
 	}
 
 	@ParameterizedTest

@@ -87,9 +87,8 @@ public final class AudioDowngradeRuleResolver {
 			return type == StreamCodingType.DTS_HD || type == StreamCodingType.DTS_HD_MASTER_AUDIO ? null
 					: "DTS core extraction requires DTS-HD HRA/MA";
 		}
-		// TrueHD inventories can report five full-bandwidth channels with LFE not counted separately.
-		if (type == StreamCodingType.DOLBY_TRUEHD && target == AudioDownconversion.AC3_640_KBPS_5_1
-				&& Integer.valueOf(5).equals(stream.channels())) {
+		// This mode extracts the original AC-3 core from TrueHD; it does not expand channels.
+		if (type == StreamCodingType.DOLBY_TRUEHD && target == AudioDownconversion.AC3_640_KBPS_5_1) {
 			return null;
 		}
 		if (stream.channels() == null || stream.channels() < target.getChannels()) {

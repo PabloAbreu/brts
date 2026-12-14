@@ -88,6 +88,11 @@ public final class MplsShrinkFilter {
 	 */
 	public static byte[] filter(byte[] source, Map<String, Set<Integer>> retained, boolean dropDolbyVision,
 			Map<String, Map<Integer, AudioAttributes>> audioUpdates) {
+		return filter(source, retained, dropDolbyVision, audioUpdates, Map.of());
+	}
+
+	private static byte[] filter(byte[] source, Map<String, Set<Integer>> retained, boolean dropDolbyVision,
+			Map<String, Map<Integer, AudioAttributes>> audioUpdates, Map<String, Set<Integer>> dynamicLayouts) {
 		Objects.requireNonNull(source, "source");
 		Objects.requireNonNull(retained, "retained");
 		Objects.requireNonNull(audioUpdates, "audioUpdates");
@@ -104,7 +109,7 @@ public final class MplsShrinkFilter {
 				throw new IllegalArgumentException(
 						"Expected five-digit clip IDs, valid 13-bit PIDs and audio attributes");
 		}
-		return new Filter(source, retained, dropDolbyVision, audioUpdates).run();
+		return new Filter(source, retained, dropDolbyVision, audioUpdates, dynamicLayouts).run();
 	}
 
 	/**
@@ -117,11 +122,21 @@ public final class MplsShrinkFilter {
 	 */
 	public static void preflightAudioUpdates(byte[] source, Map<String, Set<Integer>> retained, boolean dropDolbyVision,
 			Map<String, Map<Integer, AudioAttributes>> audioUpdates) {
-		filter(source, retained, dropDolbyVision, audioUpdates);
+		preflightAudioUpdates(source, retained, dropDolbyVision, audioUpdates, Map.of());
+	}
+
+	/**
+	 * Preflights audio updates whose layouts may be unknown until extraction. Dynamic entries still have a known codec
+	 * and sample rate. Their actual layouts and all multi-angle combinations must be checked again before publication.
+	 */
+	public static void preflightAudioUpdates(byte[] source, Map<String, Set<Integer>> retained, boolean dropDolbyVision,
+			Map<String, Map<Integer, AudioAttributes>> audioUpdates, Map<String, Set<Integer>> dynamicLayouts) {
+		Objects.requireNonNull(dynamicLayouts, "dynamicLayouts");
+		filter(source, retained, dropDolbyVision, audioUpdates, dynamicLayouts);
 		if (audioUpdates.size() > 1) {
 			for (var entry : audioUpdates.entrySet()) {
 				try {
-					filter(source, retained, dropDolbyVision, Map.of(entry.getKey(), entry.getValue()));
+					filter(source, retained, dropDolbyVision, Map.of(entry.getKey(), entry.getValue()), dynamicLayouts);
 				} catch (IllegalArgumentException ex) {
 					throw new IllegalArgumentException(
 							"MPLS: unsafe partial audio success for clip " + entry.getKey() + ": " + ex.getMessage(),
@@ -145,6 +160,7 @@ public final class MplsShrinkFilter {
 		private final byte[] b;
 		private final Map<String, Set<Integer>> retained;
 		private final Map<String, Map<Integer, AudioAttributes>> audioUpdates;
+		private final Map<String, Set<Integer>> dynamicLayouts;
 		private final boolean dropDv;
 		private final List<Edit> edits = new ArrayList<>();
 		private final List<Item> items = new ArrayList<>();
@@ -155,11 +171,12 @@ public final class MplsShrinkFilter {
 		private boolean opaqueItemTail;
 
 		Filter(byte[] b, Map<String, Set<Integer>> retained, boolean dropDv,
-				Map<String, Map<Integer, AudioAttributes>> audioUpdates) {
+				Map<String, Map<Integer, AudioAttributes>> audioUpdates, Map<String, Set<Integer>> dynamicLayouts) {
 			this.b = b;
 			this.retained = retained;
 			this.dropDv = dropDv;
 			this.audioUpdates = audioUpdates;
+			this.dynamicLayouts = dynamicLayouts;
 		}
 
 		byte[] run() {
@@ -408,10 +425,19 @@ public final class MplsShrinkFilter {
 					throw fail(context + " has unsupported audio attributes");
 				}
 				AudioAttributes effective = null;
+				Integer knownLayout = null;
 				for (String clip : item.clips) {
 					AudioAttributes value = audioUpdates.getOrDefault(clip, Map.of()).getOrDefault(pid, original);
-					check(effective == null || effective.equals(value),
+					boolean dynamic = audioUpdates.getOrDefault(clip, Map.of()).containsKey(pid)
+							&& dynamicLayouts.getOrDefault(clip, Set.of()).contains(pid);
+					check(effective == null || effective.streamType() == value.streamType()
+							&& effective.sampleRate() == value.sampleRate(),
 							context + " has differing multi-angle attributes");
+					if (!dynamic) {
+						check(knownLayout == null || knownLayout == value.channelLayout(),
+								context + " has differing multi-angle attributes");
+						knownLayout = value.channelLayout();
+					}
 					effective = value;
 				}
 				result.put(pid, effective);
