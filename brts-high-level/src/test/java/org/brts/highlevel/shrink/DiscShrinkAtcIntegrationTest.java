@@ -54,6 +54,7 @@ import org.brts.common.model.Timestamp;
 import org.brts.common.test.sampledata.RequiresSamples;
 import org.brts.common.test.sampledata.Samples;
 import org.brts.lowlevel.model.clpi.ClipInfo;
+import org.brts.lowlevel.model.clpi.ClipInfo.AtcDelta;
 import org.brts.lowlevel.model.clpi.ClipInfo.AtcSequence;
 import org.brts.lowlevel.model.clpi.ClipInfo.StcSequence;
 import org.brts.lowlevel.model.clpi.ClipStream;
@@ -62,6 +63,7 @@ import org.brts.lowlevel.model.mpls.MoviePlaylist;
 import org.brts.lowlevel.model.mpls.PlayItem;
 import org.brts.lowlevel.model.mpls.PlayItemStream;
 import org.brts.lowlevel.model.mpls.SubPath;
+import org.brts.lowlevel.parser.ClipInfoParser;
 import org.brts.lowlevel.parser.MoviePlaylistParser;
 import org.brts.lowlevel.shrink.BatchWholeM2tsConverter;
 import org.brts.lowlevel.shrink.M2tsShrinkCache;
@@ -88,13 +90,22 @@ class DiscShrinkAtcIntegrationTest {
 		byte[] expected = MplsShrinkFilter.filter(original, Map.of("00001", Set.of(0x1011)), true);
 		var result = runConversion(source, output, null, false);
 		assertThat(result.withinLimit()).isTrue();
-		assertThat(result.diagnostics())
-				.anyMatch(s -> s.contains("empty ATC-delta table") && s.contains("no seamless edges"));
+		assertThat(result.diagnostics()).anyMatch(s -> s.contains("2 ATC-delta record(s) retained unchanged")
+				&& s.contains("clock continuity is unverified"));
 		assertThat(Files.readAllBytes(output.resolve("BDMV/PLAYLIST/00010.mpls"))).isEqualTo(expected);
 		assertThat(Files.readAllBytes(output.resolve("BDMV/BACKUP/PLAYLIST/00010.mpls"))).isEqualTo(expected);
 		assertThat(Files.readAllBytes(output.resolve("BDMV/PLAYLIST/00011.mpls"))).isEqualTo(unrelated);
 		assertThat(Files.readAllBytes(output.resolve("BDMV/BACKUP/PLAYLIST/00011.mpls"))).isEqualTo(unrelated);
-		assertThat(output.resolve("BDMV/BACKUP/CLIPINF/00001.clpi")).hasContent("generated clpi");
+		for (String relative : List.of("BDMV/CLIPINF/00001.clpi", "BDMV/BACKUP/CLIPINF/00001.clpi")) {
+			ClipInfo shrunk = new ClipInfoParser().parse(output.resolve(relative));
+			assertThat(shrunk.isAtcDelta()).as(relative).isTrue();
+			assertThat(shrunk.getAtcDeltas()).as(relative).extracting(AtcDelta::getDelta).containsExactly(0x8000_0001L,
+					0xffff_ffffL);
+			assertThat(shrunk.getAtcDeltas()).as(relative).extracting(AtcDelta::getFileId).containsExactly("01234",
+					"ABCDE");
+			assertThat(shrunk.getAtcDeltas()).as(relative).extracting(AtcDelta::getFileCode).containsExactly("M2TS",
+					"CLPI");
+		}
 		assertThat(output.resolve("BDMV/STREAM/00001.m2ts")).hasContent("reduced");
 		assertThat(output.resolve("BDMV/STREAM/00002.m2ts")).hasContent("original stream 2");
 		var playlist = new MoviePlaylistParser().parse(output.resolve("BDMV/PLAYLIST/00010.mpls"));
@@ -156,7 +167,7 @@ class DiscShrinkAtcIntegrationTest {
 			throw new AssertionError("Invalid ATC topology must not be reduced");
 		}, DiscShrinkAtcIntegrationTest::metadata).shrink(source, output, descriptor(), treeBytes(source) - 1,
 				Engine.FFMPEG)).isInstanceOf(IOException.class).hasMessageContaining("unreachable before copying")
-				.hasMessageContaining("ATC-delta seamless reconstruction unsupported").hasMessageContaining("PCR PID");
+				.hasMessageContaining("ATC-delta preservation unsupported").hasMessageContaining("PCR PID");
 		assertThat(output).isEmptyDirectory();
 	}
 
@@ -302,7 +313,7 @@ class DiscShrinkAtcIntegrationTest {
 		}); var converters = mockConstruction(BatchWholeM2tsConverter.class, (mock, context) -> {
 			doAnswer(i -> {
 				Files.writeString(output.resolve("BDMV/STREAM/00001.m2ts"), "reduced");
-				Files.writeString(output.resolve("BDMV/CLIPINF/00001.clpi"), "generated clpi");
+				Files.copy(source.resolve("BDMV/CLIPINF/00001.clpi"), output.resolve("BDMV/CLIPINF/00001.clpi"));
 				converted.set(true);
 				return null;
 			}).when(mock).convert(any());
@@ -423,7 +434,7 @@ class DiscShrinkAtcIntegrationTest {
 		atc.setStcSequences(List.of(stc));
 		var clip = new ClipInfo();
 		clip.setAtcDelta(true);
-		clip.setAtcDeltas(List.of());
+		clip.setAtcDeltas(List.of(delta(0x8000_0001L, "01234", "M2TS"), delta(0xffff_ffffL, "ABCDE", "CLPI")));
 		clip.setAtcSequences(List.of(atc));
 		clip.setTsRecordingStartPts(Timestamp.ofTicks(8192));
 		clip.setTsRecordingEndPts(Timestamp.ofTicks(16384));
@@ -447,6 +458,14 @@ class DiscShrinkAtcIntegrationTest {
 		try (var out = Files.newOutputStream(path)) {
 			new ClipInfoWriter().write(clip, out);
 		}
+	}
+
+	private static AtcDelta delta(long value, String fileId, String fileCode) {
+		var delta = new AtcDelta();
+		delta.setDelta(value);
+		delta.setFileId(fileId);
+		delta.setFileCode(fileCode);
+		return delta;
 	}
 
 	private static long treeBytes(Path root) throws IOException {

@@ -174,10 +174,12 @@ IGS assets are preserved, without preventing other clips in the playlist from be
 After execution, temporary extraction and mux workspaces are removed from the target tree. Video
 generation and BDMV/MPLS version are preserved; the operation does not convert UHD to FHD.
 
-**Experimental seamless branching:** movie clips with an ATC-delta table may be reduced when
-they have one ATC and one STC sequence, both starting at packet zero, STC ID zero, and a PCR PID
-matching the transport. The original delta records are copied unchanged; remuxing changes the
-packet arrival schedule, and **cross-clip clock continuity and player playback are not verified**.
+**Experimental seamless branching:** movie clips with an ATC-delta table, including nonempty
+tables, may be reduced when they have one ATC and one STC sequence, both starting at packet zero,
+STC ID zero, and a PCR PID matching the transport. The continuation condition value 5 (CC5) and
+all original delta records are preserved unchanged; delta values are not recomputed after remuxing.
+Remuxing changes the packet arrival schedule, and **cross-clip clock continuity and player playback
+are not verified**.
 Logs include the original records and actual first/last packet arrival timestamps for source and
 output. Other sequence layouts remain unchanged. Test all branch transitions on a player before
 relying on the output. The existing HEVC companion heuristic removes PID `0x1015` from reduced

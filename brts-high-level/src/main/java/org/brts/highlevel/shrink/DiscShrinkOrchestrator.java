@@ -426,11 +426,11 @@ public final class DiscShrinkOrchestrator {
 					var sourceClpi = AtcDeltaPreservation.validate(clipMetadata.inventory().clpiPath(),
 							clipMetadata.info().getPcrPid());
 					if (sourceClpi.getAtcDeltas() != null && !sourceClpi.getAtcDeltas().isEmpty()) {
-						supported = false;
-						log.info("Clip {}: ATC-delta seamless reconstruction is not implemented; copied unchanged",
-								clipId);
-						diagnostics.add("Clip " + clipId
-								+ ": ATC-delta seamless reconstruction is not implemented; copied unchanged");
+						log.info(
+								"Clip {}: {} ATC-delta record(s) will be retained unchanged; clock continuity is unverified",
+								clipId, sourceClpi.getAtcDeltas().size());
+						diagnostics.add("Clip " + clipId + ": " + sourceClpi.getAtcDeltas().size()
+								+ " ATC-delta record(s) retained unchanged; clock continuity is unverified");
 					} else {
 						log.info("Clip {}: empty ATC-delta table is eligible; seamless edges are absent", clipId);
 						diagnostics.add(
@@ -439,8 +439,8 @@ public final class DiscShrinkOrchestrator {
 				} catch (IOException | RuntimeException e) {
 					supported = false;
 					log.debug("Clip {}.m2ts: ATC-delta validation failed: {}", clipId, failureReason(e));
-					diagnostics.add("Clip " + clipId
-							+ ": ATC-delta seamless reconstruction unsupported; copied unchanged: " + failureReason(e));
+					diagnostics.add("Clip " + clipId + ": ATC-delta preservation unsupported; copied unchanged: "
+							+ failureReason(e));
 				}
 			}
 			if (unsafeClips.contains(clipId)) {
