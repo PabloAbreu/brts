@@ -53,7 +53,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.kohsuke.args4j.CmdLineException;
 import org.kohsuke.args4j.CmdLineParser;
 
-/** CLI tests use injected probes and conversions, never native media processing. */
+/** CLI routing tests and optional real-media integration tests. */
 class AudioConvertCliTest {
 	@TempDir
 	Path temp;
@@ -191,6 +191,37 @@ class AudioConvertCliTest {
 				(input, output) -> calls.add("dts"));
 		runner.execute(options(ConversionMode.DTS));
 		assertThat(calls).containsExactly("dts");
+	}
+
+	@Test
+	void extractsRealDtsHdCoreThroughCli() throws Exception {
+		String sourceProperty = System.getProperty("brts.dts.test.source");
+		assumeTrue(sourceProperty != null && !sourceProperty.isBlank(),
+				"Set brts.dts.test.source to a DTS-HD HRA or MA elementary stream");
+		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
+		assumeTrue(ffmpeg != null, "FFmpeg is required for DTS core extraction");
+		Path input = Path.of(sourceProperty);
+		AudioInfo sourceInfo = AudioUtils.probeAudioInfo(input);
+		assertThat(sourceInfo.streamTypeByte()).isIn(0x85, 0x86);
+		Path output = temp.resolve("core.dts");
+		Path reference = temp.resolve("reference.dts");
+		Path metadata = temp.resolve("core.json");
+		ProcessUtils.run(
+				List.of(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", input.toString(), "-map",
+						"0:a:0", "-vn", "-c:a", "copy", "-bsf:a", "dca_core", "-f", "dts", reference.toString()),
+				"ffmpeg", "generating DTS core reference");
+		ConvertOptions options = new ConvertOptions();
+		new CmdLineParser(options).parseArgument("--input", input.toString(), "--output", output.toString(), "--mode",
+				"DTS", "--metadata-output", metadata.toString(), "--resume-generated-output");
+		Convert runner = new Convert();
+		runner.execute(options);
+		runner.execute(options);
+		assertThat(Files.size(output)).isPositive();
+		assertThat(Files.mismatch(output, reference)).isEqualTo(-1);
+		AudioInfo outputInfo = AudioUtils.probeAudioInfo(output);
+		assertThat(outputInfo.streamTypeByte()).isEqualTo(0x82);
+		assertThat(outputInfo.channels()).isPositive();
+		assertThat(JsonMapperFactory.get().readValue(metadata.toFile(), AudioInfo.class)).isEqualTo(outputInfo);
 	}
 
 	@Test

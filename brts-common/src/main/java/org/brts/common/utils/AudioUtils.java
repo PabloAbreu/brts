@@ -321,8 +321,7 @@ public class AudioUtils {
 	public static void reduceToDTSCore(Path sourcePath, Path destinationPath) throws IOException {
 		validatePaths(sourcePath, destinationPath);
 		AudioInfo sourceInfo = probeAudioInfo(sourcePath);
-		illegalArg(sourceInfo.streamTypeByte() != StreamCodingType.DTS.getCodingTypeByte(),
-				"Source is not a readable DTS audio stream: '" + sourcePath + "'");
+		validateDtsSource(sourcePath, sourceInfo);
 		reduceToDTSCoreUsingProcessRunner(sourcePath, destinationPath, sourceInfo, ffmpeg(), ProcessUtils::run,
 				AudioUtils::isDtsCore);
 	}
@@ -330,8 +329,7 @@ public class AudioUtils {
 	static void reduceToDTSCoreUsingProcessRunner(Path sourcePath, Path destinationPath, AudioInfo sourceInfo,
 			String ffmpeg, ProcessUtils.ProcessRunner processRunner, DtsCoreProbe outputProbe) throws IOException {
 		validatePaths(sourcePath, destinationPath);
-		illegalArg(sourceInfo.streamTypeByte() != StreamCodingType.DTS.getCodingTypeByte(),
-				"Source is not a DTS audio stream: '" + sourcePath + "'");
+		validateDtsSource(sourcePath, sourceInfo);
 
 		Path temporary = Files.createTempFile(destinationPath.toAbsolutePath().getParent(), ".dts-core-", ".dts");
 		try {
@@ -346,6 +344,14 @@ public class AudioUtils {
 		} finally {
 			Files.deleteIfExists(temporary);
 		}
+	}
+
+	private static void validateDtsSource(Path sourcePath, AudioInfo sourceInfo) {
+		illegalArg(
+				sourceInfo == null || (sourceInfo.streamTypeByte() != StreamCodingType.DTS.getCodingTypeByte()
+						&& sourceInfo.streamTypeByte() != StreamCodingType.DTS_HD.getCodingTypeByte()
+						&& sourceInfo.streamTypeByte() != StreamCodingType.DTS_HD_MASTER_AUDIO.getCodingTypeByte()),
+				"Source is not a readable DTS or DTS-HD audio stream: '" + sourcePath + "'");
 	}
 
 	static List<String> buildDtsCoreCommand(String ffmpeg, Path sourcePath, Path destinationPath) {

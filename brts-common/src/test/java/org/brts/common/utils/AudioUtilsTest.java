@@ -38,6 +38,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class AudioUtilsTest {
 	@Test
@@ -253,13 +255,15 @@ class AudioUtilsTest {
 		assertThat(AudioUtils.isDtsCoreProfile(AV_PROFILE_UNKNOWN)).isFalse();
 	}
 
-	@Test
-	void publishesValidatedDtsCore(@TempDir Path tempDir) throws Exception {
+	@ParameterizedTest
+	@ValueSource(ints = { 0x82, 0x85, 0x86 })
+	void publishesValidatedDtsCore(int streamType, @TempDir Path tempDir) throws Exception {
 		Path source = Files.writeString(tempDir.resolve("source.dtshd"), "source");
 		Path destination = tempDir.resolve("core.dts");
 		AtomicReference<List<String>> launchedCommand = new AtomicReference<>();
+		AudioUtils.AudioInfo sourceInfo = new AudioUtils.AudioInfo(10, streamType, 6, 48_000, 1_509);
 
-		AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, dtsInfo(), "ffmpeg",
+		AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, sourceInfo, "ffmpeg",
 				(command, processName, operation) -> {
 					launchedCommand.set(command);
 					Files.writeString(Path.of(command.getLast()), "dts core");
@@ -278,8 +282,12 @@ class AudioUtilsTest {
 			throw new AssertionError("FFmpeg must not be launched");
 		};
 
-		assertThatThrownBy(() -> AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, ac3Info(), "ffmpeg",
-				runner, path -> true)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("not a DTS");
+		for (AudioUtils.AudioInfo info : new AudioUtils.AudioInfo[] { null, ac3Info(),
+				new AudioUtils.AudioInfo(-1, 0, 0, 0, 0), new AudioUtils.AudioInfo(10, 0x87, 2, 48_000, 0) }) {
+			assertThatThrownBy(() -> AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, info, "ffmpeg",
+					runner, path -> true)).isInstanceOf(IllegalArgumentException.class)
+					.hasMessageContaining("not a readable DTS");
+		}
 		Files.writeString(destination, "keep this");
 		assertThatThrownBy(() -> AudioUtils.reduceToDTSCoreUsingProcessRunner(source, destination, dtsInfo(), "ffmpeg",
 				runner, path -> true)).isInstanceOf(IllegalArgumentException.class)
