@@ -61,7 +61,6 @@ public final class ShrinkBitrateBudget {
 		if (inventory.duration90k() <= 0 || plan.targetBytes() <= 0 || plan.safetyReserveBytes() < 0) {
 			throw new IllegalArgumentException("Positive duration/target and nonnegative safety reserve are required");
 		}
-		BigInteger target = BigInteger.valueOf(plan.targetBytes());
 		BigInteger retained = BigInteger.ZERO;
 		for (var track : inventory.tracks()) {
 			if (track.sourcePacketCount() < 0 || track.codingType() == null) {
@@ -77,12 +76,20 @@ public final class ShrinkBitrateBudget {
 				}
 			}
 		}
+		return availableBitrateKbps(plan.targetBytes(), plan.safetyReserveBytes(), inventory.duration90k(), retained);
+	}
+
+	static int availableBitrateKbps(long targetBytes, long safetyReserveBytes, long duration90k, BigInteger retained) {
+		if (duration90k <= 0 || targetBytes <= 0 || safetyReserveBytes < 0 || retained.signum() < 0) {
+			throw new IllegalArgumentException("Positive duration/target and nonnegative reserves are required");
+		}
+		BigInteger target = BigInteger.valueOf(targetBytes);
 		// In addition to planner safety, reserve 2% of target for fresh PES/PSI/adaptation overhead.
 		BigInteger muxReserve = target.add(BigInteger.valueOf(49)).divide(BigInteger.valueOf(50));
-		BigInteger available = target.subtract(BigInteger.valueOf(plan.safetyReserveBytes())).subtract(retained)
+		BigInteger available = target.subtract(BigInteger.valueOf(safetyReserveBytes)).subtract(retained)
 				.subtract(muxReserve);
 		BigInteger rate = available.multiply(BigInteger.valueOf(184)).multiply(BigInteger.valueOf(8 * 90_000L))
-				.divide(BigInteger.valueOf(192)).divide(BigInteger.valueOf(inventory.duration90k()))
+				.divide(BigInteger.valueOf(192)).divide(BigInteger.valueOf(duration90k))
 				.divide(BigInteger.valueOf(1000));
 		return rate.max(BigInteger.ZERO).min(BigInteger.valueOf(MAXIMUM_BITRATE_KBPS)).intValueExact();
 	}

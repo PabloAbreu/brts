@@ -35,14 +35,18 @@ import java.util.Objects;
 
 import org.brts.cli.BaseOptions;
 import org.brts.cli.FeatureRunner;
+import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.video.FrameRate;
+import org.brts.lowlevel.shrink.ShrinkVideoBudget;
 import org.brts.lowlevel.utils.video.VideoConversionParams;
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 import org.brts.lowlevel.utils.video.VideoConversionParams.RateControl;
 import org.brts.lowlevel.utils.video.VideoConversionResult;
 import org.brts.lowlevel.utils.video.VideoConverter;
 import org.kohsuke.args4j.Option;
+
+import lombok.extern.slf4j.Slf4j;
 
 /** CLI entry point for compressed elementary-video conversion, without extraction, audio retiming or muxing. */
 public class VideoConvertCli {
@@ -89,6 +93,9 @@ public class VideoConvertCli {
 		@Option(name = "--bitrate-kbps", metaVar = "KBPS", usage = "Target bitrate in 1..40000; supply this OR one native quality option")
 		Integer bitrateKbps;
 
+		@Option(name = "--shrink-budget", metaVar = "FILE", usage = "Recalculate shrink video bitrate from measured converted audio before encoding")
+		File shrinkBudget;
+
 		/** Optional explicit rate-control mode, subject to engine support. */
 		@Option(name = "--rate-control", metaVar = "MODE", usage = "VBR, CBR, CRF, CQP, ICQ, LA_ICQ or QVBR (default: VBR with bitrate, otherwise native quality mode)")
 		String rateControl;
@@ -112,6 +119,7 @@ public class VideoConvertCli {
 	}
 
 	/** Converts one elementary-video file using the selected external encoder. */
+	@Slf4j
 	public static class Convert extends FeatureRunner<ConvertOptions> {
 		private final Conversion conversion;
 
@@ -135,7 +143,21 @@ public class VideoConvertCli {
 
 		@Override
 		protected void execute(ConvertOptions opts) throws IOException {
-			VideoConversionResult result = conversion.convert(toParams(opts));
+			VideoConversionParams params = toParams(opts);
+			if (opts.shrinkBudget != null) {
+				if (opts.bitrateKbps == null || !params.getEngineOptions().isEmpty() || params.getRateControl() != null
+						&& params.getRateControl() != RateControl.VBR && params.getRateControl() != RateControl.CBR) {
+					throw new IllegalArgumentException(
+							"--shrink-budget requires --bitrate-kbps and CBR/VBR without native options");
+				}
+				var budget = JsonMapperFactory.get().readValue(opts.shrinkBudget, ShrinkVideoBudget.class);
+				int measured = budget.calculate();
+				log.info(
+						"Recalculated shrink video bitrate after audio reduction: estimated={} kbps, measured={} kbps, target={} bytes",
+						opts.bitrateKbps, measured, budget.targetBytes());
+				params.setBitrateKbps(measured);
+			}
+			VideoConversionResult result = conversion.convert(params);
 			System.out.println("Video conversion complete → " + result.outputPath() + " (" + result.compliance() + ")");
 		}
 	}

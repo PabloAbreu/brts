@@ -164,6 +164,15 @@ longer needed, stale entries can be explicitly removed and new plans prepared.
 
 ### Disc-shrink descriptor
 
+When a shrink batch converts both audio and video, its video-convert step reads an immutable
+video-budget descriptor after all audio conversions finish. The video bitrate is recalculated
+from actual converted audio file sizes, including transport expansion, rather than assumed
+audio bitrates. This applies to immediate, deferred and resumed jobs; missing or empty audio
+outputs fail before video encoding. Both existing 2% allowances, the configured minimum video
+bitrate, the 40,000 kbps cap and final M2TS/disc byte-limit checks remain in effect.
+The initial reported bitrate is an estimate; execution logs report the adjusted bitrate.
+This does not redistribute unused budgets between clips or compensate for encoder VBR undershoot.
+
 `high disc-shrink --descriptor` accepts an optional JSON object for global language filtering,
 per-playlist language overrides, and global audio downgrade rules. For example,
 [disc-shrink-config.json](../examples/disc-shrink-config.json) contains:

@@ -205,7 +205,7 @@ public class AudioConvertCli {
 			case AC3_192_KBPS_STEREO -> info.streamTypeByte() == 0x81 && info.channels() == 2
 					&& info.sampleRateHz() == 48_000 && info.bitrateKbps() == 192;
 			case DTS -> info.streamTypeByte() == 0x82 && info.channels() > 0 && info.sampleRateHz() > 0
-					&& info.bitrateKbps() > 0 && info.bitrateKbps() <= 1509;
+					&& info.bitrateKbps() > 0 && info.bitrateKbps() <= 1536;
 			};
 		}
 	}

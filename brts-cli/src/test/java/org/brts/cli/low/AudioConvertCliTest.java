@@ -224,8 +224,9 @@ class AudioConvertCliTest {
 		assertThat(JsonMapperFactory.get().readValue(metadata.toFile(), AudioInfo.class)).isEqualTo(outputInfo);
 	}
 
-	@Test
-	void writesProbedConvertedAudioMetadataWhenRequested() throws Exception {
+	@ParameterizedTest
+	@ValueSource(ints = { 1509, 1536 })
+	void writesProbedConvertedAudioMetadataWhenRequested(int bitrateKbps) throws Exception {
 		Path input = Files.writeString(temp.resolve("source.dts"), "source");
 		Path output = temp.resolve("core.dts");
 		Path metadata = temp.resolve("core.json");
@@ -237,7 +238,7 @@ class AudioConvertCliTest {
 		AtomicInteger conversions = new AtomicInteger();
 		Convert runner = new Convert(path -> {
 			AudioInfo info = path.equals(input) ? new AudioInfo(10, 0x86, 6, 96_000, 4000)
-					: new AudioInfo(10, 0x82, 6, 48_000, 1509);
+					: new AudioInfo(10, 0x82, 6, 48_000, bitrateKbps);
 			probes.add(info);
 			return info;
 		}, (source, destination, mode) -> {
@@ -255,7 +256,27 @@ class AudioConvertCliTest {
 		assertThat(probes).hasSize(4);
 		assertThat(conversions).hasValue(1);
 		assertThat(JsonMapperFactory.get().readValue(metadata.toFile(), AudioInfo.class))
-				.isEqualTo(new AudioInfo(10, 0x82, 6, 48_000, 1509));
+				.isEqualTo(new AudioInfo(10, 0x82, 6, 48_000, bitrateKbps));
+	}
+
+	@Test
+	void rejectsDtsCoreAboveBitrateLimit() throws Exception {
+		Path input = temp.resolve("source.dts");
+		Path output = temp.resolve("core.dts");
+		Path metadata = temp.resolve("core.json");
+		ConvertOptions options = new ConvertOptions();
+		new CmdLineParser(options).parseArgument("--input", input.toString(), "--output", output.toString(), "--mode",
+				"DTS", "--metadata-output", metadata.toString());
+		Convert runner = new Convert(path -> path.equals(input) ? new AudioInfo(10, 0x86, 6, 96_000, 4000)
+				: new AudioInfo(10, 0x82, 6, 48_000, 1537), (source, destination, mode) -> {
+					throw new AssertionError("Not AC-3");
+				}, (source, destination) -> {
+					throw new AssertionError("Not TrueHD");
+				}, (source, destination) -> {
+				});
+		assertThatThrownBy(() -> runner.execute(options)).isInstanceOf(IOException.class)
+				.hasMessageContaining("Converted audio output does not match DTS");
+		assertThat(metadata).doesNotExist();
 	}
 
 	@ParameterizedTest

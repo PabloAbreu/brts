@@ -174,7 +174,7 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		int bitrate = videoConversion ? ShrinkBitrateBudget.availableBitrateKbps(inventory, plan, retained) : 0;
 		if (videoConversion) {
 			int minimum = ShrinkBitrateBudget.minimumBitrateKbps();
-			if (bitrate < minimum) {
+			if (bitrate < minimum && plan.plannedAudioDownconversions().isEmpty()) {
 				throw new IllegalArgumentException(
 						"Calculated video bitrate " + bitrate + " kbps is below the configured minimum " + minimum
 								+ " kbps; keep the original M2TS/CLPI pair unchanged");
@@ -218,6 +218,7 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		descriptor.setMaximumOutputBytes(plan.targetBytes());
 		List<M2tsDescriptor.StreamEntry> streams = new ArrayList<>();
 		List<BatchStep> audioConversionSteps = new ArrayList<>();
+		Map<Integer, String> convertedAudioFiles = new TreeMap<>();
 		Path videoInput = null;
 		Path videoOutput = null;
 		String sourceFrameRate = null;
@@ -262,6 +263,7 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 			if (downconversion != null) {
 				String extension = downconversion == M2tsShrinkConfig.AudioDownconversion.DTS ? "dts" : "ac3";
 				Path outputAudio = converted.resolve(String.format("audio_pid_%04x.%s", pid, extension));
+				convertedAudioFiles.put(pid, outputAudio.toString());
 				Path audioMetadata = converted.resolve(String.format("audio_pid_%04x.json", pid));
 				entry.setFile(outputAudio.toString());
 				entry.setSourceStreamTypeByte(metadata.getStreamTypeByte());
@@ -283,9 +285,11 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		Path mux = work.resolve("m2ts-descriptor.json");
 		Path batch = work.resolve("batch-run.json");
 		Path referenceFile = work.resolve("cache-reference.json");
+		Path videoBudgetFile = work.resolve("video-budget.json");
 		// Do not follow a pre-existing metadata symlink/hardlink into source media or another workspace.
 		if (Files.exists(mux, LinkOption.NOFOLLOW_LINKS) || Files.exists(batch, LinkOption.NOFOLLOW_LINKS)
-				|| cache != null && Files.exists(referenceFile, LinkOption.NOFOLLOW_LINKS)) {
+				|| cache != null && Files.exists(referenceFile, LinkOption.NOFOLLOW_LINKS)
+				|| Files.exists(videoBudgetFile, LinkOption.NOFOLLOW_LINKS)) {
 			throw new IOException(
 					"Preparation descriptors already exist; execute/resume the existing batch or use a new workspace");
 		}
@@ -306,9 +310,16 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		}
 		steps.addAll(audioConversionSteps);
 		if (videoConversion) {
-			steps.add(step("video-convert", "--input", videoInput, "--output", videoOutput, "--codec",
+			BatchStep videoStep = step("video-convert", "--input", videoInput, "--output", videoOutput, "--codec",
 					primaryVideo.codingType().name(), "--engine", engine.name(), "--bitrate-kbps", bitrate,
-					"--source-frame-rate", sourceFrameRate, "--overwrite", null));
+					"--source-frame-rate", sourceFrameRate, "--overwrite", null);
+			if (!convertedAudioFiles.isEmpty()) {
+				videoStep = step("video-convert", "--input", videoInput, "--output", videoOutput, "--codec",
+						primaryVideo.codingType().name(), "--engine", engine.name(), "--bitrate-kbps", bitrate,
+						"--source-frame-rate", sourceFrameRate, "--overwrite", null, "--shrink-budget",
+						videoBudgetFile);
+			}
+			steps.add(videoStep);
 		}
 		steps.add(step("m2ts-create", "--descriptor", mux, "--output", output.getParent(), "--clpi", clpi.getParent()));
 		job.setSteps(steps);
@@ -329,9 +340,13 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 			writeNew(outputRoot, referenceFile, request.extractionCache());
 		}
 		writeNew(outputRoot, mux, descriptor);
+		if (videoConversion && !convertedAudioFiles.isEmpty()) {
+			writeNew(outputRoot, videoBudgetFile,
+					ShrinkVideoBudget.create(inventory, plan, retained, convertedAudioFiles));
+		}
 		writeNew(outputRoot, batch, job);
 		return new M2tsConversionPlan(engine, plan.targetBytes(), bitrate, batch, mux, output, clpi, work, List.of(
-				"Budget reserves planner safety, retained nonvideo packet bytes, 2% fresh mux overhead and 192/184 video expansion.",
+				"Budget reserves planner safety, retained nonvideo packet bytes, 2% fresh mux overhead and 192/184 video expansion; converted audio is measured before video encoding.",
 				"Final size is authoritative; no automatic retry. tsMuxeR is required at execution; workspace is retained."));
 	}
 

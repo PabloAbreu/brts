@@ -125,6 +125,14 @@ public final class M2tsShrinkPlanner {
 			retained.addAll(retainedSubtitles);
 			int bitrate = ShrinkBitrateBudget.availableBitrateKbps(inventory, result, retained);
 			if (bitrate < minimum) {
+				if (!conversions.isEmpty() && ShrinkBitrateBudget.availableBitrateKbps(targetBytes, reserve,
+						inventory.duration90k(), BigInteger.ZERO) >= minimum) {
+					warnings.add(
+							"Estimated video bitrate is below minimum; measure converted audio before enforcing the video minimum");
+					return new M2tsShrinkPlan(result.status(), result.input(), targetBytes, reserve,
+							inventory.sourceBytes(), removedBytes, afterRemoval, afterAudio, decision, retainedAudio,
+							retainedSubtitles, removed, conversions, conversionEstimates, engine, warnings);
+				}
 				warnings.add("Calculated video bitrate " + bitrate + " kbps is below the configured minimum " + minimum
 						+ " kbps; keep the original M2TS/CLPI pair unchanged; the target may not be met");
 				return new M2tsShrinkPlan(result.status(), result.input(), targetBytes, reserve,

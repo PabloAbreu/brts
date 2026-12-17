@@ -238,6 +238,14 @@ class BatchWholeM2tsConverterTest {
 		assertThat(convertedAudio.getChannels()).isEqualTo(2);
 		assertThat(convertedAudio.getSampleRateHz()).isEqualTo(48_000);
 		assertThat(convertedAudio.getAudioMetadataFile()).endsWith("audio_pid_1102.json");
+		assertThat(batch.getSteps().get(2).toCommandTokens()).containsSubsequence("--shrink-budget",
+				prepared.workspace().resolve("video-budget.json").toString());
+		var budget = JsonMapperFactory.get().readValue(prepared.workspace().resolve("video-budget.json").toFile(),
+				ShrinkVideoBudget.class);
+		assertThat(budget.convertedAudioFiles()).containsEntry(0x1102, convertedAudio.getFile());
+		assertThat(budget.targetBytes()).isEqualTo(plan.targetBytes());
+		assertThat(budget.safetyReserveBytes()).isEqualTo(plan.safetyReserveBytes());
+		assertThat(budget.fixedNonvideoTransportBytes()).isEqualTo(10 * 192);
 	}
 
 	@Test
