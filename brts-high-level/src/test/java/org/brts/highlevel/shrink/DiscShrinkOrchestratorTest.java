@@ -45,8 +45,11 @@ import java.util.List;
 import java.util.Map;
 
 import org.brts.common.m2ts.model.M2tsInfo;
+import org.brts.common.m2ts.model.M2tsDescriptor;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
+import org.brts.common.m2ts.model.M2tsTimingManifest;
 import org.brts.common.model.StreamCodingType;
+import org.brts.lowlevel.m2ts.PreservingM2tsClipWriter;
 import org.brts.lowlevel.model.clpi.ClipInfo;
 import org.brts.lowlevel.model.clpi.ClipStream;
 import org.brts.lowlevel.model.mpls.MoviePlaylist;
@@ -62,6 +65,7 @@ import org.brts.lowlevel.shrink.M2tsShrinkInventory;
 import org.brts.lowlevel.shrink.M2tsShrinkPlan;
 import org.brts.lowlevel.shrink.M2tsShrinkPlanner;
 import org.brts.lowlevel.shrink.MplsShrinkFilter;
+import org.brts.lowlevel.shrink.WholeM2tsConverter.M2tsConversionRequest;
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 import org.brts.lowlevel.writer.ClipInfoWriter;
 import org.brts.lowlevel.writer.MoviePlaylistWriter;
@@ -953,6 +957,124 @@ class DiscShrinkOrchestratorTest {
 	}
 
 	@Test
+	void pidFilteringUsesSourceCeilingAndRetainsResultAboveAllocation(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		var descriptor = new DiscShrinkDescriptor();
+		descriptor.setAudioLanguages(List.of());
+		var metadata = metadata(source, 900_000);
+		var prepared = mock(M2tsShrinkCache.Prepared.class, RETURNS_DEEP_STUBS);
+		when(prepared.cache().directory()).thenReturn(output.resolve(".brts-shrink/cache"));
+		when(prepared.cache().manifest().info()).thenReturn(metadata.info());
+		when(prepared.cache().timing().streams()).thenReturn(List.of(new M2tsTimingManifest.StreamTiming(0x1011,
+				"video.264", StreamCodingType.H264_AVC, 0L, null, List.of(), List.of())));
+		var plan = mock(M2tsShrinkPlan.class);
+		when(plan.decision()).thenReturn(M2tsShrinkPlan.Decision.AUDIO_PID_REMOVAL_FITS_ESTIMATE);
+		try (var resolvers = mockConstruction(M2tsShrinkInputResolver.class, (mock, context) -> {
+			when(mock.resolve(source, "00001")).thenReturn(metadata.inventory());
+		}); var caches = mockConstruction(M2tsShrinkCache.class, (mock, context) -> {
+			when(mock.prepare(eq(source), any(), any(), eq(output), any())).thenReturn(prepared);
+		}); var planners = mockConstruction(M2tsShrinkPlanner.class, (mock, context) -> {
+			when(mock.plan(any(), any(), any(), anyLong(), any())).thenReturn(plan);
+		}); var writers = mockConstruction(PreservingM2tsClipWriter.class, (mock, context) -> {
+			doAnswer(call -> {
+				M2tsDescriptor mux = call.getArgument(0);
+				assertThat(mux.getMaximumOutputBytes()).isEqualTo(15);
+				assertThat(mux.getStreams()).extracting(M2tsDescriptor.StreamEntry::getPid).containsExactly(0x1011);
+				Files.writeString(call.getArgument(1), "overshoot");
+				Files.copy(source.resolve("BDMV/CLIPINF/00001.clpi"), call.<Path>getArgument(2));
+				return null;
+			}).when(mock).write(any(), any(), any());
+		})) {
+			assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
+				throw new AssertionError("PID filtering must not encode");
+			}, (root, id) -> metadata).shrink(source, output, descriptor, 20, Engine.FFMPEG))
+					.isInstanceOf(IOException.class).hasMessageContaining("clips changed=1, failed reductions=0")
+					.hasMessageContaining("output=9 bytes, target=7 bytes, excess=2 bytes");
+			assertThat(writers.constructed()).hasSize(1);
+			assertThat(output.resolve("BDMV/STREAM/00001.m2ts")).hasContent("overshoot");
+		}
+	}
+
+	@Test
+	void laterUndershootCompensatesForRetainedClipAboveAllocation(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Files.copy(source.resolve("BDMV/STREAM/00001.m2ts"), source.resolve("BDMV/STREAM/00002.m2ts"));
+		Files.copy(source.resolve("BDMV/CLIPINF/00001.clpi"), source.resolve("BDMV/CLIPINF/00002.clpi"));
+		Path output = temp.resolve("output");
+		var descriptor = new DiscShrinkDescriptor();
+		descriptor.setAudioLanguages(List.of());
+		long fixed = 2 * Files.size(source.resolve("BDMV/CLIPINF/00001.clpi"));
+		var prepared = mock(M2tsShrinkCache.Prepared.class, RETURNS_DEEP_STUBS);
+		var plan = mock(M2tsShrinkPlan.class);
+		when(plan.decision()).thenReturn(M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED);
+		List<String> converted = new ArrayList<>();
+		try (var resolvers = mockConstruction(M2tsShrinkInputResolver.class, (mock, context) -> {
+			when(mock.resolve(eq(source), any())).thenAnswer(
+					call -> metadata(source, call.getArgument(1), 900_000, ClipInfo.APPLICATION_TYPE_MOVIE, false)
+							.inventory());
+		}); var caches = mockConstruction(M2tsShrinkCache.class, (mock, context) -> {
+			when(mock.prepare(eq(source), any(), any(), eq(output), any())).thenReturn(prepared);
+		}); var planners = mockConstruction(M2tsShrinkPlanner.class, (mock, context) -> {
+			when(mock.plan(any(), any(), any(), anyLong(), any())).thenReturn(plan);
+		}); var converters = mockConstruction(BatchWholeM2tsConverter.class, (mock, context) -> {
+			doAnswer(call -> {
+				M2tsConversionRequest request = call.getArgument(0);
+				assertThat(request.effectiveMaximumOutputBytes()).isEqualTo(15);
+				converted.add(request.clipId());
+				Files.writeString(output.resolve("BDMV/STREAM/" + request.clipId() + ".m2ts"),
+						request.clipId().equals("00001") ? "overshoot" : "ok");
+				Files.copy(source.resolve("BDMV/CLIPINF/" + request.clipId() + ".clpi"),
+						output.resolve("BDMV/CLIPINF/" + request.clipId() + ".clpi"));
+				return null;
+			}).when(mock).convert(any());
+		})) {
+			var result = new DiscShrinkOrchestrator(path -> {
+				throw new AssertionError("Conversion is mocked");
+			}, (root, id) -> metadata(root, id, 900_000, ClipInfo.APPLICATION_TYPE_MOVIE, false)).shrink(source, output,
+					descriptor, fixed + 14, Engine.FFMPEG);
+			assertThat(converted).containsExactly("00001", "00002");
+			assertThat(result.withinLimit()).isTrue();
+			assertThat(result.actualBytes()).isEqualTo(fixed + 11);
+			assertThat(result.diagnostics()).anySatisfy(s -> assertThat(s).contains("00001.m2ts completed reduction",
+					"output=9 bytes, target=7 bytes, excess=2 bytes"));
+			assertThat(output.resolve("BDMV/STREAM/00001.m2ts")).hasContent("overshoot");
+			assertThat(output.resolve("BDMV/STREAM/00002.m2ts")).hasContent("ok");
+		}
+	}
+
+	@Test
+	void validConversionLargerThanSourceRestoresOriginalPair(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		var descriptor = new DiscShrinkDescriptor();
+		descriptor.setAudioLanguages(List.of());
+		var counts = metadata(source, 900_000).inventory();
+		var prepared = mock(M2tsShrinkCache.Prepared.class, RETURNS_DEEP_STUBS);
+		var plan = mock(M2tsShrinkPlan.class);
+		when(plan.decision()).thenReturn(M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED);
+		try (var resolvers = mockConstruction(M2tsShrinkInputResolver.class, (mock, context) -> {
+			when(mock.resolve(source, "00001")).thenReturn(counts);
+		}); var caches = mockConstruction(M2tsShrinkCache.class, (mock, context) -> {
+			when(mock.prepare(eq(source), any(), any(), eq(output), any())).thenReturn(prepared);
+		}); var planners = mockConstruction(M2tsShrinkPlanner.class, (mock, context) -> {
+			when(mock.plan(any(), any(), any(), anyLong(), any())).thenReturn(plan);
+		}); var converters = mockConstruction(BatchWholeM2tsConverter.class, (mock, context) -> {
+			doAnswer(call -> {
+				Files.write(output.resolve("BDMV/STREAM/00001.m2ts"), new byte[16]);
+				Files.writeString(output.resolve("BDMV/CLIPINF/00001.clpi"), "converted clpi");
+				return null;
+			}).when(mock).convert(any());
+		})) {
+			assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
+			}, (root, id) -> metadata(root, 900_000)).shrink(source, output, descriptor, 20, Engine.FFMPEG))
+					.isInstanceOf(IOException.class).hasMessageContaining("clips changed=0, failed reductions=1")
+					.hasMessageContaining("larger than source");
+			assertOriginalPair(source, output);
+		}
+	}
+
+	@Test
 	void finalOverrunDistinguishesCompletedButOversizedReduction(@TempDir Path temp) throws Exception {
 		Path source = sourcePair(temp);
 		Path output = temp.resolve("output");
@@ -970,6 +1092,8 @@ class DiscShrinkOrchestratorTest {
 			when(mock.plan(eq(counts), eq("00001"), any(), anyLong(), eq(Engine.FFMPEG))).thenReturn(clipPlan);
 		}); var converters = mockConstruction(BatchWholeM2tsConverter.class, (mock, context) -> {
 			doAnswer(invocation -> {
+				M2tsConversionRequest request = invocation.getArgument(0);
+				assertThat(request.effectiveMaximumOutputBytes()).isEqualTo(15);
 				Files.writeString(output.resolve("BDMV/STREAM/00001.m2ts"), "still oversized");
 				Files.copy(source.resolve("BDMV/CLIPINF/00001.clpi"), output.resolve("BDMV/CLIPINF/00001.clpi"));
 				return null;

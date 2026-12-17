@@ -51,11 +51,11 @@ class ShrinkVideoBudgetTest {
 		String json = JsonMapperFactory.get().writeValueAsString(budget);
 		var restored = JsonMapperFactory.get().readValue(json, ShrinkVideoBudget.class);
 		assertThatThrownBy(restored::calculate).isInstanceOf(IOException.class).hasMessageContaining("4352");
-		Files.write(audio, new byte[100_000]);
+		Files.write(audio, dtsFrames(1000, 100));
 		int first = restored.calculate();
 		assertThat(first).isEqualTo(ShrinkBitrateBudget.availableBitrateKbps(1_000_000, 20_000, 90_000,
-				BigInteger.valueOf(1920 + (100_000L * 192 + 183) / 184)));
-		Files.write(audio, new byte[50_000]);
+				BigInteger.valueOf(1920 + 100L * 6 * 192)));
+		Files.write(audio, dtsFrames(1000, 50));
 		assertThat(restored.calculate()).isGreaterThan(first);
 		assertThat(JsonMapperFactory.get().writeValueAsString(restored)).isEqualTo(json);
 	}
@@ -63,7 +63,7 @@ class ShrinkVideoBudgetTest {
 	@Test
 	void lowerDtsCoreSizeRaisesVideoBudgetAndIgnoresRemovedStreams() throws Exception {
 		Path audio = temp.resolve("audio.dts");
-		Files.write(audio, new byte[96_000]);
+		Files.write(audio, dtsFrames(1000, 96));
 		var inventory = inventory();
 		var config = new M2tsShrinkConfig();
 		config.setAudioPids(List.of(0x1100));
@@ -79,7 +79,7 @@ class ShrinkVideoBudgetTest {
 	@Test
 	void belowMinimumEstimateCanRecoverAfterAudioReduction() throws Exception {
 		Path audio = temp.resolve("audio.dts");
-		Files.write(audio, new byte[96_000]);
+		Files.write(audio, dtsFrames(1000, 96));
 		var config = new M2tsShrinkConfig();
 		config.setAudioPids(List.of(0x1100));
 		config.setSubtitlePids(List.of(0x1200));
@@ -97,7 +97,7 @@ class ShrinkVideoBudgetTest {
 		Path audio = Files.createFile(temp.resolve("audio.dts"));
 		var budget = new ShrinkVideoBudget(100_000, 2000, 90_000, 0, Map.of(0x1100, audio.toString()));
 		assertThatThrownBy(budget::calculate).isInstanceOf(IOException.class).hasMessageContaining("empty");
-		Files.write(audio, new byte[100_000]);
+		Files.write(audio, dtsFrames(1000, 100));
 		assertThatThrownBy(budget::calculate).isInstanceOf(IOException.class).hasMessageContaining("below minimum");
 		Path link = Files.createSymbolicLink(temp.resolve("link.dts"), audio);
 		assertThatThrownBy(
@@ -108,14 +108,45 @@ class ShrinkVideoBudgetTest {
 	@Test
 	void sumsMultipleMeasuredStreamsAndPreservesPeakCapWithoutOverflow() throws Exception {
 		Path first = temp.resolve("first.dts"), second = temp.resolve("second.dts");
-		Files.write(first, new byte[96_001]);
-		Files.write(second, new byte[192_001]);
+		Files.write(first, dtsFrames(1000, 96));
+		Files.write(second, dtsFrames(2000, 96));
 		var files = Map.of(0x1100, first.toString(), 0x1101, second.toString());
 		var budget = new ShrinkVideoBudget(1_000_000, 20_000, 90_000, 1920, files);
-		long retained = 1920 + (96_001L * 192 + 183) / 184 + (192_001L * 192 + 183) / 184;
+		long retained = 1920 + 96L * (6 + 11) * 192;
 		assertThat(budget.calculate()).isEqualTo(
 				ShrinkBitrateBudget.availableBitrateKbps(1_000_000, 20_000, 90_000, BigInteger.valueOf(retained)));
 		assertThat(new ShrinkVideoBudget(Long.MAX_VALUE, 0, 90_000, 1920, files).calculate()).isEqualTo(40_000);
+	}
+
+	@Test
+	void copiedAudioUsesSourcePacketsWhileConvertedAudioUsesFrames() throws Exception {
+		Path audio = temp.resolve("audio.dts");
+		Files.write(audio, dtsFrames(2012, 20));
+		var config = new M2tsShrinkConfig();
+		config.setAudioDownconversions(Map.of(0x1100, M2tsShrinkConfig.AudioDownconversion.DTS));
+		var inventory = inventory();
+		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", config, 1_000_000, Engine.FFMPEG);
+		var budget = ShrinkVideoBudget.create(inventory, plan, Set.of(0x1011, 0x1100, 0x1101, 0x1200),
+				Map.of(0x1100, audio.toString()));
+		assertThat(budget.fixedNonvideoTransportBytes()).isEqualTo(110L * 192);
+		assertThat(budget.calculate()).isEqualTo(ShrinkBitrateBudget.availableBitrateKbps(1_000_000, 20_000, 90_000,
+				BigInteger.valueOf((110L + 20 * 12) * 192)));
+	}
+
+	/** Framing fixture: 512 samples at 48 kHz, arbitrary payload (not a decodable/CRC-checked stream). */
+	static byte[] dtsFrames(int size, int count) {
+		byte[] bytes = new byte[size * count];
+		for (int offset = 0; offset < bytes.length; offset += size) {
+			bytes[offset] = 0x7f;
+			bytes[offset + 1] = (byte) 0xfe;
+			bytes[offset + 2] = (byte) 0x80;
+			bytes[offset + 3] = 1;
+			bytes[offset + 5] = (byte) (15 << 2 | (size - 1) >>> 12);
+			bytes[offset + 6] = (byte) ((size - 1) >>> 4);
+			bytes[offset + 7] = (byte) ((size - 1) << 4);
+			bytes[offset + 8] = 13 << 2;
+		}
+		return bytes;
 	}
 
 	private M2tsShrinkInventory inventory() {

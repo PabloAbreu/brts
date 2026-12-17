@@ -35,7 +35,7 @@ import java.util.Objects;
 
 import org.brts.cli.BaseOptions;
 import org.brts.cli.FeatureRunner;
-import org.brts.common.json.JsonMapperFactory;
+import org.brts.cli.JsonInputOption;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.video.FrameRate;
 import org.brts.lowlevel.shrink.ShrinkVideoBudget;
@@ -93,8 +93,8 @@ public class VideoConvertCli {
 		@Option(name = "--bitrate-kbps", metaVar = "KBPS", usage = "Target bitrate in 1..40000; supply this OR one native quality option")
 		Integer bitrateKbps;
 
-		@Option(name = "--shrink-budget", metaVar = "FILE", usage = "Recalculate shrink video bitrate from measured converted audio before encoding")
-		File shrinkBudget;
+		@JsonInputOption(name = "--shrink-budget", metaVar = "FILE", usage = "Recalculate shrink video bitrate from measured converted audio before encoding")
+		ShrinkVideoBudget shrinkBudget;
 
 		/** Optional explicit rate-control mode, subject to engine support. */
 		@Option(name = "--rate-control", metaVar = "MODE", usage = "VBR, CBR, CRF, CQP, ICQ, LA_ICQ or QVBR (default: VBR with bitrate, otherwise native quality mode)")
@@ -150,7 +150,7 @@ public class VideoConvertCli {
 					throw new IllegalArgumentException(
 							"--shrink-budget requires --bitrate-kbps and CBR/VBR without native options");
 				}
-				var budget = JsonMapperFactory.get().readValue(opts.shrinkBudget, ShrinkVideoBudget.class);
+				var budget = opts.shrinkBudget;
 				int measured = budget.calculate();
 				log.info(
 						"Recalculated shrink video bitrate after audio reduction: estimated={} kbps, measured={} kbps, target={} bytes",

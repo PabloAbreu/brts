@@ -58,6 +58,17 @@ interpolation/drop/duplication; separately extracted audio must be adjusted.
 Hardware engines reject timing overrides/rate changes that they cannot perform
 reliably, rather than launching an implicit FFmpeg helper.
 
+## Disc-shrink size allocation
+
+Disc-shrink uses each clip's allocated bytes to calculate its video bitrate. Copied audio uses
+source PID packet counts; converted DTS core/AC-3 uses measured syncframes with PES headers and
+per-frame TS rounding, rather than whole-file payload expansion. Existing safety reserves remain.
+The allocation is not a hard per-clip size limit: a
+validated M2TS/CLPI pair above the allocation is retained if the M2TS is no larger than the source.
+The final disc measurement determines whether other clips' savings compensate. An over-budget
+disc reports failure while retaining successful reductions. Standalone M2TS shrink jobs continue
+to enforce their individual targets. Bitrate selection and encoder rate control are unchanged.
+
 ## Request and result
 
 Use one mutable `VideoConversionParams` POJO, with setters for:

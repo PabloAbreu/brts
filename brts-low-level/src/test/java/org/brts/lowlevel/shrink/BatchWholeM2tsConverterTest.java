@@ -141,6 +141,56 @@ class BatchWholeM2tsConverterTest {
 	}
 
 	@Test
+	void separateCeilingIsPersistedWithoutChangingVideoAllocation() throws Exception {
+		var original = cachedRequest(false);
+		var converter = cachedConverter(Engine.FFMPEG, new AtomicInteger());
+		var strict = converter.prepare(original);
+		var relaxed = new M2tsConversionRequest(original.inventory(), original.shrinkPlan(), original.config(),
+				original.destinationRoot(), null, original.clipId(), false, original.extractionCache(),
+				original.inventory().sourceBytes());
+		var disc = converter.prepare(relaxed);
+		assertThat(disc.workspace()).isNotEqualTo(strict.workspace());
+		assertThat(disc.targetBytes()).isEqualTo(strict.targetBytes());
+		assertThat(disc.videoBitrateKbps()).isEqualTo(strict.videoBitrateKbps());
+		assertThat(JsonMapperFactory.get().readValue(disc.muxDescriptor().toFile(), M2tsDescriptor.class)
+				.getMaximumOutputBytes()).isEqualTo(original.inventory().sourceBytes());
+		assertThat(JsonMapperFactory.get().readValue(strict.muxDescriptor().toFile(), M2tsDescriptor.class)
+				.getMaximumOutputBytes()).isEqualTo(original.shrinkPlan().targetBytes());
+		ExtractionCache.validate(original.extractionCache());
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,1000001,false", "true,1000001,true", "true,2000000,true", "true,2000001,false",
+			"true,0,false" })
+	void publishedSizeUsesExplicitCeilingOrStrictDefault(boolean relaxed, int outputBytes, boolean accepted)
+			throws Exception {
+		var original = request();
+		var request = new M2tsConversionRequest(original.inventory(), original.shrinkPlan(), original.config(),
+				original.destinationRoot(), null, original.clipId(), false, null,
+				relaxed ? original.inventory().sourceBytes() : null);
+		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
+			Files.write(request.destinationRoot().resolve("BDMV/STREAM/00001.m2ts"), new byte[outputBytes]);
+			Files.write(request.destinationRoot().resolve("BDMV/CLIPINF/00001.clpi"), new byte[1]);
+		}, path -> metadata());
+		if (accepted) {
+			assertThat(converter.convert(request).outputBytes()).isEqualTo(outputBytes);
+		} else {
+			assertThatThrownBy(() -> converter.convert(request)).isInstanceOf(IOException.class)
+					.hasMessageContaining("maximum output byte limit");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(longs = { 0, -1 })
+	void rejectsNonpositiveExplicitCeiling(long ceiling) throws Exception {
+		var original = request();
+		assertThatThrownBy(() -> new M2tsConversionRequest(original.inventory(), original.shrinkPlan(),
+				original.config(), original.destinationRoot(), null, original.clipId(), false, null, ceiling))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("maximumOutputBytes must be positive");
+	}
+
+	@Test
 	void executorFailurePropagatesWithoutPublishing() throws Exception {
 		var request = request();
 		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {

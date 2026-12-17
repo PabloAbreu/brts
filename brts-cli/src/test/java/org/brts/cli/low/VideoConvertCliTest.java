@@ -74,30 +74,52 @@ class VideoConvertCliTest {
 			calls.add(params);
 			return new VideoConversionResult(params.getOutputPath(), null, List.of(), Compliance.BEST_EFFORT);
 		});
-		ConvertOptions opts = new ConvertOptions();
-		new CmdLineParser(opts)
-				.parseArgument(arguments("--bitrate-kbps", "1000", "--shrink-budget", descriptor.toString()));
-		assertThatThrownBy(() -> runner.execute(opts)).isInstanceOf(IOException.class);
+		String[] args = arguments("--bitrate-kbps", "1000", "--shrink-budget", descriptor.toString());
+		assertThatThrownBy(() -> runner.run(args)).isInstanceOf(IOException.class);
 		assertThat(calls).isEmpty();
-		Files.write(audio, new byte[100_000]);
-		runner.execute(opts);
+		writeAc3Frames(audio, 100);
+		runner.run(args);
 		assertThat(calls.getFirst().getBitrateKbps()).isEqualTo(budget.calculate()).isGreaterThan(1000);
-		Files.write(audio, new byte[50_000]);
-		runner.execute(opts);
+		writeAc3Frames(audio, 50);
+		runner.run(args);
 		assertThat(calls.get(1).getBitrateKbps()).isGreaterThan(calls.getFirst().getBitrateKbps());
-		assertThat(opts.bitrateKbps).isEqualTo(1000);
+	}
+
+	private static void writeAc3Frames(Path audio, int count) throws IOException {
+		byte[] bytes = new byte[768 * count];
+		for (int offset = 0; offset < bytes.length; offset += 768) {
+			bytes[offset] = 0x0b;
+			bytes[offset + 1] = 0x77;
+			bytes[offset + 4] = 20; // 192 kbps at 48 kHz
+			bytes[offset + 5] = 8 << 3;
+		}
+		Files.write(audio, bytes);
 	}
 
 	@Test
 	void measuredBudgetRejectsQualityOptionsBeforeEncoding() throws Exception {
-		ConvertOptions opts = new ConvertOptions();
-		new CmdLineParser(opts).parseArgument(arguments("--bitrate-kbps", "1000", "--shrink-budget",
-				temp.resolve("missing-budget.json").toString(), "--engine-option", "crf=20"));
+		Path descriptor = temp.resolve("video-budget.json");
+		JsonMapperFactory.get().writeValue(descriptor.toFile(), new ShrinkVideoBudget(1_000_000, 20_000, 90_000, 0,
+				Map.of(0x1100, temp.resolve("audio.dts").toString())));
 		Convert runner = new Convert(params -> {
 			throw new AssertionError("Invalid budget options must not encode");
 		});
-		assertThatThrownBy(() -> runner.execute(opts)).isInstanceOf(IllegalArgumentException.class)
+		assertThatThrownBy(() -> runner.run(arguments("--bitrate-kbps", "1000", "--shrink-budget",
+				descriptor.toString(), "--engine-option", "crf=20"))).isInstanceOf(IllegalArgumentException.class)
 				.hasMessageContaining("--shrink-budget");
+	}
+
+	@Test
+	void invalidShrinkBudgetFailsDuringArgumentParsing() throws Exception {
+		Path descriptor = temp.resolve("invalid-budget.json");
+		Files.writeString(descriptor, "not json");
+		Convert runner = new Convert(params -> {
+			throw new AssertionError("Invalid budget must not encode");
+		});
+		assertThatThrownBy(() -> runner.run(
+				arguments("--no-exit-on-failure", "--bitrate-kbps", "1000", "--shrink-budget", descriptor.toString())))
+				.isInstanceOf(CmdLineException.class).hasMessageContaining("Failed to parse JSON input")
+				.hasMessageContaining(descriptor.toString());
 	}
 
 	private static String[] arguments(String... extra) {
@@ -272,7 +294,8 @@ class VideoConvertCliTest {
 		}
 		assertThat(output.toString(StandardCharsets.UTF_8)).contains("video-convert", "--input", "--output", "--codec",
 				"--engine", "--executable", "--width", "--height", "--frame-rate", "--source-frame-rate",
-				"--bitrate-kbps", "--rate-control", "--engine-option", "--overwrite", "--timeout-seconds");
+				"--bitrate-kbps", "--shrink-budget", "--rate-control", "--engine-option", "--overwrite",
+				"--timeout-seconds");
 		assertThat(output.toString(StandardCharsets.UTF_8)).doesNotContain("--no-banner", "--error-details");
 	}
 

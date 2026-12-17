@@ -67,8 +67,14 @@ class CliMetadataParserTest {
 				.filter(command -> command.path().equals("low video-convert")).findFirst().orElseThrow();
 		assertThat(convertVideo.options()).extracting("name").containsExactly("--error-details", "--no-banner",
 				"--no-exit-on-failure", "--input", "--output", "--codec", "--engine", "--executable", "--width",
-				"--height", "--frame-rate", "--source-frame-rate", "--bitrate-kbps", "--rate-control",
-				"--engine-option", "--overwrite", "--timeout-seconds");
+				"--height", "--frame-rate", "--source-frame-rate", "--bitrate-kbps", "--shrink-budget",
+				"--rate-control", "--engine-option", "--overwrite", "--timeout-seconds");
+		assertThat(convertVideo.options()).filteredOn(option -> option.name().equals("--shrink-budget")).singleElement()
+				.satisfies(option -> {
+					assertThat(option.javaType()).isEqualTo("org.brts.lowlevel.shrink.ShrinkVideoBudget");
+					assertThat(option.inputTypeRef()).isEqualTo("org.brts.lowlevel.shrink.ShrinkVideoBudget");
+				});
+		assertThat(metadata.types()).containsKey("org.brts.lowlevel.shrink.ShrinkVideoBudget");
 		assertThat(convertVideo.options()).filteredOn(option -> option.name().equals("--engine-option")).singleElement()
 				.satisfies(option -> {
 					assertThat(option.javaType()).isEqualTo("java.util.List<java.lang.String>");

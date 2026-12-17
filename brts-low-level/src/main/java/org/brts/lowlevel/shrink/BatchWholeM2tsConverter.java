@@ -215,7 +215,7 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		descriptor.setSourceClpiSha256(sourceClpiSha256);
 		descriptor.setTimingManifest(extracted.resolve(M2tsTimingManifest.FILE_NAME).toString());
 		descriptor.setExtractionCacheReference(request.extractionCache());
-		descriptor.setMaximumOutputBytes(plan.targetBytes());
+		descriptor.setMaximumOutputBytes(request.effectiveMaximumOutputBytes());
 		List<M2tsDescriptor.StreamEntry> streams = new ArrayList<>();
 		List<BatchStep> audioConversionSteps = new ArrayList<>();
 		Map<Integer, String> convertedAudioFiles = new TreeMap<>();
@@ -346,8 +346,10 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		}
 		writeNew(outputRoot, batch, job);
 		return new M2tsConversionPlan(engine, plan.targetBytes(), bitrate, batch, mux, output, clpi, work, List.of(
-				"Budget reserves planner safety, retained nonvideo packet bytes, 2% fresh mux overhead and 192/184 video expansion; converted audio is measured before video encoding.",
-				"Final size is authoritative; no automatic retry. tsMuxeR is required at execution; workspace is retained."));
+				"Budget reserves planner safety, copied nonvideo source packet bytes, 2% fresh mux overhead and 192/184 video expansion; converted audio frames include PES headers and per-frame packet rounding before video encoding.",
+				"Planning target=" + plan.targetBytes() + " bytes; hard output ceiling="
+						+ request.effectiveMaximumOutputBytes()
+						+ " bytes. No automatic retry. tsMuxeR is required at execution; workspace is retained."));
 	}
 
 	@Override
@@ -358,8 +360,9 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 			throw new IOException("Batch did not publish the M2TS/CLPI pair");
 		}
 		long size = Files.size(plan.outputPath());
-		if (size <= 0 || size > plan.targetBytes()) {
-			throw new IOException("Published output violates target byte limit");
+		if (size <= 0 || size > request.effectiveMaximumOutputBytes()) {
+			throw new IOException("Published output violates maximum output byte limit: " + size + " bytes, limit="
+					+ request.effectiveMaximumOutputBytes());
 		}
 		return new M2tsConversionResult(plan.outputPath(), plan.outputClpi(), size, plan);
 	}
@@ -407,15 +410,15 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 	}
 
 	private record JobKey(ExtractionCache.Reference reference, long targetBytes, Engine engine, int bitrateKbps,
-			boolean videoConversion, boolean computeSha256, List<Integer> audioPids, List<Integer> subtitlePids,
-			Map<Integer, M2tsShrinkConfig.AudioDownconversion> audioDownconversions) {
+			boolean videoConversion, boolean computeSha256, long maximumOutputBytes, List<Integer> audioPids,
+			List<Integer> subtitlePids, Map<Integer, M2tsShrinkConfig.AudioDownconversion> audioDownconversions) {
 	}
 
 	private String jobKey(M2tsConversionRequest request, int bitrate) throws IOException {
 		var config = request.config();
 		var key = new JobKey(request.extractionCache(), request.shrinkPlan().targetBytes(), engine, bitrate,
 				request.shrinkPlan().decision() == M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED,
-				request.computeSha256(),
+				request.computeSha256(), request.effectiveMaximumOutputBytes(),
 				config.getAudioPids() == null ? null : config.getAudioPids().stream().sorted().toList(),
 				config.getSubtitlePids() == null ? null : config.getSubtitlePids().stream().sorted().toList(),
 				config.getAudioDownconversions() == null ? Map.of() : new TreeMap<>(config.getAudioDownconversions()));

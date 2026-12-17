@@ -31,7 +31,10 @@ import java.nio.file.Path;
 import java.util.Map;
 import java.util.Set;
 
+import lombok.extern.slf4j.Slf4j;
+
 /** Immutable execution-time budget: converted audio is measured only after its batch steps finish. */
+@Slf4j
 public record ShrinkVideoBudget(long targetBytes, long safetyReserveBytes, long duration90k,
 		long fixedNonvideoTransportBytes, Map<Integer, String> convertedAudioFiles) {
 	public ShrinkVideoBudget {
@@ -62,7 +65,7 @@ public record ShrinkVideoBudget(long targetBytes, long safetyReserveBytes, long 
 				convertedAudioFiles);
 	}
 
-	/** Keeps transport expansion and both existing safety allowances; never uses nominal audio bitrates. */
+	/** Measures converted syncframes; copied tracks use source packets and both safety allowances remain. */
 	public int calculate() throws IOException {
 		BigInteger retained = BigInteger.valueOf(fixedNonvideoTransportBytes);
 		for (var entry : convertedAudioFiles.entrySet()) {
@@ -74,10 +77,19 @@ public record ShrinkVideoBudget(long targetBytes, long safetyReserveBytes, long 
 			if (size <= 0) {
 				throw new IOException("Missing or empty converted audio for PID " + entry.getKey() + ": " + audio);
 			}
-			// Round up the elementary-stream transport expansion. Fresh PES/PSI costs remain reserved separately.
-			BigInteger transport = BigInteger.valueOf(size).multiply(BigInteger.valueOf(192))
-					.add(BigInteger.valueOf(183)).divide(BigInteger.valueOf(184));
-			retained = retained.add(transport);
+			ConvertedAudioTransportBudget.Estimate estimate;
+			try {
+				estimate = ConvertedAudioTransportBudget.measure(audio);
+			} catch (IOException e) {
+				throw new IOException("Cannot budget converted audio PID " + entry.getKey() + ": " + e.getMessage(), e);
+			}
+			log.info(
+					"Converted audio budget: PID={}, codec={}, frames={}, elementary={} bytes, transport={} bytes, "
+							+ "packetization overhead={} bytes, unused payload={} bytes",
+					entry.getKey(), estimate.codec(), estimate.frames(), estimate.elementaryBytes(),
+					estimate.transportBytes(), estimate.transportBytes() - estimate.elementaryBytes(),
+					estimate.unusedPayloadBytes());
+			retained = retained.add(BigInteger.valueOf(estimate.transportBytes()));
 		}
 		int bitrate = ShrinkBitrateBudget.availableBitrateKbps(targetBytes, safetyReserveBytes, duration90k, retained);
 		int minimum = ShrinkBitrateBudget.minimumBitrateKbps();

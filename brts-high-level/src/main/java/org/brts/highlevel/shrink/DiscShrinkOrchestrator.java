@@ -216,17 +216,25 @@ public final class DiscShrinkOrchestrator {
 					log.info("Converting {}.m2ts using {} (decision={})", clipId, engine, clipShrink.decision());
 					WholeM2tsConverter converter = new BatchWholeM2tsConverter(engine, batchExecutor);
 					converter.convert(new WholeM2tsConverter.M2tsConversionRequest(counts, clipShrink, config,
-							destination, null, clipId, false, prepared.cache().reference()));
+							destination, null, clipId, false, prepared.cache().reference(), clipPlan.sourceBytes()));
 				}
 				if (!Files.isRegularFile(outputM2ts) || !Files.isRegularFile(outputClpi)) {
 					throw new IOException("Conversion did not produce a complete M2TS/CLPI pair");
 				}
+				long outputBytes = Files.size(outputM2ts);
+				if (outputBytes <= 0 || outputBytes > clipPlan.sourceBytes()) {
+					throw new IOException("Converted M2TS is empty or larger than source: output=" + outputBytes
+							+ " bytes, source=" + clipPlan.sourceBytes() + " bytes");
+				}
 				Map<Integer, AudioAttributes> actualAudio = actualAudioAttributes(outputClpi,
 						clipPlan.audioDownconversions(), inventory.metadata().get(clipId).inventory());
-				long outputBytes = Files.size(outputM2ts);
 				log.info("Finished {}.m2ts: source={} bytes, output={} bytes, saved={} bytes", clipId,
 						clipPlan.sourceBytes(), outputBytes, clipPlan.sourceBytes() - outputBytes);
 				if (outputBytes > clipPlan.targetBytes()) {
+					log.warn(
+							"Retaining {}.m2ts above its planned allocation: output={} bytes, target={} bytes; "
+									+ "the completed disc determines budget compliance",
+							clipId, outputBytes, clipPlan.targetBytes());
 					diagnostics
 							.add("Clip " + clipId + ".m2ts completed reduction but exceeded its planned budget: output="
 									+ outputBytes + " bytes, target=" + clipPlan.targetBytes() + " bytes, excess="
@@ -581,7 +589,8 @@ public final class DiscShrinkOrchestrator {
 		descriptor.setSourceClpi(inventory.clpiPath().toString());
 		descriptor.setTimingManifest(cache.directory().resolve(M2tsTimingManifest.FILE_NAME).toString());
 		descriptor.setExtractionCacheReference(cache.reference());
-		descriptor.setMaximumOutputBytes(plan.targetBytes());
+		// Disc allocations guide planning; a valid remux may borrow from other clips' savings.
+		descriptor.setMaximumOutputBytes(plan.sourceBytes());
 		Set<Integer> pids = new HashSet<>(plan.retainedAudioPids());
 		pids.addAll(plan.retainedSubtitlePids());
 		retainedVideoTracks(inventory.tracks()).stream().map(M2tsShrinkInventory.Track::pid).forEach(pids::add);

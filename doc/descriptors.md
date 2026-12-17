@@ -60,8 +60,28 @@ manifest already exists in the cache before execution.
 
 Audio output bytes are estimated before video bitrate allocation: AC-3 uses the selected profile
 rate and duration, while DTS core is budgeted at 1,509 kbps. Existing transport/mux reserves are
-applied separately. These are estimates, not size guarantees; final oversize output is rejected
-without an automatic retry.
+applied separately. These are estimates, not size guarantees. When audio and video are converted,
+the generated video step scans converted DTS core or AC-3 syncframes before recalculating the video
+bitrate. Each frame is estimated as one PES with a 17-byte PTS/new-style audio header, rounded up
+to 184-byte TS payloads and charged at 192 bytes per M2TS packet. Variable frame sizes are rounded
+individually; malformed, unsupported or truncated framing fails before video encoding. This models
+the preservation tsMuxeR options, not all possible muxers or DTS-HD/E-AC-3 formats. Copied audio
+and subtitles retain their source PID packet-count estimates. Planner safety and fresh mux
+reserves remain unchanged; per-PID logs report frames, elementary/transport bytes and unused
+payload capacity. The budget descriptor shape is unchanged and resume remeasures the current
+converted audio. Standalone `m2ts-shrink` rejects
+final output above its target without an automatic retry.
+
+For `disc-shrink`, each clip target is a planning allocation, not an individual publication limit.
+Valid converted or PID-filtered pairs above their allocation are retained when the M2TS is no
+larger than its source; savings on other clips can compensate. The generated preservation
+descriptor uses the source M2TS size as its hard `maximumOutputBytes`, while video budgeting
+still uses the allocated target. Larger-than-source outputs and genuine conversion/validation
+failures restore the original pair. After all clips and metadata updates, the completed disc is
+measured against the disc target. If it is still too large, the command fails but retains the
+completed output, including successful reductions. No automatic re-encoding or redistribution
+is performed. Job keys distinguish output ceilings; existing generated batches keep their
+recorded limits and are not automatically migrated by `--resume`.
 
 The generated `M2tsDescriptor` enables opt-in preservation using **all four** fields:
 `sourceM2ts` and `sourceClpi` (original pair), `timingManifest` (timed extraction manifest),
