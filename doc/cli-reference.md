@@ -126,6 +126,16 @@ applies to conversion failures or reductions that exceed their budgets.
 The source is not modified. `--engine` accepts the same engines as `low m2ts-shrink`; when omitted,
 the configured `brts.video.converter.engine` is used.
 
+Use `--dry-run` to perform the inventory, safety preflights, allocation and feasibility validation
+without copying or reducing disc files. The validated plan is written to
+`TARGET/.brts-shrink/disc-shrink-plan.json`; inspect or adjust its per-clip allocations, then invoke
+the same command with `--resume` (and without `--dry-run`) to execute that plan. Resume validates the
+saved input/output roots, target, engine, descriptor and source-file identities, then skips inventory
+and disc-level replanning. The output directory must contain only the saved plan workspace before
+resume; this is a plan-to-execution handoff, not recovery from an interrupted copy or conversion.
+`--dry-run` and `--resume` cannot be used together. A dry-run does not predict final encoded sizes;
+normal final output-size enforcement still applies during resume.
+
 A clip below the configured floor is copied as its
 original M2TS/CLPI pair, without audio or subtitle changes or clip/playlist metadata changes for
 that skip. Other clips can still be reduced, but budgets are not redistributed. The disc may

@@ -169,6 +169,12 @@ public class HighLevelCli {
 
 		@Option(name = "--engine", usage = "Video conversion engine (FFMPEG, NVENCC, VCEENCC, QSVENCC)")
 		Engine engine;
+
+		@Option(name = "--dry-run", usage = "Inventory and validate the shrink plan, then save it without copying or reducing files")
+		boolean dryRun;
+
+		@Option(name = "--resume", usage = "Load the saved --dry-run plan and execute it without inventory or disc-level replanning")
+		boolean resume;
 	}
 
 	public static class DiscShrink extends FeatureRunner<DiscShrinkOptions> {
@@ -198,8 +204,13 @@ public class HighLevelCli {
 				}
 			});
 			var result = orchestrator.shrink(opts.input, opts.output,
-					opts.descriptor == null ? new DiscShrinkDescriptor() : opts.descriptor, opts.targetBytes, engine);
-			System.out.println("Disc shrink complete: " + result.actualBytes() + " bytes at " + result.output());
+					opts.descriptor == null ? new DiscShrinkDescriptor() : opts.descriptor, opts.targetBytes, engine,
+					opts.dryRun, opts.resume);
+			if (result.dryRun()) {
+				System.out.println("Disc shrink plan saved to " + result.planFile());
+			} else {
+				System.out.println("Disc shrink complete: " + result.actualBytes() + " bytes at " + result.output());
+			}
 			for (String diagnostic : result.diagnostics()) {
 				System.err.println("Warning: " + diagnostic);
 			}

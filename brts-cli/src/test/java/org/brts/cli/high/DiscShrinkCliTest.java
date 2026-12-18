@@ -44,6 +44,6 @@ class DiscShrinkCliTest {
 		new HighLevelCli.DiscShrink().printUsage(new PrintStream(bytes));
 		String usage = bytes.toString().replaceAll("\\s+", " ");
 		assertThat(usage).contains("--input").contains("--output").contains("--descriptor").contains("--target-bytes")
-				.contains("--engine");
+				.contains("--engine").contains("--dry-run").contains("--resume");
 	}
 }

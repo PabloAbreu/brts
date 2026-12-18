@@ -48,6 +48,7 @@ import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsDescriptor;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
+import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.model.StreamCodingType;
 import org.brts.lowlevel.m2ts.PreservingM2tsClipWriter;
 import org.brts.lowlevel.model.clpi.ClipInfo;
@@ -609,6 +610,158 @@ class DiscShrinkOrchestratorTest {
 		assertThat(result.withinLimit()).isTrue();
 		assertThat(result.actualBytes()).isEqualTo(5);
 		assertThat(output.resolve("BDMV/index.bdmv")).hasContent("index");
+	}
+
+	@Test
+	void dryRunPersistsPlanWithoutCopyingAndResumeLoadsItWithoutDiscovery(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		var discovered = new java.util.concurrent.atomic.AtomicInteger();
+		var dryRun = new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("A fitting plan must not execute a conversion");
+		}, (root, id) -> {
+			discovered.incrementAndGet();
+			return metadata(root, 900_000);
+		}).shrink(source, output, new DiscShrinkDescriptor(), 10_000, Engine.FFMPEG, true, false);
+
+		assertThat(dryRun.dryRun()).isTrue();
+		assertThat(dryRun.planFile()).isEqualTo(output.resolve(".brts-shrink/disc-shrink-plan.json"));
+		assertThat(dryRun.planFile()).isRegularFile();
+		assertThat(output.resolve("BDMV")).doesNotExist();
+		assertThat(discovered.get()).isEqualTo(1);
+		assertThat(Files.readString(dryRun.planFile())).contains("\"schemaVersion\" : 1", "00001");
+		var planJson = JsonMapperFactory.get().readTree(dryRun.planFile().toFile());
+		((com.fasterxml.jackson.databind.node.ObjectNode) planJson.path("plan").path("clips").path("00001"))
+				.put("targetBytes", 14);
+		JsonMapperFactory.get().writeValue(dryRun.planFile().toFile(), planJson);
+
+		var resumed = new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("Fitting clips must not execute a conversion");
+		}, (root, id) -> {
+			throw new AssertionError("Resume must not rediscover clips");
+		}).shrink(source, output, new DiscShrinkDescriptor(), 10_000, Engine.FFMPEG, false, true);
+
+		assertThat(resumed.dryRun()).isFalse();
+		assertThat(resumed.withinLimit()).isTrue();
+		assertThat(resumed.diagnostics()).anySatisfy(diagnostic -> assertThat(diagnostic).contains("target=14 bytes"));
+		assertOriginalPair(source, output);
+		assertThat(output.resolve(".brts-shrink")).doesNotExist();
+	}
+
+	@Test
+	void resumeRejectsChangedSourceBeforeCopying(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("No conversion expected");
+		}, (root, id) -> metadata(root, 900_000)).shrink(source, output, new DiscShrinkDescriptor(), 10_000,
+				Engine.FFMPEG, true, false);
+		Files.writeString(source.resolve("BDMV/STREAM/00001.m2ts"), "modified source stream");
+
+		assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("No conversion expected");
+		}, (root, id) -> {
+			throw new AssertionError("Resume must not rediscover clips");
+		}).shrink(source, output, new DiscShrinkDescriptor(), 10_000, Engine.FFMPEG, false, true))
+				.isInstanceOf(IOException.class).hasMessageContaining("Source disc files changed");
+		assertThat(output.resolve("BDMV")).doesNotExist();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void resumeAcceptsPlansWithUnchangedClips(boolean mixed, @TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		if (mixed) {
+			Files.copy(source.resolve("BDMV/STREAM/00001.m2ts"), source.resolve("BDMV/STREAM/00002.m2ts"));
+			Files.copy(source.resolve("BDMV/CLIPINF/00001.clpi"), source.resolve("BDMV/CLIPINF/00002.clpi"));
+		}
+		Path output = temp.resolve("output");
+		var dryRun = new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("No conversion expected");
+		}, (root, id) -> metadata(root, mixed && id.equals("00002") ? 900_000 : 0)).shrink(source, output,
+				new DiscShrinkDescriptor(), 10_000, Engine.FFMPEG, true, false);
+		var json = JsonMapperFactory.get().readTree(dryRun.planFile().toFile());
+		assertThat(json.path("plan").path("fixedBytes").asLong())
+				.isGreaterThan(json.path("inventory").path("fixedBytes").asLong());
+		if (mixed) {
+			assertThat(json.path("plan").path("clips").path("00002").path("reducible").asBoolean()).isTrue();
+		}
+
+		var result = new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("No conversion expected");
+		}, (root, id) -> {
+			throw new AssertionError("Resume must not rediscover clips");
+		}).shrink(source, output, new DiscShrinkDescriptor(), 10_000, Engine.FFMPEG, false, true);
+		assertThat(result.withinLimit()).isTrue();
+		assertOriginalPair(source, output);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "plan", "inventory", "diagnostics", "sourceFiles", "plan.targetBytes", "plan.clips",
+			"inventory.clips", "fixedBytes", "clipTarget", "clipId", "inventoryMismatch" })
+	void resumeReportsSpecificPlanProblem(String problem, @TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		var orchestrator = new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("No conversion expected");
+		}, (root, id) -> metadata(root, 900_000));
+		Path planFile = orchestrator
+				.shrink(source, output, new DiscShrinkDescriptor(), 10_000, Engine.FFMPEG, true, false).planFile();
+		var json = (com.fasterxml.jackson.databind.node.ObjectNode) JsonMapperFactory.get().readTree(planFile.toFile());
+		var plan = (com.fasterxml.jackson.databind.node.ObjectNode) json.path("plan");
+		var inventory = (com.fasterxml.jackson.databind.node.ObjectNode) json.path("inventory");
+		var clips = (com.fasterxml.jackson.databind.node.ObjectNode) plan.path("clips");
+		var clip = (com.fasterxml.jackson.databind.node.ObjectNode) clips.path("00001");
+		String expected = switch (problem) {
+		case "plan", "inventory", "diagnostics", "sourceFiles" -> {
+			json.putNull(problem);
+			yield "missing " + problem;
+		}
+		case "plan.targetBytes" -> {
+			plan.put("targetBytes", 9999);
+			yield "plan.targetBytes mismatch: plan=9999, expected=10000";
+		}
+		case "plan.clips" -> {
+			plan.putNull("clips");
+			yield "missing plan.clips";
+		}
+		case "inventory.clips" -> {
+			inventory.putNull("clips");
+			yield "inventory.clips";
+		}
+		case "fixedBytes" -> {
+			plan.put("fixedBytes", plan.path("fixedBytes").asLong() + 1);
+			yield "fixed bytes mismatch: plan=";
+		}
+		case "clipTarget" -> {
+			clip.put("targetBytes", -1);
+			yield "Invalid target for clip 00001: target=-1";
+		}
+		case "clipId" -> {
+			clip.put("clipId", "00002");
+			yield "mismatched clip entry for 00001";
+		}
+		case "inventoryMismatch" -> {
+			clips.remove("00001");
+			yield "missing from plan=[00001]";
+		}
+		default -> throw new AssertionError(problem);
+		};
+		JsonMapperFactory.get().writeValue(planFile.toFile(), json);
+
+		assertThatThrownBy(() -> orchestrator.shrink(source, output, new DiscShrinkDescriptor(), 10_000, Engine.FFMPEG,
+				false, true)).isInstanceOf(IOException.class).hasMessageContaining(expected)
+				.hasMessageContaining(planFile.toString()).hasMessageContaining("--dry-run")
+				.hasMessageContaining("empty output directory");
+		assertThat(output.resolve("BDMV")).doesNotExist();
+	}
+
+	@Test
+	void rejectsDryRunAndResumeTogetherBeforeAccessingInput(@TempDir Path temp) {
+		assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
+		}).shrink(temp.resolve("missing-input"), temp.resolve("output"), new DiscShrinkDescriptor(), 100, Engine.FFMPEG,
+				true, true)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("--dry-run and --resume are incompatible");
 	}
 
 	@Test

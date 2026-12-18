@@ -30,6 +30,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -43,8 +44,10 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.m2ts.TargetRootWorkspace;
 import org.brts.common.m2ts.model.M2tsDescriptor;
+import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
 import org.brts.common.model.StreamCodingType;
 import org.brts.lowlevel.m2ts.AtcDeltaPreservation;
@@ -70,11 +73,18 @@ import org.brts.lowlevel.shrink.MplsShrinkFilter.AudioAttributes;
 import org.brts.lowlevel.shrink.WholeM2tsConverter;
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.SerializationFeature;
+
 import lombok.extern.slf4j.Slf4j;
 
 /** Executes a conservative whole-disc shrink campaign into a separate output root. */
 @Slf4j
 public final class DiscShrinkOrchestrator {
+	private static final int PLAN_SCHEMA_VERSION = 1;
+	private static final String WORK_DIRECTORY = ".brts-shrink";
+	private static final String PLAN_FILE_NAME = "disc-shrink-plan.json";
+
 	private final WholeM2tsConverter.BatchExecutor batchExecutor;
 	private final M2tsShrinkCache.Discovery discovery;
 	private final MetadataPublisher publisher;
@@ -96,6 +106,14 @@ public final class DiscShrinkOrchestrator {
 
 	public Result shrink(Path input, Path output, DiscShrinkDescriptor descriptor, long targetBytes, Engine engine)
 			throws IOException {
+		return shrink(input, output, descriptor, targetBytes, engine, false, false);
+	}
+
+	public Result shrink(Path input, Path output, DiscShrinkDescriptor descriptor, long targetBytes, Engine engine,
+			boolean dryRun, boolean resume) throws IOException {
+		if (dryRun && resume) {
+			throw new IllegalArgumentException("--dry-run and --resume are incompatible");
+		}
 		Path source = input.toRealPath();
 		Path destination = TargetRootWorkspace.canonical(output);
 		if (!Files.isDirectory(source.resolve("BDMV"))) {
@@ -107,7 +125,12 @@ public final class DiscShrinkOrchestrator {
 		if (destination.startsWith(source) || source.startsWith(destination)) {
 			throw new IOException("Input and output disc roots must be separate");
 		}
-		if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
+		if (resume) {
+			if (!Files.isDirectory(destination, LinkOption.NOFOLLOW_LINKS)) {
+				throw new IOException("--resume requires the output directory created by --dry-run: " + destination);
+			}
+			validateResumeOutput(destination);
+		} else if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
 			if (!Files.isDirectory(destination)) {
 				throw new IOException("Output must be a nonexistent or empty directory: " + destination);
 			}
@@ -126,21 +149,41 @@ public final class DiscShrinkOrchestrator {
 		log.info("Starting disc shrink: input={}, output={}, target={} bytes, engine={}", source, destination,
 				targetBytes, engine);
 		List<String> diagnostics = new ArrayList<>();
-		log.info("Scanning disc clips and playlists for reducible files");
-		Inventory inventory = inventory(source, diagnostics);
-		DiscShrinkPlanner planner = new DiscShrinkPlanner();
-		List<DiscShrinkPlanner.Clip> planningClips = inventory.clips();
+		Inventory inventory;
 		DiscShrinkPlanner.Plan plan;
-		while (true) {
-			plan = planner.plan(descriptor, inventory.playlists(), planningClips, inventory.fixedBytes(), targetBytes);
-			Set<String> unsafe = preflightAudio(inventory, plan, diagnostics);
-			if (unsafe.isEmpty()) {
-				break;
+		if (resume) {
+			PlanSnapshot saved = readPlan(planPath(destination));
+			try {
+				plan = validatePlan(saved, source, destination, descriptor, targetBytes, engine);
+			} catch (IOException e) {
+				throw new IOException(e.getMessage() + "; plan: " + planPath(destination)
+						+ "; check the resume options or create a new plan with --dry-run in an empty output directory",
+						e);
 			}
-			planningClips = planningClips.stream()
-					.map(clip -> unsafe.contains(clip.id()) ? new DiscShrinkPlanner.Clip(clip.id(), clip.sourceBytes(),
-							clip.streams(), clip.hasEmbeddedIgs(), false) : clip)
-					.toList();
+			validateSourceFiles(source, saved.sourceFiles());
+			inventory = restoreInventory(saved.inventory(), source);
+			diagnostics.addAll(saved.diagnostics());
+			log.info("Loaded saved disc shrink plan from {}", planPath(destination));
+		} else {
+			log.info("Scanning disc clips and playlists for reducible files");
+			inventory = inventory(source, diagnostics);
+			DiscShrinkPlanner planner = new DiscShrinkPlanner();
+			List<DiscShrinkPlanner.Clip> planningClips = inventory.clips();
+			while (true) {
+				plan = planner.plan(descriptor, inventory.playlists(), planningClips, inventory.fixedBytes(),
+						targetBytes);
+				Set<String> unsafe = preflightAudio(inventory, plan, diagnostics);
+				if (unsafe.isEmpty()) {
+					break;
+				}
+				planningClips = planningClips
+						.stream().map(
+								clip -> unsafe.contains(clip.id())
+										? new DiscShrinkPlanner.Clip(clip.id(), clip.sourceBytes(), clip.streams(),
+												clip.hasEmbeddedIgs(), false)
+										: clip)
+						.toList();
+			}
 		}
 		Set<String> reducibleIds = plan.clips().values().stream().filter(DiscShrinkPlanner.ClipPlan::reducible)
 				.map(DiscShrinkPlanner.ClipPlan::clipId).collect(Collectors.toSet());
@@ -159,10 +202,20 @@ public final class DiscShrinkOrchestrator {
 						clipPlan.note());
 			}
 		}
-		plan.clips().values().stream().filter(p -> !p.reducible())
-				.sorted(Comparator.comparing(DiscShrinkPlanner.ClipPlan::clipId)).forEach(p -> diagnostics
-						.add("Clip " + p.clipId() + ".m2ts (" + p.sourceBytes() + " bytes): " + p.note()));
+		if (!resume) {
+			plan.clips().values().stream().filter(p -> !p.reducible())
+					.sorted(Comparator.comparing(DiscShrinkPlanner.ClipPlan::clipId)).forEach(p -> diagnostics
+							.add("Clip " + p.clipId() + ".m2ts (" + p.sourceBytes() + " bytes): " + p.note()));
+		}
 		validateFeasibility(plan, diagnostics);
+		if (dryRun) {
+			PlanSnapshot snapshot = createSnapshot(source, destination, descriptor, targetBytes, engine, plan,
+					inventory, diagnostics);
+			writePlan(planPath(destination), snapshot);
+			log.info("Dry-run plan written to {}", planPath(destination));
+			return new Result(source, destination, targetBytes, 0, false, List.copyOf(diagnostics), true,
+					planPath(destination));
+		}
 		log.info("Copying unchanged files to {}", destination);
 		copyTree(source, destination, reducibleIds);
 		log.info("Finished copying unchanged files");
@@ -308,6 +361,246 @@ public final class DiscShrinkOrchestrator {
 				+ "; nonempty reducible clips=" + nonemptyReducibleClips
 				+ "; no files were copied or reduced; output directory remains empty"
 				+ (diagnostics.isEmpty() ? "" : "\nDisc shrink diagnostics:\n - " + String.join("\n - ", diagnostics)));
+	}
+
+	private static Path planPath(Path destination) {
+		return destination.resolve(WORK_DIRECTORY).resolve(PLAN_FILE_NAME);
+	}
+
+	private static void validateResumeOutput(Path destination) throws IOException {
+		Path work = destination.resolve(WORK_DIRECTORY);
+		Path plan = planPath(destination);
+		if (!Files.isDirectory(work, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(work)
+				|| !Files.isRegularFile(plan, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(plan)) {
+			throw new IOException("--resume requires a valid dry-run plan in " + work);
+		}
+		try (var roots = Files.list(destination); var workFiles = Files.list(work)) {
+			if (roots.count() != 1 || workFiles.count() != 1) {
+				throw new IOException("--resume output must contain only " + WORK_DIRECTORY + "/" + PLAN_FILE_NAME);
+			}
+		}
+	}
+
+	private static PlanSnapshot createSnapshot(Path source, Path destination, DiscShrinkDescriptor descriptor,
+			long targetBytes, Engine engine, DiscShrinkPlanner.Plan plan, Inventory inventory, List<String> diagnostics)
+			throws IOException {
+		Map<String, MetadataSnapshot> metadata = new LinkedHashMap<>();
+		for (var entry : inventory.metadata().entrySet()) {
+			var value = entry.getValue();
+			var clipInventory = value.inventory();
+			metadata.put(entry.getKey(), new MetadataSnapshot(clipInventory.sourceBytes(), clipInventory.duration90k(),
+					clipInventory.tracks(), value.info(), value.applicationType(), value.atcDelta()));
+		}
+		Map<String, byte[]> playlists = new LinkedHashMap<>();
+		inventory.playlistBytes().forEach((path, bytes) -> playlists.put(path.toString().replace('\\', '/'), bytes));
+		InventorySnapshot savedInventory = new InventorySnapshot(inventory.playlists(), inventory.clips(),
+				inventory.fixedBytes(), metadata, playlists);
+		JsonNode descriptorJson = JsonMapperFactory.get()
+				.valueToTree(descriptor == null ? new DiscShrinkDescriptor() : descriptor);
+		return new PlanSnapshot(PLAN_SCHEMA_VERSION, source.toString(), destination.toString(), targetBytes, engine,
+				descriptorJson, plan, savedInventory, List.copyOf(diagnostics), sourceFiles(source));
+	}
+
+	private static void writePlan(Path path, PlanSnapshot snapshot) throws IOException {
+		Files.createDirectories(path.getParent());
+		Path temporary = Files.createTempFile(path.getParent(), ".disc-shrink-plan-", ".tmp");
+		try {
+			JsonMapperFactory.get().writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+					.writeValue(temporary.toFile(), snapshot);
+			try {
+				Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+			} catch (java.nio.file.AtomicMoveNotSupportedException e) {
+				Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING);
+			}
+		} finally {
+			Files.deleteIfExists(temporary);
+		}
+	}
+
+	private static PlanSnapshot readPlan(Path path) throws IOException {
+		try {
+			PlanSnapshot snapshot = JsonMapperFactory.get().readValue(path.toFile(), PlanSnapshot.class);
+			if (snapshot == null) {
+				throw new IOException("Disc-shrink plan is empty: " + path
+						+ "; create a new plan with --dry-run in an empty output directory");
+			}
+			if (snapshot.schemaVersion() != PLAN_SCHEMA_VERSION) {
+				throw new IOException("Unsupported disc-shrink plan schema version " + snapshot.schemaVersion() + " in "
+						+ path + "; create a new plan with --dry-run in an empty output directory");
+			}
+			return snapshot;
+		} catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+			throw new IOException("Could not read disc-shrink plan " + path + ": " + e.getOriginalMessage()
+					+ "; create a new plan with --dry-run in an empty output directory", e);
+		}
+	}
+
+	private static DiscShrinkPlanner.Plan validatePlan(PlanSnapshot saved, Path source, Path destination,
+			DiscShrinkDescriptor descriptor, long targetBytes, Engine engine) throws IOException {
+		if (!Objects.equals(saved.inputRoot(), source.toString())) {
+			throw new IOException(
+					"Saved disc-shrink input root mismatch: saved=" + saved.inputRoot() + ", current=" + source);
+		}
+		if (!Objects.equals(saved.outputRoot(), destination.toString())) {
+			throw new IOException(
+					"Saved disc-shrink output root mismatch: saved=" + saved.outputRoot() + ", current=" + destination);
+		}
+		if (saved.targetBytes() != targetBytes) {
+			throw new IOException("Saved disc-shrink target-bytes mismatch: saved=" + saved.targetBytes() + ", current="
+					+ targetBytes);
+		}
+		if (saved.engine() != engine) {
+			throw new IOException("Saved disc-shrink engine mismatch: saved=" + saved.engine() + ", current=" + engine);
+		}
+		JsonNode currentDescriptor = JsonMapperFactory.get()
+				.valueToTree(descriptor == null ? new DiscShrinkDescriptor() : descriptor);
+		if (saved.descriptor() == null) {
+			throw new IOException("Saved disc-shrink plan is missing descriptor");
+		}
+		if (!saved.descriptor().equals(currentDescriptor)) {
+			throw new IOException("Saved disc-shrink plan does not match the supplied descriptor");
+		}
+		if (saved.plan() == null) {
+			throw new IOException("Saved disc-shrink plan is missing plan");
+		}
+		if (saved.inventory() == null) {
+			throw new IOException("Saved disc-shrink plan is missing inventory");
+		}
+		if (saved.diagnostics() == null) {
+			throw new IOException("Saved disc-shrink plan is missing diagnostics");
+		}
+		if (saved.sourceFiles() == null) {
+			throw new IOException("Saved disc-shrink plan is missing sourceFiles");
+		}
+		if (saved.plan().targetBytes() != targetBytes) {
+			throw new IOException("Saved disc-shrink plan.targetBytes mismatch: plan=" + saved.plan().targetBytes()
+					+ ", expected=" + targetBytes);
+		}
+		if (saved.plan().clips() == null || saved.inventory().clips() == null) {
+			throw new IOException("Saved disc-shrink plan is missing plan.clips or inventory.clips");
+		}
+		if (saved.inventory().fixedBytes() < 0) {
+			throw new IOException("Saved inventory.fixedBytes must be non-negative: " + saved.inventory().fixedBytes());
+		}
+		Map<String, DiscShrinkPlanner.Clip> surveyedClips = new LinkedHashMap<>();
+		for (var clip : saved.inventory().clips()) {
+			if (clip == null || clip.id() == null || !clip.id().matches("[0-9]{5}") || clip.sourceBytes() < 0) {
+				throw new IOException("Saved inventory contains a clip with an invalid ID or source size");
+			}
+			if (surveyedClips.putIfAbsent(clip.id(), clip) != null) {
+				throw new IOException("Saved inventory contains duplicate clip " + clip.id());
+			}
+		}
+		if (!saved.plan().clips().keySet().equals(surveyedClips.keySet())) {
+			Set<String> missing = new java.util.TreeSet<>(surveyedClips.keySet());
+			missing.removeAll(saved.plan().clips().keySet());
+			Set<String> extra = new java.util.TreeSet<>(saved.plan().clips().keySet());
+			extra.removeAll(surveyedClips.keySet());
+			throw new IOException("Saved disc-shrink clip inventory mismatch: missing from plan=" + missing
+					+ ", absent from inventory=" + extra);
+		}
+		long allocated = 0;
+		long expectedFixed = saved.inventory().fixedBytes();
+		try {
+			for (var entry : saved.plan().clips().entrySet()) {
+				var clip = entry.getValue();
+				if (clip == null || !Objects.equals(entry.getKey(), clip.clipId())) {
+					throw new IOException(
+							"Saved disc-shrink plan has a missing or mismatched clip entry for " + entry.getKey());
+				}
+				DiscShrinkPlanner.Clip surveyed = surveyedClips.get(clip.clipId());
+				if (surveyed.sourceBytes() != clip.sourceBytes()) {
+					throw new IOException("Saved source size mismatch for clip " + clip.clipId() + ": plan="
+							+ clip.sourceBytes() + ", inventory=" + surveyed.sourceBytes());
+				}
+				if (clip.targetBytes() < 0 || clip.targetBytes() > clip.sourceBytes()) {
+					throw new IOException("Invalid target for clip " + clip.clipId() + ": target=" + clip.targetBytes()
+							+ ", source=" + clip.sourceBytes() + " bytes");
+				}
+				if (clip.reducible() && (!surveyed.reducible() || surveyed.hasEmbeddedIgs())) {
+					throw new IOException("Saved clip " + clip.clipId()
+							+ " is marked reducible but the inventory says it is unsupported or has embedded IGS");
+				}
+				if (clip.reducible()) {
+					allocated = Math.addExact(allocated, clip.targetBytes());
+				} else {
+					expectedFixed = Math.addExact(expectedFixed, clip.sourceBytes());
+				}
+			}
+			if (expectedFixed != saved.plan().fixedBytes()) {
+				throw new IOException("Saved disc-shrink fixed bytes mismatch: plan=" + saved.plan().fixedBytes()
+						+ ", inventory plus unchanged clips=" + expectedFixed + " bytes");
+			}
+			long total = Math.addExact(saved.plan().fixedBytes(), allocated);
+			if (total > targetBytes) {
+				throw new IOException("Saved disc-shrink allocations exceed target: fixed=" + saved.plan().fixedBytes()
+						+ ", reducible allocations=" + allocated + ", total=" + total + ", target=" + targetBytes
+						+ " bytes");
+			}
+		} catch (ArithmeticException e) {
+			throw new IOException("Saved disc-shrink byte allocations overflow the supported range", e);
+		}
+		DiscShrinkPlanner.Plan normalized = new DiscShrinkPlanner.Plan(saved.plan().targetBytes(),
+				saved.plan().fixedBytes(), allocated, saved.plan().clips());
+		validateFeasibility(normalized, new ArrayList<>(saved.diagnostics()));
+		return normalized;
+	}
+
+	private static Inventory restoreInventory(InventorySnapshot saved, Path source) throws IOException {
+		if (saved.playlists() == null || saved.clips() == null || saved.metadata() == null
+				|| saved.playlistBytes() == null || saved.fixedBytes() < 0) {
+			throw new IOException("Saved disc-shrink inventory is incomplete");
+		}
+		Map<String, M2tsShrinkInputResolver.Metadata> metadata = new LinkedHashMap<>();
+		for (var entry : saved.metadata().entrySet()) {
+			String id = entry.getKey();
+			if (!id.matches("[0-9]{5}") || entry.getValue() == null || entry.getValue().tracks() == null
+					|| entry.getValue().info() == null) {
+				throw new IOException("Invalid saved metadata for clip " + id);
+			}
+			MetadataSnapshot value = entry.getValue();
+			Path m2ts = source.resolve("BDMV/STREAM/" + id + ".m2ts");
+			Path clpi = source.resolve("BDMV/CLIPINF/" + id + ".clpi");
+			M2tsShrinkInventory clipInventory = new M2tsShrinkInventory(m2ts, clpi, value.sourceBytes(),
+					value.duration90k(), value.tracks());
+			metadata.put(id, new M2tsShrinkInputResolver.Metadata(clipInventory, value.info(), value.applicationType(),
+					value.atcDelta()));
+		}
+		Map<Path, byte[]> playlistBytes = new LinkedHashMap<>();
+		for (var entry : saved.playlistBytes().entrySet()) {
+			Path relative = Path.of(entry.getKey()).normalize();
+			if (relative.isAbsolute() || relative.startsWith("..") || entry.getValue() == null) {
+				throw new IOException("Invalid saved playlist path " + entry.getKey());
+			}
+			playlistBytes.put(relative, entry.getValue());
+		}
+		return new Inventory(saved.playlists(), saved.clips(), saved.fixedBytes(), metadata, playlistBytes);
+	}
+
+	private static List<FileIdentity> sourceFiles(Path source) throws IOException {
+		List<FileIdentity> identities = new ArrayList<>();
+		try (var paths = Files.walk(source)) {
+			for (Path path : paths.filter(p -> !p.equals(source)).sorted().toList()) {
+				if (Files.isSymbolicLink(path)) {
+					throw new IOException("Symbolic links are not supported in disc roots: " + path);
+				}
+				if (Files.isRegularFile(path)) {
+					BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class);
+					identities.add(new FileIdentity(source.relativize(path).toString().replace('\\', '/'),
+							attributes.size(), attributes.lastModifiedTime().toString(),
+							attributes.fileKey() == null ? null : attributes.fileKey().toString()));
+				} else if (!Files.isDirectory(path)) {
+					throw new IOException("Unsupported filesystem entry in disc root: " + path);
+				}
+			}
+		}
+		return List.copyOf(identities);
+	}
+
+	private static void validateSourceFiles(Path source, List<FileIdentity> expected) throws IOException {
+		if (expected == null || !sourceFiles(source).equals(expected)) {
+			throw new IOException("Source disc files changed since the saved dry-run plan; run --dry-run again");
+		}
 	}
 
 	private static String failureReason(Throwable failure) {
@@ -980,12 +1273,32 @@ public final class DiscShrinkOrchestrator {
 			long fixedBytes, Map<String, M2tsShrinkInputResolver.Metadata> metadata, Map<Path, byte[]> playlistBytes) {
 	}
 
+	private record PlanSnapshot(int schemaVersion, String inputRoot, String outputRoot, long targetBytes, Engine engine,
+			JsonNode descriptor, DiscShrinkPlanner.Plan plan, InventorySnapshot inventory, List<String> diagnostics,
+			List<FileIdentity> sourceFiles) {
+	}
+
+	private record InventorySnapshot(List<DiscShrinkPlanner.Playlist> playlists, List<DiscShrinkPlanner.Clip> clips,
+			long fixedBytes, Map<String, MetadataSnapshot> metadata, Map<String, byte[]> playlistBytes) {
+	}
+
+	private record MetadataSnapshot(long sourceBytes, long duration90k, List<M2tsShrinkInventory.Track> tracks,
+			M2tsInfo info, int applicationType, boolean atcDelta) {
+	}
+
+	private record FileIdentity(String relativePath, long size, String modifiedTime, String fileKey) {
+	}
+
 	@FunctionalInterface
 	interface MetadataPublisher {
 		void write(Path path, byte[] bytes) throws IOException;
 	}
 
 	public record Result(Path input, Path output, long targetBytes, long actualBytes, boolean withinLimit,
-			List<String> diagnostics) {
+			List<String> diagnostics, boolean dryRun, Path planFile) {
+		public Result(Path input, Path output, long targetBytes, long actualBytes, boolean withinLimit,
+				List<String> diagnostics) {
+			this(input, output, targetBytes, actualBytes, withinLimit, diagnostics, false, null);
+		}
 	}
 }

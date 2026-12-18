@@ -346,7 +346,7 @@ public final class DiscShrinkPlanner {
 
 	public record Plan(long targetBytes, long fixedBytes, long allocatedClipBytes, Map<String, ClipPlan> clips) {
 		public Plan {
-			clips = Map.copyOf(clips);
+			clips = Map.copyOf(java.util.Objects.requireNonNull(clips, "missing plan.clips"));
 		}
 	}
 }
