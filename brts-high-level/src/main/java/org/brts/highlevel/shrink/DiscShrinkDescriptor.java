@@ -61,7 +61,11 @@ public class DiscShrinkDescriptor {
 	@Setter
 	@NoArgsConstructor
 	public static class AudioDowngradeRule {
-		/** Audio type predicate; may be a wildcard. */
+		/**
+		 * Audio codec predicate. Case-insensitive accepted values are {@code DTS-HD}, {@code DTS}, {@code TRUEHD},
+		 * {@code E-AC-3}, {@code AC-3}, and {@code LPCM}. Use {@code all}, {@code *}, or omit this field to match all
+		 * audio codecs without an explicit codec predicate.
+		 */
 		private String audioType;
 
 		/**

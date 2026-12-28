@@ -203,6 +203,7 @@ per-playlist language overrides, and global audio downgrade rules. For example,
   "audioDowngradeRules": [
     { "audioType": "DTS-HD", "languages": "eng", "target": "DTS" },
     { "audioType": "TrueHD", "languages": "eng", "target": "AC3_640_KBPS_5_1" },
+    { "audioType": "LPCM", "languages": "spa", "target": "AC3_192_KBPS_STEREO" },
     { "languages": "spa", "target": "AC3_192_KBPS_STEREO" }
   ]
 }
@@ -210,7 +211,7 @@ per-playlist language overrides, and global audio downgrade rules. For example,
 
 It retains English, French and Spanish audio plus tracks with unknown language. Eligible English
 DTS-HD is reduced to DTS core; eligible English TrueHD yields its original AC-3 core; eligible Spanish
-audio of any type becomes AC-3 192 kbps stereo. French and unknown-language audio match no rule and
+LPCM becomes AC-3 192 kbps stereo. French and unknown-language audio match no rule and
 are not converted. Subtitle filtering is not specified, so all subtitles are retained. The rules
 can be reused even when a disc contains none of the specified languages or source types.
 
@@ -225,7 +226,7 @@ reducible clip are rejected. There are no per-playlist downgrade rules.
 `audioDowngradeRules` is an optional ordered array of objects. Omitted, null or empty means no audio
 conversion, preserving legacy behavior. Each object has these properties:
 
-- `audioType` is optional: `DTS-HD`, `DTS`, `TrueHD`, `E-AC-3`, or `AC-3`. `DTS-HD` covers both
+- `audioType` is optional: `DTS-HD`, `DTS`, `TrueHD`, `E-AC-3`, `AC-3`, or `LPCM`. `DTS-HD` covers both
   HRA and MA; `DTS` means core DTS, not DTS Express. Omitted, null, `*`, or `all` matches any
   audio type, including other supported types. Matching is case-insensitive.
 - `languages` is optional: one three-letter language string or a nonempty array of such strings.

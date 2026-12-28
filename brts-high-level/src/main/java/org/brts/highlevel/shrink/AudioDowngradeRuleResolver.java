@@ -115,7 +115,7 @@ public final class AudioDowngradeRuleResolver {
 			type = null;
 		} else {
 			type = type.toUpperCase(Locale.ROOT);
-			if (!Set.of("DTS-HD", "DTS", "TRUEHD", "E-AC-3", "AC-3").contains(type)) {
+			if (!Set.of("DTS-HD", "DTS", "TRUEHD", "E-AC-3", "AC-3", "LPCM").contains(type)) {
 				throw new IllegalArgumentException(prefix + ".audioType has invalid value: " + source.getAudioType());
 			}
 		}
@@ -164,6 +164,7 @@ public final class AudioDowngradeRuleResolver {
 			case "TRUEHD" -> coding == StreamCodingType.DOLBY_TRUEHD;
 			case "E-AC-3" -> coding == StreamCodingType.DOLBY_AC3_PLUS;
 			case "AC-3" -> coding == StreamCodingType.DOLBY_AC3;
+			case "LPCM" -> coding == StreamCodingType.LPCM;
 			default -> false;
 			};
 			return typeMatches && (languages == null || languages.contains(language));

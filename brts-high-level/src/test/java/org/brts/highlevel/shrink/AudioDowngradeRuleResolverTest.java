@@ -99,8 +99,8 @@ class AudioDowngradeRuleResolverTest {
 
 	@Test
 	void checksEachExplicitTypeAndDistinguishesCoreDtsFromExpress() throws Exception {
-		List<String> names = List.of("DTS", "TrueHD", "E-AC-3", "AC-3");
-		List<StreamCodingType> types = List.of(DTS, DOLBY_TRUEHD, DOLBY_AC3_PLUS, DOLBY_AC3);
+		List<String> names = List.of("DTS", "TrueHD", "E-AC-3", "AC-3", "LPCM");
+		List<StreamCodingType> types = List.of(DTS, DOLBY_TRUEHD, DOLBY_AC3_PLUS, DOLBY_AC3, LPCM);
 		for (int i = 0; i < names.size(); i++) {
 			var resolver = resolver(
 					descriptor(rules("{\"audioType\":\"" + names.get(i) + "\",\"target\":\"" + AC3_192 + "\"}")));
