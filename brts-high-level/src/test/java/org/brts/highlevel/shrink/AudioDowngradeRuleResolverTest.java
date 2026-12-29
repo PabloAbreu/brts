@@ -302,12 +302,11 @@ class AudioDowngradeRuleResolverTest {
 				.plan(descriptor, List.of(), List.of(new Clip("00001", 100, streams, false, true)), 0, 100).clips()
 				.get("00001");
 		assertThat(result.reducible()).isTrue();
-		assertThat(result.audioDownconversions()).containsEntry(0x1100,
-				org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO)
-				.containsEntry(0x1101,
-						org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion.AC3_640_KBPS_5_1)
-				.containsEntry(0x1102,
-						org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion.AC3_640_KBPS_5_1);
+		assertThat(result.audioDownconversions())
+				.containsEntry(0x1100,
+						org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO)
+				.containsEntry(0x1101, org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion.AC3_640_KBPS_5_1)
+				.containsEntry(0x1102, org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion.AC3_640_KBPS_5_1);
 		assertThat(result.audioDownconversions()).containsKey(0x1103).containsKey(0x1104).doesNotContainKey(0x1105);
 		assertThat(result.retainedAudioPids()).containsExactly(0x1100, 0x1101, 0x1102, 0x1103, 0x1104);
 	}

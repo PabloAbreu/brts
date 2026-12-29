@@ -523,8 +523,8 @@ class PreservingM2tsClipWriterTest {
 		entry.setStreamTypeByte(0x81);
 		entry.setSampleRateHz(48_000);
 		entry.setBitrateKbps(192);
-		PreservingM2tsClipWriter.validateLpcmConvertedPresentation(sourceEs, sourceTiming, output, outputTiming,
-				90_000, entry);
+		PreservingM2tsClipWriter.validateLpcmConvertedPresentation(sourceEs, sourceTiming, output, outputTiming, 90_000,
+				entry);
 		Path transport = Files.writeString(temp.resolve("source.m2ts"), "source");
 		Path metadata = temp.resolve("audio.json");
 		entry.setAudioMetadataFile(metadata.toString());

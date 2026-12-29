@@ -182,8 +182,8 @@ class M2tsShrinkPlannerTest {
 		config.setAudioDownconversions(Map.of(0x1100, mode));
 		for (boolean explicitSelection : List.of(false, true)) {
 			config.setAudioPids(explicitSelection ? List.of(0x1100) : null);
-			assertThat(planner.plan(inventory, "00001", config, 30_000, Engine.FFMPEG)
-					.plannedAudioDownconversions()).containsEntry(0x1100, mode);
+			assertThat(planner.plan(inventory, "00001", config, 30_000, Engine.FFMPEG).plannedAudioDownconversions())
+					.containsEntry(0x1100, mode);
 		}
 		config.setAudioDownconversions(Map.of());
 		assertThat(planner.plan(inventory, "00001", config, 30_000, Engine.FFMPEG).retainedAudioPids())

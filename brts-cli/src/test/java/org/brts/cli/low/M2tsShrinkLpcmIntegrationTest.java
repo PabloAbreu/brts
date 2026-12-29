@@ -101,9 +101,9 @@ class M2tsShrinkLpcmIntegrationTest {
 		Path destination = temp.resolve("destination");
 		Path report = temp.resolve("report.json");
 		long target = Files.size(source) * 9 / 10;
-		new M2tsShrinkCli.Shrink().run(new String[] { "--disc-root", sourceRoot.toString(),
-				"--clip-id", "00000", "--config", config.toString(), "--target-bytes", Long.toString(target),
-				"--engine", "FFMPEG", "--output", destination.toString(), "--report", report.toString() });
+		new M2tsShrinkCli.Shrink().run(new String[] { "--disc-root", sourceRoot.toString(), "--clip-id", "00000",
+				"--config", config.toString(), "--target-bytes", Long.toString(target), "--engine", "FFMPEG",
+				"--output", destination.toString(), "--report", report.toString() });
 		assertThat(report).isRegularFile();
 		Path output = destination.resolve("BDMV/STREAM/00000.m2ts");
 		Path outputClpi = destination.resolve("BDMV/CLIPINF/00000.clpi");
@@ -117,8 +117,7 @@ class M2tsShrinkLpcmIntegrationTest {
 		new M2tsExtractor().extract(output, outputInfo, outputEs, null, true);
 		var outputTiming = M2tsTiming.read(outputEs.resolve(M2tsTimingManifest.FILE_NAME));
 		var outputAudio = timing(outputTiming, convertedPid);
-		var outputAudioInfo = org.brts.common.utils.AudioUtils
-				.probeAudioInfo(outputEs.resolve(outputAudio.fileName()));
+		var outputAudioInfo = org.brts.common.utils.AudioUtils.probeAudioInfo(outputEs.resolve(outputAudio.fileName()));
 		assertThat(outputAudioInfo.channels()).isEqualTo(convertedIndex == 0 ? 2 : 6);
 		assertThat(outputAudioInfo.sampleRateHz()).isEqualTo(RATE);
 		assertThat(outputAudioInfo.bitrateKbps()).isEqualTo(convertedIndex == 0 ? 192 : 640);

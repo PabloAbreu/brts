@@ -439,8 +439,7 @@ class BatchWholeM2tsConverterTest {
 	@ParameterizedTest
 	@EnumSource(value = M2tsShrinkConfig.AudioDownconversion.class, names = { "AC3_640_KBPS_5_1",
 			"AC3_192_KBPS_STEREO" })
-	void cachedLpcmConversionIsIncludedInTheShrinkPlan(M2tsShrinkConfig.AudioDownconversion mode)
-			throws Exception {
+	void cachedLpcmConversionIsIncludedInTheShrinkPlan(M2tsShrinkConfig.AudioDownconversion mode) throws Exception {
 		var original = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false);
 		var config = new M2tsShrinkConfig();
 		config.setAudioDownconversions(Map.of(0x1102, mode));
@@ -530,8 +529,8 @@ class BatchWholeM2tsConverterTest {
 		config.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
 		var plan = new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 180_000, Engine.FFMPEG);
 		assertThat(plan.plannedAudioDownconversions()).containsKey(0x1102);
-		assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, new AtomicInteger()).prepare(
-				new M2tsConversionRequest(original.inventory(), plan, config, original.destinationRoot(), null,
+		assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, new AtomicInteger())
+				.prepare(new M2tsConversionRequest(original.inventory(), plan, config, original.destinationRoot(), null,
 						"00001", false, original.extractionCache())))
 				.isInstanceOf(IOException.class).hasMessageContaining("declared LPCM audio length");
 		assertThat(original.destinationRoot().resolve(".brts-shrink/00001/jobs")).doesNotExist();
@@ -553,8 +552,8 @@ class BatchWholeM2tsConverterTest {
 		convert.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
 		var convertPlan = new M2tsShrinkPlanner().plan(inventory, "00001", convert, 1_000_000, Engine.FFMPEG);
 		assertThat(convertPlan.plannedAudioDownconversions()).containsKey(0x1102);
-		var convertRequest = new M2tsConversionRequest(inventory, convertPlan, convert, original.destinationRoot(), null,
-				"00001", false);
+		var convertRequest = new M2tsConversionRequest(inventory, convertPlan, convert, original.destinationRoot(),
+				null, "00001", false);
 		assertThatThrownBy(() -> converter.prepare(convertRequest)).isInstanceOf(IOException.class)
 				.hasMessageContaining("validated extraction cache");
 		var drop = new M2tsShrinkConfig();

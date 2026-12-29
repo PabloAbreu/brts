@@ -707,8 +707,7 @@ class DiscShrinkOrchestratorTest {
 		var json = JsonMapperFactory.get().readTree(dry.planFile().toFile());
 		var clip = json.path("plan").path("clips").path("00001");
 		assertThat(clip.path("reducible").asBoolean()).isTrue();
-		assertThat(clip.path("audioDownconversions").path("4352").asText())
-				.isEqualTo("AC3_192_KBPS_STEREO");
+		assertThat(clip.path("audioDownconversions").path("4352").asText()).isEqualTo("AC3_192_KBPS_STEREO");
 		assertThat(json.path("plan").path("fixedBytes").asLong())
 				.isEqualTo(json.path("inventory").path("fixedBytes").asLong());
 	}
@@ -718,7 +717,7 @@ class DiscShrinkOrchestratorTest {
 		Path source = sourcePair(temp);
 		Path output = temp.resolve("output");
 		long sourceBytes = Files.size(source.resolve("BDMV/STREAM/00001.m2ts"))
-                + Files.size(source.resolve("BDMV/CLIPINF/00001.clpi"));
+				+ Files.size(source.resolve("BDMV/CLIPINF/00001.clpi"));
 		assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
 			throw new AssertionError("Dry run must not execute LPCM conversion");
 		}, (root, id) -> audioMetadata(root, id, StreamCodingType.LPCM)).shrink(source, output,
@@ -867,7 +866,8 @@ class DiscShrinkOrchestratorTest {
 			throw new AssertionError("No conversion expected");
 		}, (root, id) -> metadata(root, 0)).shrink(source, temp.resolve("output"), new DiscShrinkDescriptor(),
 				Files.size(source.resolve("BDMV/STREAM/00001.m2ts"))
-					+ Files.size(source.resolve("BDMV/CLIPINF/00001.clpi")), Engine.FFMPEG);
+						+ Files.size(source.resolve("BDMV/CLIPINF/00001.clpi")),
+				Engine.FFMPEG);
 		assertThat(result.actualBytes()).isEqualTo(result.targetBytes());
 		assertOriginalPair(source, temp.resolve("output"));
 	}

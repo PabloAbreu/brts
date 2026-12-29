@@ -307,8 +307,7 @@ class AudioUtilsTest {
 		for (int channels : new int[] { 6, 8 }) {
 			Path source = Files.write(tempDir.resolve("source-" + channels + ".m2ts"), syntheticLpcm(channels, 24));
 			Path output = tempDir.resolve("converted-" + channels + ".ac3");
-			AudioUtils.convertM2tsAudioToAc3(source, 0x1100, output,
-					AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1);
+			AudioUtils.convertM2tsAudioToAc3(source, 0x1100, output, AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1);
 			assertThat(AudioUtils.probeAudioInfo(output).channels()).isEqualTo(6);
 		}
 	}
@@ -319,8 +318,7 @@ class AudioUtilsTest {
 			Path source = Files.write(tempDir.resolve("source-" + rate + ".m2ts"), syntheticLpcm(2, 16, rate));
 			Path output = tempDir.resolve("output-" + rate + ".ac3");
 			assertThat(AudioUtils.probeM2tsAudioInfo(source, 0x1100).sampleRateHz()).isEqualTo(rate);
-			AudioUtils.convertM2tsAudioToAc3(source, 0x1100, output,
-					AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO);
+			AudioUtils.convertM2tsAudioToAc3(source, 0x1100, output, AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO);
 			assertThat(AudioUtils.probeAudioInfo(output).sampleRateHz()).isEqualTo(48_000);
 		}
 	}

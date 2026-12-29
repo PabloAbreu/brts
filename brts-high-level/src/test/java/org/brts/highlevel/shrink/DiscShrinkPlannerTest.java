@@ -156,8 +156,7 @@ class DiscShrinkPlannerTest {
 		var converted = plan.clips().get("00001");
 		assertThat(converted.reducible()).isTrue();
 		assertThat(converted.retainedAudioPids()).containsExactly(0x1100);
-		assertThat(converted.audioDownconversions()).containsEntry(0x1100,
-				AudioDownconversion.AC3_192_KBPS_STEREO);
+		assertThat(converted.audioDownconversions()).containsEntry(0x1100, AudioDownconversion.AC3_192_KBPS_STEREO);
 		assertThat(converted.targetBytes()).isEqualTo(500);
 		assertThat(plan.fixedBytes()).isEqualTo(100);
 		assertThat(plan.clips().get("00002").targetBytes()).isEqualTo(1000);

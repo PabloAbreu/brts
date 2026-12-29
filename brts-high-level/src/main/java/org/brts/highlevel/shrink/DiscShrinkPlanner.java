@@ -115,11 +115,12 @@ public final class DiscShrinkPlanner {
 			} else {
 				committedFixedBytes = Math.addExact(committedFixedBytes, clip.sourceBytes());
 			}
-			result.put(clip.id(), new ClipPlan(clip.id(), clip.sourceBytes(), clip.sourceBytes(), selection.audioPids(),
-					selection.subtitlePids(), refs, canShrink,
-					clip.hasEmbeddedIgs() ? "embedded IGS; copied without reduction"
-							: clip.reducible() ? null : "unsupported clip topology; copied without reduction",
-					conversions));
+			result.put(clip.id(),
+					new ClipPlan(clip.id(), clip.sourceBytes(), clip.sourceBytes(), selection.audioPids(),
+							selection.subtitlePids(), refs, canShrink,
+							clip.hasEmbeddedIgs() ? "embedded IGS; copied without reduction"
+									: clip.reducible() ? null : "unsupported clip topology; copied without reduction",
+							conversions));
 		}
 
 		long availableForReducible = Math.max(0, targetBytes - committedFixedBytes);
