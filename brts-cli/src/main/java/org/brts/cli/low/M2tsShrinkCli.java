@@ -168,13 +168,11 @@ public class M2tsShrinkCli {
 				System.out.println(json);
 			} else {
 				Path reportPath = opts.report.toPath().toAbsolutePath().normalize();
-				if (plan.decision() == M2tsShrinkPlan.Decision.VIDEO_BITRATE_BELOW_MINIMUM) {
-					protectPairFromReport(opts, inventory, reportPath);
-				}
 				Path parent = reportPath.getParent();
 				if (parent != null) {
 					Files.createDirectories(parent);
 				}
+				protectPairFromReport(opts, inventory, reportPath);
 				Files.writeString(reportPath, json);
 				System.out.println("M2TS shrink plan → " + reportPath);
 			}

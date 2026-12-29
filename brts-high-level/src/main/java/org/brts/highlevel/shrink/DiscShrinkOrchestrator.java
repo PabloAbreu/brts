@@ -280,7 +280,7 @@ public final class DiscShrinkOrchestrator {
 							+ " bytes, source=" + clipPlan.sourceBytes() + " bytes");
 				}
 				Map<Integer, AudioAttributes> actualAudio = actualAudioAttributes(outputClpi,
-						clipPlan.audioDownconversions(), inventory.metadata().get(clipId).inventory());
+						clipPlan.audioDownconversions());
 				log.info("Finished {}.m2ts: source={} bytes, output={} bytes, saved={} bytes", clipId,
 						clipPlan.sourceBytes(), outputBytes, clipPlan.sourceBytes() - outputBytes);
 				if (outputBytes > clipPlan.targetBytes()) {
@@ -520,6 +520,12 @@ public final class DiscShrinkOrchestrator {
 				if (clip.reducible() && (!surveyed.reducible() || surveyed.hasEmbeddedIgs())) {
 					throw new IOException("Saved clip " + clip.clipId()
 							+ " is marked reducible but the inventory says it is unsupported or has embedded IGS");
+				}
+				if (clip.reducible()
+						&& surveyed.streams().stream().anyMatch(stream -> stream.codingType() == StreamCodingType.LPCM
+								&& clip.audioDownconversions().containsKey(stream.pid()))) {
+					throw new IOException("Saved clip " + clip.clipId()
+							+ " requests LPCM conversion, which is disabled until encoder/resampler sample delay is validated");
 				}
 				if (clip.reducible()) {
 					allocated = Math.addExact(allocated, clip.targetBytes());
@@ -781,7 +787,7 @@ public final class DiscShrinkOrchestrator {
 		return new Inventory(playlists, clips, fixed, metadata, playlistBytes);
 	}
 
-	private static boolean supportedTopology(M2tsShrinkInputResolver.Metadata metadata) {
+	static boolean supportedTopology(M2tsShrinkInputResolver.Metadata metadata) {
 		var tracks = metadata.inventory().tracks();
 		Path clip = metadata.inventory().m2tsPath();
 		boolean supported = true;
@@ -814,7 +820,8 @@ public final class DiscShrinkOrchestrator {
 						type);
 				supported = false;
 			}
-			if (type == null || !M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(type)) {
+			if (type == null
+					|| type != StreamCodingType.LPCM && !M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(type)) {
 				log.debug("Clip {}: inventory PID 0x{} has unsupported stream type {}", clip,
 						Integer.toHexString(track.pid()), type == null ? "unknown" : type);
 				supported = false;
@@ -832,7 +839,8 @@ public final class DiscShrinkOrchestrator {
 							type);
 					supported = false;
 				}
-				if (type == null || !M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(type)) {
+				if (type == null
+						|| type != StreamCodingType.LPCM && !M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(type)) {
 					log.debug("Clip {}: PMT PID 0x{} has unsupported stream type {} (stream_type byte 0x{})", clip,
 							Integer.toHexString(stream.getPid()), type == null ? "unknown" : type,
 							Integer.toHexString(stream.getStreamTypeByte()));
@@ -997,11 +1005,15 @@ public final class DiscShrinkOrchestrator {
 							.getCodingTypeByte() != Byte.toUnsignedInt(original.streamType())) {
 						throw new IOException("CLPI audio coding type disagrees with inventory for PID " + pid);
 					}
-					if (isTrueHdCore(track.getFirst().codingType(), conversion.getValue())) {
+					if (conversion.getValue() == AudioDownconversion.TRUEHD_AC3_CORE) {
+						if (track.getFirst().codingType() != StreamCodingType.DOLBY_TRUEHD)
+							throw new IOException(
+									"TrueHD AC-3 core extraction requires a TrueHD source for PID " + pid);
 						dynamicLayouts.computeIfAbsent(clip.clipId(), ignored -> new HashSet<>()).add(pid);
 					}
 					updates.put(pid, switch (conversion.getValue()) {
 					case DTS -> new AudioAttributes((byte) 0x82, original.channelLayout(), original.sampleRate());
+					case TRUEHD_AC3_CORE -> new AudioAttributes((byte) 0x81, original.channelLayout(), 1);
 					case AC3_640_KBPS_5_1 -> new AudioAttributes((byte) 0x81, 6, 1);
 					case AC3_192_KBPS_STEREO -> new AudioAttributes((byte) 0x81, 3, 1);
 					});
@@ -1089,18 +1101,14 @@ public final class DiscShrinkOrchestrator {
 	}
 
 	private static Map<Integer, AudioAttributes> actualAudioAttributes(Path clpi,
-			Map<Integer, AudioDownconversion> conversions, M2tsShrinkInventory inventory) throws IOException {
+			Map<Integer, AudioDownconversion> conversions) throws IOException {
 		Map<Integer, AudioAttributes> actual = readAudioAttributes(clpi, conversions.keySet());
 		for (var conversion : conversions.entrySet()) {
 			AudioAttributes attributes = actual.get(conversion.getKey());
 			boolean valid = switch (conversion.getValue()) {
 			case DTS -> Byte.toUnsignedInt(attributes.streamType()) == 0x82;
-			case AC3_640_KBPS_5_1 -> {
-				boolean core = inventory.tracks().stream().anyMatch(track -> track.pid() == conversion.getKey()
-						&& isTrueHdCore(track.codingType(), conversion.getValue()));
-				yield core ? Byte.toUnsignedInt(attributes.streamType()) == 0x81 && attributes.sampleRate() == 1
-						: attributes.equals(new AudioAttributes((byte) 0x81, 6, 1));
-			}
+			case TRUEHD_AC3_CORE -> Byte.toUnsignedInt(attributes.streamType()) == 0x81 && attributes.sampleRate() == 1;
+			case AC3_640_KBPS_5_1 -> attributes.equals(new AudioAttributes((byte) 0x81, 6, 1));
 			case AC3_192_KBPS_STEREO -> attributes.equals(new AudioAttributes((byte) 0x81, 3, 1));
 			};
 			if (!valid) {
@@ -1109,10 +1117,6 @@ public final class DiscShrinkOrchestrator {
 			}
 		}
 		return actual;
-	}
-
-	private static boolean isTrueHdCore(StreamCodingType type, AudioDownconversion mode) {
-		return type == StreamCodingType.DOLBY_TRUEHD && mode == AudioDownconversion.AC3_640_KBPS_5_1;
 	}
 
 	private void publishMetadata(Path destination, Inventory inventory, Set<String> changed,

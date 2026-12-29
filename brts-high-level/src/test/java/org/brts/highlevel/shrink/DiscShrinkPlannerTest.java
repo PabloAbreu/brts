@@ -29,6 +29,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.List;
 import java.util.Map;
 
+import org.brts.common.model.StreamCodingType;
 import org.brts.highlevel.shrink.DiscShrinkPlanner.Clip;
 import org.brts.highlevel.shrink.DiscShrinkPlanner.Playlist;
 import org.brts.highlevel.shrink.DiscShrinkPlanner.Stream;
@@ -136,5 +137,44 @@ class DiscShrinkPlannerTest {
 			assertThat(plan.clips().get("00002").targetBytes()).isZero();
 			assertThat(plan.allocatedClipBytes()).isZero();
 		}
+	}
+
+	@Test
+	void requestedLpcmConversionKeepsWholeClipAndReservesItsBytes() {
+		var descriptor = new DiscShrinkDescriptor();
+		descriptor.setAudioLanguages(List.of("eng"));
+		var rule = new DiscShrinkDescriptor.AudioDowngradeRule();
+		rule.setTarget("AC3_STEREO"); // Wildcards must be gated too.
+		descriptor.setAudioDowngradeRules(List.of(rule));
+		var lpcm = new Stream(0x1100, StreamKind.AUDIO, "eng", StreamCodingType.LPCM, 2, 1536);
+		var other = new Stream(0x1101, StreamKind.AUDIO, "fra", StreamCodingType.DOLBY_AC3, 2, 192);
+		var clip = new Clip("00001", 1000, List.of(lpcm, other), false, true);
+		var eligible = new Clip("00002", 2000, List.of(), false, true);
+
+		var plan = planner.plan(descriptor, List.of(), List.of(clip, eligible), 100, 1600);
+		var refused = plan.clips().get("00001");
+		assertThat(refused.reducible()).isFalse();
+		assertThat(refused.note()).contains("LPCM conversion disabled", "sample delay");
+		assertThat(refused.retainedAudioPids()).containsExactly(0x1100, 0x1101);
+		assertThat(refused.audioDownconversions()).isEmpty();
+		assertThat(refused.targetBytes()).isEqualTo(1000);
+		assertThat(plan.fixedBytes()).isEqualTo(1100);
+		assertThat(plan.clips().get("00002").targetBytes()).isEqualTo(500);
+	}
+
+	@Test
+	void retainedOrRemovedLpcmWithoutConversionDoesNotBlockShrink() {
+		var lpcm = new Stream(0x1100, StreamKind.AUDIO, "fra", StreamCodingType.LPCM, 2, 1536);
+		var clip = new Clip("00001", 1000, List.of(lpcm), false, true);
+		var descriptor = new DiscShrinkDescriptor();
+		assertThat(planner.plan(descriptor, List.of(), List.of(clip), 0, 500).clips().get("00001").reducible())
+				.isTrue();
+		var rule = new DiscShrinkDescriptor.AudioDowngradeRule();
+		rule.setTarget("AC3_STEREO");
+		descriptor.setAudioDowngradeRules(List.of(rule));
+		descriptor.setAudioLanguages(List.of("eng"));
+		var removed = planner.plan(descriptor, List.of(), List.of(clip), 0, 500).clips().get("00001");
+		assertThat(removed.reducible()).isTrue();
+		assertThat(removed.retainedAudioPids()).isEmpty();
 	}
 }

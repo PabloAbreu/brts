@@ -54,7 +54,7 @@ class TrueHdAc3ExtractorTest {
 				join(lossless, surround, trueHd(10), stereo, rate44100, trueHd(14), rate32000));
 		Path output = dir.resolve("core.ac3");
 
-		AudioUtils.downgradeTrueHdToAc3(source, output);
+		TrueHdAc3Extractor.extract(source, output);
 
 		assertThat(Files.readAllBytes(output)).isEqualTo(join(surround, stereo, rate44100, rate32000));
 	}
@@ -88,6 +88,27 @@ class TrueHdAc3ExtractorTest {
 	}
 
 	@Test
+	void validatesProbedCoreBeforePublishingStandaloneOutput() throws Exception {
+		Path source = Files.write(dir.resolve("source.thd"), ac3(0, 20, 768, 0x40));
+		Path output = dir.resolve("core.ac3");
+		for (AudioUtils.AudioInfo info : List.of(new AudioUtils.AudioInfo(10, 0x82, 2, 48_000, 192),
+				new AudioUtils.AudioInfo(10, 0x81, 2, 44_100, 192), new AudioUtils.AudioInfo(10, 0x81, 0, 48_000, 192),
+				new AudioUtils.AudioInfo(10, 0x81, 2, 48_000, 0))) {
+			assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3(source, output, path -> info))
+					.isInstanceOf(IOException.class).hasMessageContaining("not usable 48 kHz AC-3");
+			assertThat(output).doesNotExist();
+		}
+		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3(source, output, path -> null))
+				.isInstanceOf(IOException.class).hasMessageContaining("not usable 48 kHz AC-3");
+		assertThat(output).doesNotExist();
+		try (var files = Files.list(dir)) {
+			assertThat(files.map(p -> p.getFileName().toString())).noneMatch(n -> n.startsWith(".truehd-to-ac3-"));
+		}
+		AudioUtils.downgradeTrueHdToAc3(source, output, path -> new AudioUtils.AudioInfo(10, 0x81, 2, 48_000, 192));
+		assertThat(Files.readAllBytes(output)).isEqualTo(Files.readAllBytes(source));
+	}
+
+	@Test
 	void rejectsAmbiguousTrueHdSyncWithoutPublishing() throws Exception {
 		byte[] ambiguous = trueHd(5870);
 		ambiguous[0] = 0x0b;
@@ -110,6 +131,25 @@ class TrueHdAc3ExtractorTest {
 		Path source = Files.write(dir.resolve("generated.thd"),
 				join(trueHd(16), Files.readAllBytes(reference), trueHd(10)));
 		Path output = dir.resolve("extracted.ac3");
+		TrueHdAc3Extractor.extract(source, output);
+		assertThat(Files.mismatch(output, reference)).isEqualTo(-1);
+		Path standaloneOutput = dir.resolve("invalid-rate.ac3");
+		assertThatThrownBy(() -> AudioUtils.downgradeTrueHdToAc3(source, standaloneOutput))
+				.isInstanceOf(IOException.class).hasMessageContaining("not usable 48 kHz AC-3");
+		assertThat(standaloneOutput).doesNotExist();
+	}
+
+	@Test
+	void publishesRealGenerated48KhzCoreWithoutMetadata() throws Exception {
+		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
+		assumeTrue(ffmpeg != null, "FFmpeg is needed only to generate this test fixture");
+		Path reference = dir.resolve("generated-48k.ac3");
+		ProcessUtils.run(List.of(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+				"anullsrc=channel_layout=stereo:sample_rate=48000", "-t", "0.2", "-c:a", "ac3", "-b:a", "192k", "-f",
+				"ac3", reference.toString()), "ffmpeg", "generating AC-3 test frames");
+		Path source = Files.write(dir.resolve("generated-48k.thd"),
+				join(trueHd(16), Files.readAllBytes(reference), trueHd(10)));
+		Path output = dir.resolve("standalone.ac3");
 		AudioUtils.downgradeTrueHdToAc3(source, output);
 		assertThat(Files.mismatch(output, reference)).isEqualTo(-1);
 	}

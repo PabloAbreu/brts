@@ -49,13 +49,17 @@ public class M2tsShrinkConfig {
 	private Map<Integer, AudioDownconversion> audioDownconversions = new LinkedHashMap<>();
 
 	/**
-	 * Audio transformations represented in plans. DTS-HD core mode means removing the HD extension while retaining the
-	 * lossy DTS core.
+	 * Audio transformations represented in plans. Core modes preserve the embedded lossy stream; their bitrates are
+	 * conservative planning estimates and their channel counts are determined from the extracted output. AC-3 profiles
+	 * always encode at the specified bitrate and channel count.
 	 */
 	@RequiredArgsConstructor
 	@Getter
 	public enum AudioDownconversion {
-		AC3_640_KBPS_5_1(640, 6, 0x81), AC3_192_KBPS_STEREO(192, 2, 0x81), DTS(1509, null, 0x82);
+		AC3_640_KBPS_5_1(640, 6, 0x81),
+		AC3_192_KBPS_STEREO(192, 2, 0x81),
+		TRUEHD_AC3_CORE(640, null, 0x81),
+		DTS(1509, null, 0x82);
 
 		private final int bitrateKbps;
 		private final Integer channels;
@@ -99,12 +103,24 @@ public class M2tsShrinkConfig {
 	}
 
 	private static void validateDownconversion(M2tsShrinkInventory.Track track, int pid, AudioDownconversion mode) {
+		if (mode == AudioDownconversion.TRUEHD_AC3_CORE) {
+			if (track.codingType() != StreamCodingType.DOLBY_TRUEHD) {
+				throw new IllegalArgumentException("TrueHD AC-3 core extraction requires a TrueHD PID; got " + pid);
+			}
+			return;
+		}
 		if (mode == AudioDownconversion.DTS) {
 			if (track.codingType() != StreamCodingType.DTS_HD
 					&& track.codingType() != StreamCodingType.DTS_HD_MASTER_AUDIO) {
 				throw new IllegalArgumentException("DTS core extraction requires a DTS-HD HRA/MA PID; got " + pid);
 			}
 			return;
+		}
+		if (track.codingType() == StreamCodingType.LPCM
+				&& (mode == AudioDownconversion.AC3_640_KBPS_5_1 || mode == AudioDownconversion.AC3_192_KBPS_STEREO)) {
+			throw new IllegalArgumentException("LPCM-to-AC-3 conversion is disabled for PID " + pid
+					+ " until encoder sample alignment is verified; remove the PID from audioDownconversions"
+					+ " to retain it unchanged, or select audioPids that omit it to drop it");
 		}
 		// Channel/no-op metadata is validated against the extracted ES by audio-convert's FFmpeg probe.
 	}

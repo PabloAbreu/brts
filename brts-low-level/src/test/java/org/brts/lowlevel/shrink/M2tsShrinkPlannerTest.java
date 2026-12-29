@@ -37,6 +37,7 @@ import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class M2tsShrinkPlannerTest {
@@ -171,6 +172,28 @@ class M2tsShrinkPlannerTest {
 				.containsEntry(0x1100, M2tsShrinkConfig.AudioDownconversion.AC3_640_KBPS_5_1);
 	}
 
+	@ParameterizedTest
+	@EnumSource(value = M2tsShrinkConfig.AudioDownconversion.class, names = { "AC3_640_KBPS_5_1",
+			"AC3_192_KBPS_STEREO" })
+	void rejectsLpcmAc3ConversionWhileAllowingRetentionAndRemoval(M2tsShrinkConfig.AudioDownconversion mode) {
+		var inventory = inventory(20_000, track(0x1011, StreamCodingType.H264_AVC, 30),
+				track(0x1100, StreamCodingType.LPCM, 10, 6, 48_000, 4608));
+		var config = new M2tsShrinkConfig();
+		config.setAudioDownconversions(Map.of(0x1100, mode));
+		for (boolean explicitSelection : List.of(false, true)) {
+			config.setAudioPids(explicitSelection ? List.of(0x1100) : null);
+			assertThatThrownBy(() -> planner.plan(inventory, "00001", config, 30_000, Engine.FFMPEG))
+					.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("LPCM-to-AC-3")
+					.hasMessageContaining("4352").hasMessageContaining("encoder sample alignment")
+					.hasMessageContaining("audioDownconversions").hasMessageContaining("audioPids");
+		}
+		config.setAudioDownconversions(Map.of());
+		assertThat(planner.plan(inventory, "00001", config, 30_000, Engine.FFMPEG).retainedAudioPids())
+				.containsExactly(0x1100);
+		config.setAudioPids(List.of());
+		assertThat(planner.plan(inventory, "00001", config, 30_000, Engine.FFMPEG).removedPids()).contains(0x1100);
+	}
+
 	@Test
 	void audioDownconversionEstimateIsAppliedBeforeVideoBudgeting() {
 		var inventory = inventory(326_400, track(0x1011, StreamCodingType.H264_AVC, 100),
@@ -186,6 +209,26 @@ class M2tsShrinkPlannerTest {
 		assertThat(plan.estimatedBytesAfterAudioDownconversion()).isLessThan(plan.estimatedBytesAfterPidRemoval());
 		assertThat(plan.audioConversionEstimates().get(0x1100).assumedBitrateKbps()).isEqualTo(192);
 		assertThat(plan.decision()).isEqualTo(M2tsShrinkPlan.Decision.AUDIO_CONVERSION_FITS_ESTIMATE);
+	}
+
+	@Test
+	void trueHdCoreHasDistinctModeAndConservativeEstimate() throws Exception {
+		var inventory = inventory(326_400, track(0x1011, StreamCodingType.H264_AVC, 100),
+				track(0x1100, StreamCodingType.DOLBY_TRUEHD, 1000, 8, 48_000, 4000),
+				track(0x1101, StreamCodingType.DTS_HD, 100, 6, 48_000, 1500));
+		var config = JsonMapperFactory.get().readValue("{\"audioDownconversions\":{\"4352\":\"TRUEHD_AC3_CORE\"}}",
+				M2tsShrinkConfig.class);
+		var mode = M2tsShrinkConfig.AudioDownconversion.TRUEHD_AC3_CORE;
+		assertThat(mode.getChannels()).isNull();
+		assertThat(mode.getStreamTypeByte()).isEqualTo(0x81);
+		var plan = planner.plan(inventory, "00001", config, 300_000, Engine.FFMPEG);
+		assertThat(plan.plannedAudioDownconversions()).containsEntry(0x1100, mode);
+		assertThat(plan.audioConversionEstimates().get(0x1100).assumedBitrateKbps()).isEqualTo(640);
+		assertThat(plan.warnings()).anySatisfy(warning -> assertThat(warning).contains("TrueHD AC-3 core", "640"));
+		assertThat(JsonMapperFactory.get().writeValueAsString(config)).contains("TRUEHD_AC3_CORE");
+		config.setAudioDownconversions(Map.of(0x1101, mode));
+		assertThatThrownBy(() -> config.validate(inventory)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("requires a TrueHD PID");
 	}
 
 	@Test

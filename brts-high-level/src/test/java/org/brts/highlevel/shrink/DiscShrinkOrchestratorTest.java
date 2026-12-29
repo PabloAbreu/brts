@@ -320,6 +320,9 @@ class DiscShrinkOrchestratorTest {
 			when(mock.plan(eq(counts), eq("00001"), any(), anyLong(), eq(Engine.FFMPEG))).thenReturn(clipPlan);
 		}); var converters = mockConstruction(BatchWholeM2tsConverter.class, (mock, context) -> {
 			doAnswer(invocation -> {
+				M2tsConversionRequest request = invocation.getArgument(0);
+				assertThat(request.config().getAudioDownconversions()).containsEntry(0x1100,
+						M2tsShrinkConfig.AudioDownconversion.TRUEHD_AC3_CORE);
 				Files.writeString(output.resolve("BDMV/STREAM/00001.m2ts"), "converted");
 				writeAudioClpi(output.resolve("BDMV/CLIPINF/00001.clpi"), StreamCodingType.DOLBY_AC3, layout, 1);
 				return null;
@@ -327,7 +330,7 @@ class DiscShrinkOrchestratorTest {
 		})) {
 			var result = new DiscShrinkOrchestrator(path -> {
 			}, (root, id) -> audioMetadata(root, id, StreamCodingType.DOLBY_TRUEHD)).shrink(source, output,
-					audioRule("AC3_640_KBPS_5_1"), 100_000, Engine.FFMPEG);
+					audioRule("TRUEHD_AC3_CORE"), 100_000, Engine.FFMPEG);
 			assertThat(result.withinLimit()).isTrue();
 			assertThat(converters.constructed()).hasSize(1);
 		}
@@ -339,6 +342,49 @@ class DiscShrinkOrchestratorTest {
 		}
 		assertThat(Files.readAllBytes(output.resolve("BDMV/BACKUP/CLIPINF/00001.clpi")))
 				.isEqualTo(Files.readAllBytes(output.resolve("BDMV/CLIPINF/00001.clpi")));
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 3, 6 })
+	void trueHdFixedProfilePublishesOnlyTheRequestedLayout(int layout, @TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		writeAudioClpi(source.resolve("BDMV/CLIPINF/00001.clpi"), StreamCodingType.DOLBY_TRUEHD, 6, 1);
+		writeAudioPlaylist(source.resolve("BDMV/PLAYLIST/00010.mpls"), StreamCodingType.DOLBY_TRUEHD, 6, 1);
+		var counts = audioMetadata(source, "00001", StreamCodingType.DOLBY_TRUEHD).inventory();
+		var prepared = mock(M2tsShrinkCache.Prepared.class, RETURNS_DEEP_STUBS);
+		var clipPlan = mock(M2tsShrinkPlan.class);
+		when(clipPlan.decision()).thenReturn(M2tsShrinkPlan.Decision.AUDIO_CONVERSION_FITS_ESTIMATE);
+		try (var resolvers = mockConstruction(M2tsShrinkInputResolver.class, (mock, context) -> {
+			when(mock.resolve(source, "00001")).thenReturn(counts);
+		}); var caches = mockConstruction(M2tsShrinkCache.class, (mock, context) -> {
+			when(mock.prepare(eq(source), eq("00001"), any(), eq(output), any())).thenReturn(prepared);
+		}); var planners = mockConstruction(M2tsShrinkPlanner.class, (mock, context) -> {
+			when(mock.plan(eq(counts), eq("00001"), any(), anyLong(), eq(Engine.FFMPEG))).thenReturn(clipPlan);
+		}); var converters = mockConstruction(BatchWholeM2tsConverter.class, (mock, context) -> {
+			doAnswer(invocation -> {
+				M2tsConversionRequest request = invocation.getArgument(0);
+				assertThat(request.config().getAudioDownconversions()).containsEntry(0x1100,
+						M2tsShrinkConfig.AudioDownconversion.AC3_640_KBPS_5_1);
+				Files.writeString(output.resolve("BDMV/STREAM/00001.m2ts"), "converted");
+				writeAudioClpi(output.resolve("BDMV/CLIPINF/00001.clpi"), StreamCodingType.DOLBY_AC3, layout, 1);
+				return null;
+			}).when(mock).convert(any());
+		})) {
+			var result = new DiscShrinkOrchestrator(path -> {
+			}, (root, id) -> audioMetadata(root, id, StreamCodingType.DOLBY_TRUEHD)).shrink(source, output,
+					audioRule("AC3_640_KBPS_5_1"), 100_000, Engine.FFMPEG);
+			var stream = new MoviePlaylistParser().parse(output.resolve("BDMV/PLAYLIST/00010.mpls")).getPlayItems()
+					.getFirst().getStreams().getFirst();
+			if (layout == 6) {
+				assertThat(stream.getCodingType()).isEqualTo(StreamCodingType.DOLBY_AC3);
+				assertThat(stream.getAudioChannelLayout()).isEqualTo(6);
+			} else {
+				assertOriginalPair(source, output);
+				assertThat(stream.getCodingType()).isEqualTo(StreamCodingType.DOLBY_TRUEHD);
+				assertThat(result.diagnostics()).anyMatch(s -> s.contains("Output CLPI audio attributes do not match"));
+			}
+		}
 	}
 
 	@ParameterizedTest
@@ -649,6 +695,64 @@ class DiscShrinkOrchestratorTest {
 	}
 
 	@Test
+	void lpcmConversionIsFixedInDryRunAndOriginalPairIsCopiedOnResume(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		var descriptor = audioRule("AC3_192_KBPS_STEREO");
+		var orchestrator = new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("LPCM conversion must not execute");
+		}, (root, id) -> audioMetadata(root, id, StreamCodingType.LPCM));
+		var dry = orchestrator.shrink(source, output, descriptor, 10_000, Engine.FFMPEG, true, false);
+		var json = JsonMapperFactory.get().readTree(dry.planFile().toFile());
+		var clip = json.path("plan").path("clips").path("00001");
+		assertThat(clip.path("reducible").asBoolean()).isFalse();
+		assertThat(clip.path("note").asText()).contains("LPCM conversion disabled", "sample delay");
+		assertThat(json.path("plan").path("fixedBytes").asLong())
+				.isEqualTo(Files.size(source.resolve("BDMV/STREAM/00001.m2ts"))
+						+ Files.size(source.resolve("BDMV/CLIPINF/00001.clpi")));
+		var result = orchestrator.shrink(source, output, descriptor, 10_000, Engine.FFMPEG, false, true);
+		assertThat(result.withinLimit()).isTrue();
+		assertThat(result.diagnostics()).anyMatch(s -> s.contains("LPCM conversion disabled"));
+		assertOriginalPair(source, output);
+	}
+
+	@Test
+	void lpcmConversionCannotMakeAnUnreachableDiscTargetAppearFeasible(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		long sourceBytes = Files.size(source.resolve("BDMV/STREAM/00001.m2ts"))
+				+ Files.size(source.resolve("BDMV/CLIPINF/00001.clpi"));
+		assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("LPCM conversion must not execute");
+		}, (root, id) -> audioMetadata(root, id, StreamCodingType.LPCM)).shrink(source, output,
+				audioRule("AC3_192_KBPS_STEREO"), sourceBytes - 1, Engine.FFMPEG)).isInstanceOf(IOException.class)
+				.hasMessageContaining("target is unreachable").hasMessageContaining("LPCM conversion disabled")
+				.hasMessageContaining("no files were copied");
+		assertThat(output.resolve("BDMV")).doesNotExist();
+		assertThat(source.resolve("BDMV/STREAM/00001.m2ts")).hasContent("original stream");
+		assertThat(source.resolve("BDMV/CLIPINF/00001.clpi")).hasContent("original clpi");
+	}
+
+	@Test
+	void resumeRejectsLegacyPlanRequestingLpcmConversion(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		Path output = temp.resolve("output");
+		var descriptor = new DiscShrinkDescriptor();
+		var orchestrator = new DiscShrinkOrchestrator(path -> {
+			throw new AssertionError("LPCM conversion must not execute");
+		}, (root, id) -> audioMetadata(root, id, StreamCodingType.LPCM));
+		Path planFile = orchestrator.shrink(source, output, descriptor, 10_000, Engine.FFMPEG, true, false).planFile();
+		var json = JsonMapperFactory.get().readTree(planFile.toFile());
+		var clip = (com.fasterxml.jackson.databind.node.ObjectNode) json.path("plan").path("clips").path("00001");
+		clip.putObject("audioDownconversions").put("4352", "AC3_192_KBPS_STEREO");
+		JsonMapperFactory.get().writeValue(planFile.toFile(), json);
+		assertThatThrownBy(() -> orchestrator.shrink(source, output, descriptor, 10_000, Engine.FFMPEG, false, true))
+				.isInstanceOf(IOException.class).hasMessageContaining("Saved clip 00001 requests LPCM conversion")
+				.hasMessageContaining("sample delay").hasMessageContaining("--dry-run");
+		assertThat(output.resolve("BDMV")).doesNotExist();
+	}
+
+	@Test
 	void resumeRejectsChangedSourceBeforeCopying(@TempDir Path temp) throws Exception {
 		Path source = sourcePair(temp);
 		Path output = temp.resolve("output");
@@ -932,6 +1036,28 @@ class DiscShrinkOrchestratorTest {
 				Engine.FFMPEG);
 		assertOriginalPair(source, temp.resolve("output"));
 		assertThat(result.diagnostics()).noneMatch(s -> s.contains("unsupported clip topology"));
+	}
+
+	@Test
+	void topologyAcceptsLpcmWithoutAcceptingUnknownOrMenuStreams(@TempDir Path temp) throws Exception {
+		Path source = sourcePair(temp);
+		var base = metadata(source, 900_000);
+		var tracks = new ArrayList<>(base.inventory().tracks());
+		tracks.add(new M2tsShrinkInventory.Track(0x1105, StreamCodingType.LPCM, "eng", null, 1));
+		var inventory = new M2tsShrinkInventory(base.inventory().m2tsPath(), base.inventory().clpiPath(),
+				base.inventory().sourceBytes(), base.inventory().duration90k(), tracks);
+		var streams = new ArrayList<>(base.info().getStreams());
+		var audio = new M2tsStreamInfo();
+		audio.setPid(0x1105);
+		audio.setCodingType(StreamCodingType.LPCM);
+		audio.setStreamTypeByte(0x80);
+		streams.add(audio);
+		base.info().setStreams(streams);
+		var metadata = new M2tsShrinkInputResolver.Metadata(inventory, base.info(), ClipInfo.APPLICATION_TYPE_MOVIE,
+				false);
+		assertThat(DiscShrinkOrchestrator.supportedTopology(metadata)).isTrue();
+		audio.setCodingType(StreamCodingType.INTERACTIVE_GRAPHICS);
+		assertThat(DiscShrinkOrchestrator.supportedTopology(metadata)).isFalse();
 	}
 
 	private static List<String> shrinkAndCaptureDebug(Path source, Path output,
@@ -1426,7 +1552,12 @@ class DiscShrinkOrchestratorTest {
 	private static DiscShrinkDescriptor audioRule(String mode) {
 		var descriptor = new DiscShrinkDescriptor();
 		var rule = new DiscShrinkDescriptor.AudioDowngradeRule();
-		rule.setTarget(mode);
+		rule.setTarget(switch (mode) {
+		case "DTS", "TRUEHD_AC3_CORE" -> "CORE";
+		case "AC3_640_KBPS_5_1" -> "AC3_5_1";
+		case "AC3_192_KBPS_STEREO" -> "AC3_STEREO";
+		default -> throw new IllegalArgumentException("Unexpected test operation: " + mode);
+		});
 		descriptor.setAudioDowngradeRules(List.of(rule));
 		return descriptor;
 	}

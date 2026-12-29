@@ -37,6 +37,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import org.brts.cli.LowLevelDispatcher;
 import org.brts.common.json.JsonMapperFactory;
@@ -60,6 +61,9 @@ import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -208,6 +212,89 @@ class M2tsShrinkCliTest {
 		assertThat(Files.readAllBytes(source)).isEqualTo(original);
 		assertThat(options.output.resolve("BDMV/STREAM/00001.m2ts")).doesNotExist();
 		assertThat(options.output.resolve("BDMV/CLIPINF/00001.clpi")).doesNotExist();
+	}
+
+	static Stream<Arguments> reportAliases() {
+		return Stream.of(M2tsShrinkPlan.Decision.values())
+				.flatMap(
+						decision -> Stream.of(true, false)
+								.flatMap(source -> Stream.of(true, false)
+										.flatMap(stream -> Stream
+												.of("direct", "symlink", "directory-symlink", "hardlink")
+												.map(alias -> Arguments.of(decision, source, stream, alias)))));
+	}
+
+	@ParameterizedTest
+	@MethodSource("reportAliases")
+	void reportCannotOverwritePairForAnyDecision(M2tsShrinkPlan.Decision decision, boolean sourcePair,
+			boolean streamFile, String alias) throws Exception {
+		var options = conversionOptions();
+		configureDecision(options, decision);
+		Path sourceStream = options.discRoot.resolve("BDMV/STREAM/00001.m2ts");
+		Path sourceClpi = options.discRoot.resolve("BDMV/CLIPINF/00001.clpi");
+		byte[] originalStream = Files.readAllBytes(sourceStream);
+		byte[] originalClpi = Files.readAllBytes(sourceClpi);
+		Path pairFile = (sourcePair ? options.discRoot : options.output)
+				.resolve(streamFile ? "BDMV/STREAM/00001.m2ts" : "BDMV/CLIPINF/00001.clpi");
+		if (!sourcePair) {
+			Files.createDirectories(pairFile.getParent());
+			Files.writeString(pairFile, "destination sentinel");
+		}
+		byte[] pairBytes = Files.readAllBytes(pairFile);
+		Path report = switch (alias) {
+		case "direct" -> pairFile;
+		case "symlink" -> Files.createSymbolicLink(temp.resolve("report-link"), pairFile);
+		case "directory-symlink" ->
+			Files.createSymbolicLink(temp.resolve("report-dir"), pairFile.getParent()).resolve(pairFile.getFileName());
+		case "hardlink" -> Files.createLink(temp.resolve("report-link"), pairFile);
+		default -> throw new AssertionError(alias);
+		};
+		options.report = report.toFile();
+		AtomicInteger calls = new AtomicInteger();
+		var runner = new M2tsShrinkCli.Shrink((root, clip, config, output, work) -> {
+			var cache = syntheticCache(root, clip, config, output, work);
+			assertThat(new M2tsShrinkPlanner()
+					.plan(cache.inventory(), clip, config, options.targetBytes, options.engine).decision())
+					.isEqualTo(decision);
+			return cache;
+		}, new M2tsShrinkPlanner(), batch -> calls.incrementAndGet());
+		assertThatThrownBy(() -> runner.execute(options)).isInstanceOf(IOException.class)
+				.hasMessageContaining("report must not overwrite");
+		assertThat(calls).hasValue(0);
+		assertThat(Files.readAllBytes(sourceStream)).isEqualTo(originalStream);
+		assertThat(Files.readAllBytes(sourceClpi)).isEqualTo(originalClpi);
+		assertThat(Files.readAllBytes(pairFile)).isEqualTo(pairBytes);
+	}
+
+	@ParameterizedTest
+	@EnumSource(M2tsShrinkPlan.Decision.class)
+	void reportCannotOccupyFutureDestinationPair(M2tsShrinkPlan.Decision decision) throws Exception {
+		var options = conversionOptions();
+		configureDecision(options, decision);
+		Path destination = options.output.resolve("BDMV/CLIPINF/00001.clpi");
+		Files.createDirectories(destination.getParent());
+		Path alias = Files.createSymbolicLink(temp.resolve("destination-link"), destination.getParent());
+		options.report = alias.resolve(destination.getFileName()).toFile();
+		assertThatThrownBy(() -> runner(options, new AtomicInteger()).execute(options)).isInstanceOf(IOException.class)
+				.hasMessageContaining("report must not overwrite");
+		assertThat(destination).doesNotExist();
+		assertThat(options.output.resolve("BDMV/STREAM/00001.m2ts")).doesNotExist();
+	}
+
+	private void configureDecision(M2tsShrinkCli.Options options, M2tsShrinkPlan.Decision decision) {
+		switch (decision) {
+		case VIDEO_BITRATE_BELOW_MINIMUM -> options.targetBytes = 100_000;
+		case VIDEO_CONVERSION_REQUIRED -> options.targetBytes = 1_000_000;
+		case AUDIO_PID_REMOVAL_FITS_ESTIMATE -> {
+			options.targetBytes = 1_300_000;
+			options.config.setAudioPids(List.of());
+		}
+		case AUDIO_CONVERSION_FITS_ESTIMATE -> {
+			options.targetBytes = 1_600_000;
+			options.config
+					.setAudioDownconversions(Map.of(0x1100, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		}
+		}
 	}
 
 	@Test

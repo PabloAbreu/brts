@@ -298,6 +298,49 @@ class BatchWholeM2tsConverterTest {
 		assertThat(budget.fixedNonvideoTransportBytes()).isEqualTo(10 * 192);
 	}
 
+	@ParameterizedTest
+	@EnumSource(value = M2tsShrinkConfig.AudioDownconversion.class, names = { "TRUEHD_AC3_CORE", "AC3_640_KBPS_5_1" })
+	void trueHdBatchKeepsOperationIdentityAndOnlyEncodesHaveFixedMetadata(M2tsShrinkConfig.AudioDownconversion mode)
+			throws Exception {
+		var original = request();
+		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
+				original.inventory().sourceBytes(), original.inventory().duration90k(),
+				List.of(new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H264_AVC, null, null, 1000),
+						new M2tsShrinkInventory.Track(0x1102, StreamCodingType.DOLBY_TRUEHD, "eng", 4000, 100, 8,
+								96_000),
+						new M2tsShrinkInventory.Track(0x1200, StreamCodingType.PRESENTATION_GRAPHICS, "fra", null,
+								10)));
+		var info = metadata();
+		var sourceAudio = info.getStreams().get(1);
+		sourceAudio.setCodingType(StreamCodingType.DOLBY_TRUEHD);
+		sourceAudio.setStreamTypeByte(0x83);
+		sourceAudio.setChannels(8);
+		sourceAudio.setSampleRateHz(96_000);
+		var config = new M2tsShrinkConfig();
+		config.setAudioDownconversions(Map.of(0x1102, mode));
+		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", config, 1_000_000, Engine.FFMPEG);
+		var request = new M2tsConversionRequest(inventory, plan, config, original.destinationRoot(), null, "00001",
+				true);
+		var prepared = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
+		}, path -> info).prepare(request);
+		var batch = JsonMapperFactory.get().readValue(prepared.batchDescriptor().toFile(), BatchRunDescriptor.class);
+		assertThat(batch.getSteps().get(1).toCommandTokens()).containsSubsequence("--mode", mode.name());
+		var mux = JsonMapperFactory.get().readValue(prepared.muxDescriptor().toFile(), M2tsDescriptor.class);
+		var audio = mux.getStreams().get(1);
+		assertThat(audio.getAudioConversionMode()).isEqualTo(mode.name());
+		assertThat(audio.getStreamTypeByte()).isEqualTo(0x81);
+		assertThat(audio.getSourceStreamTypeByte()).isEqualTo(0x83);
+		if (mode == M2tsShrinkConfig.AudioDownconversion.TRUEHD_AC3_CORE) {
+			assertThat(audio.getChannels()).isNull();
+			assertThat(audio.getSampleRateHz()).isNull();
+			assertThat(audio.getBitrateKbps()).isNull();
+		} else {
+			assertThat(audio.getChannels()).isEqualTo(6);
+			assertThat(audio.getSampleRateHz()).isEqualTo(48_000);
+			assertThat(audio.getBitrateKbps()).isEqualTo(640);
+		}
+	}
+
 	@Test
 	void ignoresHevcDolbyVisionCompanionPidDuringPreparation() throws Exception {
 		var original = request();
@@ -377,7 +420,7 @@ class BatchWholeM2tsConverterTest {
 	}
 
 	@ParameterizedTest
-	@EnumSource(value = StreamCodingType.class, names = { "LPCM", "TEXT_SUBTITLE", "INTERACTIVE_GRAPHICS", "VC1" })
+	@EnumSource(value = StreamCodingType.class, names = { "TEXT_SUBTITLE", "INTERACTIVE_GRAPHICS", "VC1" })
 	void rejectsUnsupportedStreams(StreamCodingType type) throws Exception {
 		var original = request();
 		var tracks = new ArrayList<>(original.inventory().tracks());
@@ -391,6 +434,141 @@ class BatchWholeM2tsConverterTest {
 		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
 		}, path -> metadata());
 		assertThatThrownBy(() -> converter.prepare(request)).isInstanceOf(IllegalArgumentException.class);
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = M2tsShrinkConfig.AudioDownconversion.class, names = { "AC3_640_KBPS_5_1",
+			"AC3_192_KBPS_STEREO" })
+	void cachedLpcmConversionIsRejectedBeforePlanningOrBatchPreparation(M2tsShrinkConfig.AudioDownconversion mode)
+			throws Exception {
+		var original = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false);
+		var config = new M2tsShrinkConfig();
+		config.setAudioDownconversions(Map.of(0x1102, mode));
+		assertThatThrownBy(
+				() -> new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 180_000, Engine.FFMPEG))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("LPCM-to-AC-3")
+				.hasMessageContaining("encoder sample alignment");
+		var request = new M2tsConversionRequest(original.inventory(), original.shrinkPlan(), config,
+				original.destinationRoot(), null, "00001", false, original.extractionCache());
+		AtomicInteger executions = new AtomicInteger();
+		assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, executions).prepare(request))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("LPCM-to-AC-3")
+				.hasMessageContaining("4354");
+		assertThat(executions).hasValue(0);
+		assertThat(request.destinationRoot().resolve(".brts-shrink/00001/jobs")).doesNotExist();
+		ExtractionCache.validate(original.extractionCache());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "missing", "invalid", "different", "mutated" })
+	void cachedLpcmRetentionRejectsUnboundOrChangedSource(String scenario) throws Exception {
+		if (!scenario.equals("mutated")) {
+			assertThatThrownBy(() -> cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false, scenario))
+					.isInstanceOf(IOException.class).hasMessageContaining("SHA-256");
+			return;
+		}
+		var original = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false, scenario);
+		if (scenario.equals("mutated")) {
+			Path source = original.inventory().m2tsPath();
+			var identity = ExtractionCache.identity(source);
+			var modified = Files.getLastModifiedTime(source);
+			byte[] bytes = Files.readAllBytes(source);
+			bytes[0] ^= 1;
+			Files.write(source, bytes);
+			Files.setLastModifiedTime(source, modified);
+			assertThat(ExtractionCache.identity(source)).isEqualTo(identity);
+			assertThatThrownBy(() -> ExtractionCache.validate(original.extractionCache()))
+					.isInstanceOf(IOException.class).hasMessageContaining("SHA-256");
+		}
+		assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, new AtomicInteger()).prepare(original))
+				.isInstanceOf(IOException.class).hasMessageContaining("SHA-256");
+		assertThat(original.destinationRoot().resolve(".brts-shrink/00001/jobs")).doesNotExist();
+	}
+
+	@Test
+	void cachedRetainedLpcmAlsoPinsExtractionHashWithoutConversion() throws Exception {
+		var request = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false);
+		var prepared = cachedConverter(Engine.FFMPEG, new AtomicInteger()).prepare(request);
+		var mux = JsonMapperFactory.get().readValue(prepared.muxDescriptor().toFile(), M2tsDescriptor.class);
+		assertThat(mux.getSourceM2tsSha256())
+				.isEqualTo(ExtractionCache.validate(request.extractionCache()).timing().sourceSha256());
+	}
+
+	@Test
+	void cachedRetainedLpcmRejectsSourceChangedAfterExtraction() throws Exception {
+		var request = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false);
+		Path source = request.inventory().m2tsPath();
+		var modified = Files.getLastModifiedTime(source);
+		byte[] bytes = Files.readAllBytes(source);
+		bytes[0] ^= 1;
+		Files.write(source, bytes);
+		Files.setLastModifiedTime(source, modified);
+		assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, new AtomicInteger()).prepare(request))
+				.isInstanceOf(IOException.class).hasMessageContaining("SHA-256 mismatch");
+	}
+
+	@Test
+	void manuallyPreparedNonCachedLpcmRetentionStillUsesLegacyExtraction() throws Exception {
+		var original = request();
+		var tracks = new ArrayList<>(original.inventory().tracks());
+		tracks.set(1, new M2tsShrinkInventory.Track(0x1102, StreamCodingType.LPCM, "eng", null, 100, 2, 48_000));
+		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
+				original.inventory().sourceBytes(), original.inventory().duration90k(), tracks);
+		var info = metadata();
+		info.getStreams().get(1).setCodingType(StreamCodingType.LPCM);
+		info.getStreams().get(1).setStreamTypeByte(0x80);
+		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", original.config(), 1_000_000, Engine.FFMPEG);
+		var request = new M2tsConversionRequest(inventory, plan, original.config(), original.destinationRoot(), null,
+				"00001", false);
+		var prepared = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
+		}, path -> info).prepare(request);
+		var batch = JsonMapperFactory.get().readValue(prepared.batchDescriptor().toFile(), BatchRunDescriptor.class);
+		assertThat(batch.getPreflightSteps()).isEmpty();
+		assertThat(batch.getSteps().getFirst().toCommandTokens()).contains("m2ts-extract", "--preserve-timing")
+				.doesNotContain("--source-sha256");
+		var mux = JsonMapperFactory.get().readValue(prepared.muxDescriptor().toFile(), M2tsDescriptor.class);
+		assertThat(mux.getSourceM2tsSha256()).isNull();
+		assertThat(mux.getStreams()).anySatisfy(stream -> {
+			assertThat(stream.getPid()).isEqualTo(0x1102);
+			assertThat(stream.getSourceStreamTypeByte()).isNull();
+		});
+	}
+
+	@Test
+	void malformedCachedLpcmConversionIsRejectedAtPlanning() throws Exception {
+		var original = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, true);
+		var config = new M2tsShrinkConfig();
+		config.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		assertThatThrownBy(
+				() -> new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 180_000, Engine.FFMPEG))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("LPCM-to-AC-3");
+		assertThat(original.destinationRoot().resolve(".brts-shrink/00001/jobs")).doesNotExist();
+	}
+
+	@Test
+	void lpcmCanBeDroppedButConversionWithoutCacheIsRejectedAtPlanning() throws Exception {
+		var original = request();
+		var tracks = new ArrayList<>(original.inventory().tracks());
+		tracks.set(1, new M2tsShrinkInventory.Track(0x1102, StreamCodingType.LPCM, "eng", null, 100, 2, 48_000));
+		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
+				original.inventory().sourceBytes(), original.inventory().duration90k(), tracks);
+		var info = metadata();
+		info.getStreams().get(1).setCodingType(StreamCodingType.LPCM);
+		info.getStreams().get(1).setStreamTypeByte(0x80);
+		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
+		}, path -> info);
+		var convert = new M2tsShrinkConfig();
+		convert.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		assertThatThrownBy(() -> new M2tsShrinkPlanner().plan(inventory, "00001", convert, 1_000_000, Engine.FFMPEG))
+				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("LPCM-to-AC-3");
+		var drop = new M2tsShrinkConfig();
+		drop.setAudioPids(List.of());
+		var dropPlan = new M2tsShrinkPlanner().plan(inventory, "00001", drop, 1_000_000, Engine.FFMPEG);
+		var dropRequest = new M2tsConversionRequest(inventory, dropPlan, drop, original.destinationRoot(), null,
+				"00001", false);
+		var prepared = converter.prepare(dropRequest);
+		var mux = JsonMapperFactory.get().readValue(prepared.muxDescriptor().toFile(), M2tsDescriptor.class);
+		assertThat(mux.getStreams()).extracting(s -> s.getPid()).doesNotContain(0x1102);
 	}
 
 	@Test
@@ -923,12 +1101,28 @@ class BatchWholeM2tsConverterTest {
 	}
 
 	private M2tsConversionRequest cachedRequest(boolean hashes, List<Integer> selected) throws IOException {
+		return cachedRequest(hashes, selected, false, false);
+	}
+
+	private M2tsConversionRequest cachedRequest(boolean hashes, List<Integer> selected, boolean lpcm, boolean malformed)
+			throws IOException {
+		return cachedRequest(hashes, selected, lpcm, malformed, "valid");
+	}
+
+	private M2tsConversionRequest cachedRequest(boolean hashes, List<Integer> selected, boolean lpcm, boolean malformed,
+			String hashScenario) throws IOException {
 		var original = request();
 		Files.write(original.inventory().m2tsPath(), new byte[1112 * 192]);
+		var tracks = new ArrayList<>(original.inventory().tracks());
+		if (lpcm)
+			tracks.set(1, new M2tsShrinkInventory.Track(0x1102, StreamCodingType.LPCM, "eng", null, 100, 2, 48_000));
 		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath().toRealPath(),
-				original.inventory().clpiPath().toRealPath(), 1112 * 192L, original.inventory().duration90k(),
-				original.inventory().tracks());
+				original.inventory().clpiPath().toRealPath(), 1112 * 192L, original.inventory().duration90k(), tracks);
 		var info = metadata();
+		if (lpcm) {
+			info.getStreams().get(1).setCodingType(StreamCodingType.LPCM);
+			info.getStreams().get(1).setStreamTypeByte(0x80);
+		}
 		info.setSourcePath(inventory.m2tsPath().toString());
 		info.setTotalPackets(1112);
 		for (var stream : info.getStreams()) {
@@ -946,22 +1140,34 @@ class BatchWholeM2tsConverterTest {
 			String extension = stream.getCodingType().isVideo() ? "264"
 					: stream.getCodingType().isAudio() ? "dts" : "pgs";
 			String name = String.format("cached_%04x.%s", stream.getPid(), extension);
-			Files.write(directory.resolve(name), new byte[] { 1, 2, 3 });
+			byte[] data = new byte[] { 1, 2, 3 };
+			if (lpcm && stream.getPid() == 0x1102) {
+				data = new byte[964];
+				data[0] = 3;
+				data[1] = (byte) (malformed ? 0xbf : 0xc0);
+				data[2] = 0x31;
+				data[3] = 0x40;
+			}
+			Files.write(directory.resolve(name), data);
 			streams.add(new M2tsTimingManifest.StreamTiming(stream.getPid(), name, stream.getCodingType(), 90_000L,
 					null, List.of(new M2tsTimingManifest.PesTiming(0, 0, 90_000L, null)), List.of()));
 			var identity = ExtractionCache.identity(directory.resolve(name));
 			artifacts.put(name,
 					new ExtractionCache.Identity(name, identity.size(), identity.modified(), identity.fileKey()));
 		}
+		String sourceHash = !lpcm || hashScenario.equals("missing") ? null
+				: hashScenario.equals("invalid") ? "invalid"
+						: hashScenario.equals("different") ? "f".repeat(64)
+								: SourceFingerprint.sha256(inventory.m2tsPath());
 		var timing = new M2tsTimingManifest(2, inventory.m2tsPath().toString(), inventory.sourceBytes(), 90_000L,
-				streams, null, Map.of(0x1011, 1000L, 0x1102, 100L, 0x1200, 10L, 0, 2L));
+				streams, sourceHash, Map.of(0x1011, 1000L, 0x1102, 100L, 0x1200, 10L, 0, 2L));
 		M2tsTiming.write(directory.resolve("timing.json"), timing);
 		var timingIdentity = ExtractionCache.identity(directory.resolve("timing.json"));
 		artifacts.put("timing.json", new ExtractionCache.Identity("timing.json", timingIdentity.size(),
 				timingIdentity.modified(), timingIdentity.fileKey()));
 		var manifest = new ExtractionCache.Manifest(ExtractionCache.VERSION, root.toRealPath().toString(),
 				ExtractionCache.identity(inventory.m2tsPath()), ExtractionCache.identity(inventory.clpiPath()), info,
-				selected, artifacts, inventory.duration90k());
+				selected, artifacts, inventory.duration90k(), sourceHash);
 		ExtractionCache.write(directory.resolve(ExtractionCache.FILE_NAME), manifest);
 		var reference = ExtractionCache.reference(directory.resolve(ExtractionCache.FILE_NAME));
 		ExtractionCache.validate(reference);

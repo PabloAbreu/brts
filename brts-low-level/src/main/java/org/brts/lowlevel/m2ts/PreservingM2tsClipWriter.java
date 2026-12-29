@@ -44,6 +44,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.brts.common.m2ts.ExtractionCache;
+import org.brts.common.m2ts.BlurayLpcmInspector;
 import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.m2ts.M2tsExtractor;
 import org.brts.common.m2ts.M2tsParser;
@@ -74,19 +75,25 @@ import lombok.extern.slf4j.Slf4j;
 
 /**
  * Opt-in, fail-closed tsMuxeR preservation path. Source ES is re-extracted for legacy descriptors, or reused from a
- * validated pinned extraction cache, to validate the manifest and copied tracks. Every attempt is retained; only a
- * validated normalized M2TS and regenerated CLPI are published. Supports one AVC/HEVC video, AC3/EAC3, Dolby TrueHD,
- * DTS-family audio and PGS. AC3 uses syncframe/sample clocks independently of PES boundaries. Other retained audio
- * codecs require strict PES-grid checks (repacketization is unsupported). Video requires one AUD-delimited single-slice
- * picture per timestamped PES; unproven layouts fail closed. This writer checks source video before mux, not before
- * encoding in an upstream batch. Clock discontinuities, changed presentation grids and copied-track timing changes are
- * rejected.
+ * validated pinned extraction cache, to validate the manifest and copied tracks. Cached LPCM is independently
+ * re-extracted from the digest-pinned source into the private attempt. Every attempt is retained; only a validated
+ * normalized M2TS and regenerated CLPI are published. Supports one AVC/HEVC video, AC3/EAC3, Dolby TrueHD, DTS-family
+ * audio, LPCM and PGS. LPCM retention requires inspected 5 ms PES payloads and byte-identical mux output; LPCM-to-AC3
+ * is rejected until decoded sample alignment can be proved. AC3 uses syncframe/sample clocks independently of PES
+ * boundaries. Other retained audio codecs require strict PES-grid checks (repacketization is unsupported). Video
+ * requires one AUD-delimited single-slice picture per timestamped PES; unproven layouts fail closed. This writer checks
+ * source video before mux, not before encoding in an upstream batch. Clock discontinuities, changed presentation grids
+ * and copied-track timing changes are rejected.
  */
 @Slf4j
 public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 	@Override
 	public void write(M2tsDescriptor descriptor, Path m2tsPath, Path clipPath) throws IOException {
 		validateFields(descriptor);
+		for (var stream : descriptor.getStreams())
+			if (stream.getSourceStreamTypeByte() != null
+					&& stream.getSourceStreamTypeByte() == StreamCodingType.LPCM.getCodingTypeByte())
+				AudioUtils.rejectUnprovenLpcmConversionTiming();
 		resolveAudioTransformationMetadata(descriptor);
 		Path source = absoluteFile(descriptor.getSourceM2ts());
 		Path sourceClpi = absoluteFile(descriptor.getSourceClpi());
@@ -148,6 +155,7 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 				&& manifest.sourceSize() == Files.size(source), "Timing manifest does not identify source M2TS");
 		Map<Integer, StreamTiming> timings = index(manifest);
 		Set<Integer> retained = new HashSet<>();
+		Set<Integer> lpcmPids = new HashSet<>();
 		M2tsDescriptor.StreamEntry video = null;
 		for (var stream : descriptor.getStreams()) {
 			require(retained.add(stream.getPid()), "Duplicate descriptor PID " + stream.getPid());
@@ -160,6 +168,8 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			StreamCodingType sourceCodingType = StreamCodingType.fromByte(sourceType, false);
 			require(sourceCodingType != null && isSupportedPreservationCodec(sourceCodingType),
 					"Unsupported descriptor source stream type " + sourceType);
+			if (sourceCodingType == StreamCodingType.LPCM)
+				lpcmPids.add(stream.getPid());
 			require(original.getStreamTypeByte() == sourceType, "Descriptor source codec does not match original");
 			if (stream.getSourceStreamTypeByte() != null) {
 				StreamCodingType outputType = StreamCodingType.fromByte(stream.getStreamTypeByte(), false);
@@ -189,12 +199,37 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 		require(video != null, "One AVC/HEVC video is required");
 		validateSourceVideo(sourceInfo, video);
 		Path originalExtraction = cache == null ? stage.resolve("source-check") : cache.directory();
+		String lpcmSourceHash = lpcmPids.isEmpty() ? null
+				: cache != null ? cache.manifest().sourceSha256()
+						: manifest.sourceSha256() != null ? manifest.sourceSha256() : SourceFingerprint.sha256(source);
+		if (!lpcmPids.isEmpty())
+			SourceFingerprint.verify(source, lpcmSourceHash);
 		M2tsTimingManifest actualSource = cache == null ? extract(source, sourceInfo, originalExtraction, retained)
 				: cache.timing();
 		Map<Integer, StreamTiming> actualTimings = index(actualSource);
 		for (int pid : retained)
-			require(timings.get(pid).equals(actualTimings.get(pid)),
-					"Source timing manifest is stale or differs from re-extraction for PID " + pid);
+			if (cache == null || !lpcmPids.contains(pid))
+				require(timings.get(pid).equals(actualTimings.get(pid)),
+						"Source timing manifest is stale or differs from re-extraction for PID " + pid);
+		Path lpcmExtraction = originalExtraction;
+		if (!lpcmPids.isEmpty()) {
+			if (cache != null) {
+				lpcmExtraction = stage.resolve("source-lpcm-check");
+				actualTimings = index(extract(source, sourceInfo, lpcmExtraction, lpcmPids));
+			}
+			SourceFingerprint.verify(source, lpcmSourceHash);
+			for (int pid : lpcmPids) {
+				StreamTiming original = actualTimings.get(pid);
+				require(original != null && original.codingType() == StreamCodingType.LPCM,
+						"Missing LPCM in source re-extraction for PID " + pid);
+				validateTiming(original);
+				timings.put(pid, original);
+			}
+		}
+		Map<Integer, Path> originalFiles = new HashMap<>();
+		for (int pid : retained)
+			originalFiles.put(pid, (lpcmPids.contains(pid) ? lpcmExtraction : originalExtraction)
+					.resolve(timings.get(pid).fileName()));
 		long origin = timings.get(video.getPid()).firstPts90k();
 		require(origin >= 0, "Negative source video origin is unsupported");
 		var sourceGeometry = PreservationVideoGeometry.read(source, video.getPid(), video.getStreamTypeByte());
@@ -207,11 +242,23 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 				video);
 		List<Path> muxInputs = new ArrayList<>();
 		for (var stream : descriptor.getStreams()) {
-			Path input = absoluteFile(stream.getFile());
 			StreamTiming timing = timings.get(stream.getPid());
-			Path originalEs = originalExtraction.resolve(timing.fileName());
+			Path originalEs = originalFiles.get(stream.getPid());
+			Path input = timing.codingType() == StreamCodingType.LPCM && stream.getSourceStreamTypeByte() == null
+					? originalEs
+					: absoluteFile(stream.getFile());
 			if (timing.codingType() == StreamCodingType.DOLBY_AC3)
 				PreservationAc3Timeline.validate(originalEs, timing);
+			if (timing.codingType() == StreamCodingType.LPCM) {
+				var inspected = BlurayLpcmInspector.inspect(originalEs, timing);
+				var clpiAudio = originalClpi.getStreams().stream().filter(s -> s.getPid() == stream.getPid())
+						.findFirst().orElseThrow(() -> new IOException("Missing LPCM CLPI metadata"));
+				validateLpcmClpi(inspected, clpiAudio);
+				if (stream.getSourceStreamTypeByte() == null)
+					validateLpcmMuxFrames(originalEs, timing, inspected);
+				else
+					validateLpcmConversionIdentity(stream, source, inspected);
+			}
 			if (!timing.codingType().isVideo() && stream.getSourceStreamTypeByte() == null)
 				require(Files.mismatch(input, originalEs) == -1,
 						"Copied stream bytes differ from source extraction for PID " + stream.getPid());
@@ -253,9 +300,13 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 				videoShift = shift;
 			// A constant shift cannot repair dropped samples, changed gaps or presentation cadence.
 			if (entry.getSourceStreamTypeByte() != null) {
-				validateConvertedAudioPresentation(original, muxed, shift, entry);
+				if (original.codingType() == StreamCodingType.LPCM)
+					validateLpcmConvertedPresentation(originalFiles.get(entry.getPid()), original,
+							stage.resolve("mux-check").resolve(muxed.fileName()), muxed, shift, entry);
+				else
+					validateConvertedAudioPresentation(original, muxed, shift, entry);
 			} else {
-				validatePresentation(original, muxed, shift, originalExtraction.resolve(original.fileName()),
+				validatePresentation(original, muxed, shift, originalFiles.get(entry.getPid()),
 						stage.resolve("mux-check").resolve(muxed.fileName()), aliasRate);
 			}
 		}
@@ -288,13 +339,17 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			validateTiming(result);
 			require(Objects.equals(original.firstPts90k(), result.firstPts90k()), "Final presentation origin changed");
 			if (entry.getSourceStreamTypeByte() != null) {
-				validateConvertedAudioPresentation(original, result, 0, entry);
+				if (original.codingType() == StreamCodingType.LPCM)
+					validateLpcmConvertedPresentation(originalFiles.get(entry.getPid()), original,
+							stage.resolve("final-check").resolve(result.fileName()), result, 0, entry);
+				else
+					validateConvertedAudioPresentation(original, result, 0, entry);
 			} else {
-				validatePresentation(original, result, 0, originalExtraction.resolve(original.fileName()),
+				validatePresentation(original, result, 0, originalFiles.get(entry.getPid()),
 						stage.resolve("final-check").resolve(result.fileName()), aliasRate);
 			}
 			if (!original.codingType().isVideo() && entry.getSourceStreamTypeByte() == null)
-				require(Files.mismatch(originalExtraction.resolve(original.fileName()),
+				require(Files.mismatch(originalFiles.get(entry.getPid()),
 						stage.resolve("final-check").resolve(result.fileName())) == -1,
 						"Final copied ES/SUP bytes or PGS timestamps changed for PID " + entry.getPid());
 		}
@@ -382,7 +437,14 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 		force(normalized);
 		force(normalizedClpi);
 		SourceFingerprint.verify(source, descriptor.getSourceM2tsSha256());
+		SourceFingerprint.verify(source, lpcmSourceHash);
 		SourceFingerprint.verify(sourceClpi, descriptor.getSourceClpiSha256());
+		for (var entry : descriptor.getStreams()) {
+			StreamTiming original = timings.get(entry.getPid());
+			if (original.codingType() == StreamCodingType.LPCM && entry.getSourceStreamTypeByte() != null)
+				validateLpcmConversionIdentity(entry, source,
+						BlurayLpcmInspector.inspect(originalFiles.get(entry.getPid()), original));
+		}
 		if (cache != null)
 			validateCache(descriptor, source, sourceClpi, manifestPath, target, targetClpi, root, stage);
 		PreservationPublication.publish(root, normalized, normalizedClpi, target, targetClpi);
@@ -511,7 +573,10 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			Path audioPath = absoluteFile(stream.getFile());
 			require(metadataPath.getParent().equals(audioPath.getParent()),
 					"Converted audio metadata sidecar must be colocated with its elementary stream");
-			AudioInfo info = JsonMapperFactory.get().readValue(metadataPath.toFile(), AudioInfo.class);
+			var metadata = JsonMapperFactory.get().readTree(metadataPath.toFile());
+			require(stream.getAudioConversionMode().equals(metadata.path("conversionMode").asText()),
+					"Converted audio metadata mode does not match descriptor for PID " + stream.getPid());
+			AudioInfo info = JsonMapperFactory.get().treeToValue(metadata, AudioInfo.class);
 			AudioDownconversion mode;
 			try {
 				mode = AudioDownconversion.valueOf(stream.getAudioConversionMode());
@@ -522,12 +587,12 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 					&& info.streamTypeByte() == stream.getStreamTypeByte() && info.channels() > 0
 					&& info.sampleRateHz() > 0,
 					"Converted audio metadata does not match descriptor output PID " + stream.getPid());
-			boolean trueHdCore = stream.getSourceStreamTypeByte() == StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte()
-					&& mode == AudioDownconversion.AC3_640_KBPS_5_1;
-			if (trueHdCore)
+			if (mode == AudioDownconversion.TRUEHD_AC3_CORE) {
+				require(stream.getSourceStreamTypeByte() == StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte(),
+						"TrueHD AC-3 core extraction requires a TrueHD source for PID " + stream.getPid());
 				require(info.sampleRateHz() == 48_000 && info.bitrateKbps() > 0,
 						"Extracted AC-3 core has invalid sample rate or bitrate for PID " + stream.getPid());
-			else if (mode.getChannels() != null)
+			} else if (mode.getChannels() != null)
 				require(info.channels() == mode.getChannels() && info.sampleRateHz() == 48_000
 						&& info.bitrateKbps() == mode.getBitrateKbps(),
 						"Converted AC-3 output does not match the requested profile for PID " + stream.getPid());
@@ -577,7 +642,62 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 	}
 
 	static boolean isSupportedPreservationCodec(StreamCodingType type) {
-		return type != null && M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(type);
+		return type != null
+				&& (type == StreamCodingType.LPCM || M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(type));
+	}
+
+	static void validateLpcmClpi(BlurayLpcmInspector.Inspection inspection, ClipStream clpi) throws IOException {
+		int channels = inspection.format().channels();
+		int rate = inspection.format().sampleRateHz();
+		Integer layout = clpi.getAudioChannelLayout();
+		Integer frequency = clpi.getSampleRate();
+		require(layout == null || layout == 0 || layout == 1 && channels == 1 || layout == 3 && channels == 2
+				|| (layout == 6 || layout == 12) && channels >= 3,
+				"LPCM payload conflicts with CLPI channel layout for PID " + inspection.pid());
+		require(frequency == null || frequency == 0 || frequency == 1 && rate == 48_000
+				|| frequency == 4 && rate == 96_000 || frequency == 5 && rate == 192_000
+				|| frequency == 12 && (rate == 48_000 || rate == 192_000)
+				|| frequency == 14 && (rate == 48_000 || rate == 96_000),
+				"LPCM payload conflicts with CLPI sample rate for PID " + inspection.pid());
+	}
+
+	/** tsMuxeR assigns 5 ms to each raw M2TS LPCM frame, regardless of its declared size. */
+	static void validateLpcmMuxFrames(Path es, StreamTiming timing, BlurayLpcmInspector.Inspection inspection)
+			throws IOException {
+		long expected = (long) inspection.format().sampleRateHz() / 200 * inspection.format().bytesPerSampleFrame();
+		require(Set.of(960L, 1440L, 1920L, 2880L, 3840L, 4320L, 5760L, 7680L, 8640L, 11520L, 17280L).contains(expected),
+				"LPCM PID " + timing.pid() + " has a packet size unsupported by tsMuxeR");
+		var pes = timing.pesTimings();
+		long size = Files.size(es);
+		for (int i = 0; i < pes.size(); i++) {
+			long end = i + 1 == pes.size() ? size : pes.get(i + 1).outputOffset();
+			require(end - pes.get(i).outputOffset() == expected + 4,
+					"LPCM PID " + timing.pid() + " is not framed in tsMuxeR-compatible 5 ms packets");
+		}
+	}
+
+	static void validateLpcmConversionIdentity(M2tsDescriptor.StreamEntry entry, Path source,
+			BlurayLpcmInspector.Inspection inspection) throws IOException {
+		var metadata = JsonMapperFactory.get().readTree(absoluteFile(entry.getAudioMetadataFile()).toFile());
+		var audio = metadata.path("sourceAudio");
+		require(metadata.path("identityVersion").asInt() == 1
+				&& AudioUtils.M2TS_PID_CONVERSION_ROUTE.equals(metadata.path("inputRoute").asText())
+				&& metadata.path("inputPid").isIntegralNumber() && metadata.path("inputPid").asInt() == entry.getPid()
+				&& source.toRealPath().toString().equals(metadata.path("sourcePath").asText())
+				&& SourceFingerprint.sha256(source).equals(metadata.path("sourceSha256").asText())
+				&& SourceFingerprint.sha256(absoluteFile(entry.getFile()))
+						.equals(metadata.path("outputSha256").asText())
+				&& audio.path("streamTypeByte").asInt() == StreamCodingType.LPCM.getCodingTypeByte()
+				&& audio.path("channels").asInt() == inspection.format().channels()
+				&& audio.path("sampleRateHz").asInt() == inspection.format().sampleRateHz()
+				&& inspection.format().bitsPerSample() != 20,
+				"LPCM conversion source/output identity or format mismatch for PID " + entry.getPid());
+	}
+
+	static void validateLpcmConvertedPresentation(Path sourceEs, StreamTiming source, Path outputEs,
+			StreamTiming output, long shift, M2tsDescriptor.StreamEntry entry) throws IOException {
+		// Frame counts and timestamps alone cannot reveal encoder priming or resampler delay.
+		AudioUtils.rejectUnprovenLpcmConversionTiming();
 	}
 
 	private static final double ALIAS_DRIFT_TICKS_PER_FRAME = 0.005;
@@ -609,6 +729,17 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 		require(source.codingType() == generated.codingType(), "Presentation codec changed");
 		if (source.codingType() == StreamCodingType.DOLBY_AC3) {
 			PreservationAc3Timeline.compare(sourceEs, source, generatedEs, generated, shift);
+			return;
+		}
+		if (source.codingType() == StreamCodingType.LPCM) {
+			var original = BlurayLpcmInspector.inspect(sourceEs, source);
+			var muxed = BlurayLpcmInspector.inspect(generatedEs, generated);
+			validateLpcmMuxFrames(sourceEs, source, original);
+			validateLpcmMuxFrames(generatedEs, generated, muxed);
+			require(original.format().equals(muxed.format()) && original.sampleCount() == muxed.sampleCount()
+					&& original.firstPts90k() == Math.addExact(muxed.firstPts90k(), shift)
+					&& Files.mismatch(sourceEs, generatedEs) == -1,
+					"Copied LPCM bytes, format or sample clock changed for PID " + source.pid());
 			return;
 		}
 		if (source.codingType().isVideo()) {
@@ -709,6 +840,7 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			case H265_HEVC -> "V_MPEGH/ISO/HEVC";
 			case DOLBY_AC3, DOLBY_AC3_PLUS, DOLBY_TRUEHD -> "A_AC3";
 			case DTS, DTS_HD, DTS_HD_MASTER_AUDIO, DTS_EXPRESS -> "A_DTS";
+			case LPCM -> "A_LPCM";
 			case PRESENTATION_GRAPHICS -> "S_HDMV/PGS";
 			default -> throw new IOException("Unsupported preservation codec");
 			};

@@ -32,6 +32,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -39,7 +40,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
+import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
@@ -49,6 +52,8 @@ import org.brts.common.m2ts.model.M2tsTimingManifest.SegmentTiming;
 import org.brts.common.m2ts.model.M2tsTimingManifest.StreamTiming;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.utils.Extensions;
+
+import com.fasterxml.jackson.databind.SerializationFeature;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -76,34 +81,40 @@ final class TimingPreservingExtractor {
 		log.info("Starting extraction for source: {} into {}", source, outputDir);
 		Files.createDirectories(outputDir);
 		Path manifestPath = outputDir.resolve(M2tsTimingManifest.FILE_NAME);
-		if (Files.exists(manifestPath) && Files.isSameFile(source, manifestPath))
-			throw new IOException("Timing manifest aliases the source: " + manifestPath);
-		// A failed rerun must not leave an old success contract beside partial new ES files.
-		Files.deleteIfExists(manifestPath);
+		checkSourceAlias(source, manifestPath, "Timing manifest");
 		Path temporaryManifest = null;
+		Map<Path, Path> temporaryOutputs = new LinkedHashMap<>();
 		try {
 			long sourceSize = Files.size(source);
-			if (sourceSize == 0 || sourceSize % 192 != 0)
-				throw new IOException("Empty or truncated M2TS source: " + source);
+			Map<Integer, M2tsStreamInfo> selected = new LinkedHashMap<>();
 			for (M2tsStreamInfo metadata : info.getStreams() == null ? List.<M2tsStreamInfo>of() : info.getStreams()) {
 				if (filter != null && !filter.isEmpty() && !filter.contains(metadata.getPid()))
 					continue;
 				int pid = metadata.getPid();
-				if (pid <= 0 || pid >= 0x1FFF || streams.containsKey(pid))
+				if (pid <= 0 || pid >= 0x1FFF || selected.containsKey(pid))
 					throw new IOException("Invalid or duplicate elementary PID: " + pid);
 				String fileName = String.format("pid_%04x.%s", pid, Extensions.extensionForStream(metadata));
-				OutputStream out = null;
-				if (doExtract)
-					out = new BufferedOutputStream(Files.newOutputStream(outputDir.resolve(fileName)));
-				else
-					out = OutputStream.nullOutputStream();
-				Path path = outputDir.resolve(fileName);
-				if (Files.exists(path) && Files.isSameFile(source, path))
-					throw new IOException("Extraction output aliases the source: " + path);
+				checkSourceAlias(source, outputDir.resolve(fileName), "Extraction output");
+				selected.put(pid, metadata);
+			}
+			// A failed rerun must not leave an old success contract beside partial new ES files.
+			Files.deleteIfExists(manifestPath);
+			if (sourceSize == 0 || sourceSize % 192 != 0)
+				throw new IOException("Empty or truncated M2TS source: " + source);
+			if (selected.isEmpty() || (filter != null && !filter.isEmpty() && !selected.keySet().containsAll(filter)))
+				throw new IOException("No streams selected or requested PID is absent from source metadata");
+			for (M2tsStreamInfo metadata : selected.values()) {
+				int pid = metadata.getPid();
+				String fileName = String.format("pid_%04x.%s", pid, Extensions.extensionForStream(metadata));
+				OutputStream out = OutputStream.nullOutputStream();
+				if (doExtract) {
+					Path temporary = outputDir.resolve(".extract-" + UUID.randomUUID());
+					out = new BufferedOutputStream(
+							Files.newOutputStream(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE));
+					temporaryOutputs.put(outputDir.resolve(fileName), temporary);
+				}
 				streams.put(pid, new Stream(metadata, fileName, out));
 			}
-			if (streams.isEmpty() || (filter != null && !filter.isEmpty() && !streams.keySet().containsAll(filter)))
-				throw new IOException("No streams selected or requested PID is absent from source metadata");
 			String sourceSha256 = readTransport(source, info.getPcrPid(), expectedSourceSha256 != null);
 			if (Files.size(source) != sourceSize
 					|| (expectedSourceSha256 != null && !sourceSha256.equalsIgnoreCase(expectedSourceSha256)))
@@ -119,8 +130,20 @@ final class TimingPreservingExtractor {
 			M2tsTimingManifest manifest = new M2tsTimingManifest(M2tsTimingManifest.CURRENT_VERSION,
 					source.toAbsolutePath().normalize().toString(), sourceSize, firstPcr, List.copyOf(timings),
 					sourceSha256, sourcePacketCounts, List.copyOf(atcSequences));
-			temporaryManifest = Files.createTempFile(outputDir, ".timing-", ".json");
-			M2tsTiming.write(temporaryManifest, manifest);
+			Path candidate = outputDir.resolve(".timing-" + UUID.randomUUID() + ".json");
+			try (OutputStream out = Files.newOutputStream(candidate, StandardOpenOption.CREATE_NEW,
+					StandardOpenOption.WRITE)) {
+				temporaryManifest = candidate;
+				JsonMapperFactory.get().writer().without(SerializationFeature.INDENT_OUTPUT).writeValue(out, manifest);
+			}
+			if (!manifest.equals(M2tsTiming.read(temporaryManifest)))
+				throw new IOException("Timing manifest changed while being prepared: " + temporaryManifest);
+			for (Map.Entry<Path, Path> output : temporaryOutputs.entrySet()) {
+				checkSourceAlias(source, output.getKey(), "Extraction output");
+				// Replace the directory entry, never open an existing file or follow its final symlink.
+				Files.move(output.getValue(), output.getKey(), StandardCopyOption.REPLACE_EXISTING);
+			}
+			checkSourceAlias(source, manifestPath, "Timing manifest");
 			try {
 				Files.move(temporaryManifest, manifestPath, StandardCopyOption.ATOMIC_MOVE,
 						StandardCopyOption.REPLACE_EXISTING);
@@ -135,10 +158,17 @@ final class TimingPreservingExtractor {
 			try {
 				closeStreams();
 			} finally {
+				for (Path temporary : temporaryOutputs.values())
+					Files.deleteIfExists(temporary);
 				if (temporaryManifest != null)
 					Files.deleteIfExists(temporaryManifest);
 			}
 		}
+	}
+
+	private static void checkSourceAlias(Path source, Path destination, String description) throws IOException {
+		if (Files.exists(destination) && Files.isSameFile(source, destination))
+			throw new IOException(description + " aliases the source: " + destination);
 	}
 
 	private void closeStreams() throws IOException {

@@ -56,7 +56,7 @@ public class DiscShrinkDescriptor {
 	/** Ordered global audio downgrade rules; null or empty leaves audio unchanged. */
 	private List<AudioDowngradeRule> audioDowngradeRules;
 
-	/** Predicates are optional wildcards; target is an AudioDownconversion enum name. */
+	/** Predicates are optional wildcards; target names a high-level audio intent. */
 	@Getter
 	@Setter
 	@NoArgsConstructor
@@ -76,8 +76,13 @@ public class DiscShrinkDescriptor {
 		@JsonDeserialize(using = LanguagesDeserializer.class)
 		private List<String> languages;
 
-		/** Target audio format; must be an AudioDownconversion enum name. */
+		/** Target intent: AC3, CORE, AC3_STEREO, or AC3_5_1. */
 		private String target;
+	}
+
+	/** High-level outcomes resolved to an operation for each retained audio stream. */
+	public enum AudioDowngradeIntent {
+		AC3, CORE, AC3_STEREO, AC3_5_1
 	}
 
 	/** Accept one string or an array of strings, without coercing other JSON values. */

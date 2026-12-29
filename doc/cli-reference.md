@@ -47,8 +47,10 @@ selected retained audio/subtitles with timing, counting **every transport PID in
 full source pass**. This includes removed tracks, PSI, null packets and any Dolby Vision
 companion PID, even though those streams are not necessarily extracted. A bounded metadata
 probe may precede extraction; “one pass” does not mean a single source open. A valid cache hit
-reuses persisted metadata, timing, elementary streams and counts without another source probe
-or extraction. Strict extraction errors can therefore fail planning.
+reuses persisted metadata, timing, elementary streams and counts without another metadata probe
+or extraction during preparation. Selected LPCM additionally requires source hashing, including
+on cache validation; preservation later independently re-extracts it. Strict extraction errors
+can therefore fail planning.
 
 Complete immutable extraction caches live at
 `OUTPUT/.brts-shrink/cache/CLIP-ID/<cache-key>/`. Default job workspaces live separately at
@@ -69,19 +71,25 @@ fails, the command reports the error rather than overwriting existing destinatio
 Run a generated descriptor with
 `low batch-run --descriptor ABSOLUTE-BATCH-PATH`; add `--resume` after a failed batch to keep
 its completed ordinary-step prefix. Every initial run and resume first validates the pinned
-cache in preflight, then runs the remaining ordinary steps: `video-convert`, followed by
-`m2ts-create`. Preflight is never skipped as already completed. Video conversion uses
+cache in preflight, then runs the remaining ordinary steps: selected audio conversions, optional
+`video-convert`, and `m2ts-create`. Preflight is never skipped as already completed. Video conversion uses
 `--overwrite` for safe step retries. Preparation refuses existing workspace descriptors:
 execute/resume their batch, or choose a new workspace.
 
-Cache validation trusts canonical paths, exact sizes, full-precision modification times and
-file keys where available, plus metadata/timing consistency; it is **not cryptographic**.
-Same-size changes that preserve those attributes may go undetected. `--compute-sha256` opts
-into content fingerprinting; it is not the default cache-validation mode. A stale deferred or
-resumed job fails before encoding rather than silently re-extracting or changing its plan;
-replan against valid inputs. Complete caches remain after success and after decisions requiring
-no video conversion. Cleanup is manual: do not delete caches or workspaces needed by pending
-or active jobs, and do not modify cached elementary streams.
+Cache validation checks canonical paths, exact sizes, full-precision modification times and
+file keys where available, plus metadata/timing consistency. Without a pinned source digest,
+same-size changes that preserve those attributes may go undetected. `--compute-sha256` opts
+into source content fingerprinting; selected LPCM automatically pins a source SHA-256 at
+extraction and checks it on every cache validation, even without that option. Validation reads
+the entire source when a digest is present, but does not parse or extract its transport.
+Cached elementary artifacts are still attribute-checked, not content-hashed. For retained LPCM,
+the preservation writer independently re-extracts the selected PID from the digest-verified
+source into its private attempt and uses those bytes and timings, rather than trusting cached
+LPCM for muxing. Older LPCM caches without the required digest must be removed and replanned
+once no pending jobs depend on them. A stale deferred or resumed job fails before encoding rather
+than silently rebuilding its cache or changing its plan. Complete caches remain after success
+and after decisions requiring no video conversion. Cleanup is manual: do not delete caches or
+workspaces needed by pending or active jobs, and do not modify cached elementary streams.
 
 Video conversion publishes only `BDMV/STREAM/CLIP-ID.m2ts` and
 `BDMV/CLIPINF/CLIP-ID.clpi`. Existing destination files and source-root aliases (including
@@ -92,17 +100,40 @@ source disc is not copied; source files and playlists are never modified.
 when omitted. The encoder and tsMuxeR are required only when executing, not while generating
 the batch. No Java-mux fallback is allowed for this preservation workflow.
 
-Supported input is one primary AVC/HEVC video (PID `0x1011`), retained AC3/E-AC3, Dolby TrueHD,
+Supported input is one primary AVC/HEVC video (PID `0x1011`), retained LPCM, AC3/E-AC3, Dolby TrueHD,
 DTS (including DTS-HD HRA, DTS-HD MA and DTS Express) audio, and PGS subtitles. Retained audio is
-copied unchanged unless its PID has an explicit `audioDownconversions` mode in the shrink config:
-AC-3 640 kbps 5.1, AC-3 192 kbps stereo, or DTS-HD core extraction. Audio output estimates are
-applied before video bitrate allocation. For TrueHD, the AC-3 640 mode extracts the embedded AC-3
-core without re-encoding, preserving its actual bitrate and channels; planning conservatively
-estimates 640 kbps. Other sources are encoded to the named profile. If audio/removal alone is estimated to fit, video is
+copied unchanged unless its PID has an explicit `audioDownconversions` operation in the shrink
+config. `AC3_640_KBPS_5_1` and `AC3_192_KBPS_STEREO` always encode to their named profiles at
+48 kHz, including for TrueHD; `TRUEHD_AC3_CORE` extracts the embedded AC-3 core, and `DTS` extracts
+a DTS-HD HRA/MA core. TrueHD core bitrate and layout vary; missing or invalid cores fail safely
+without an encode fallback. Planning estimates that core at 640 kbps. Audio output estimates are
+applied before video bitrate allocation. If audio/removal alone is estimated to fit, video is
 passed through unchanged; otherwise video is encoded using the remaining budget. Interactive/
 unknown streams, secondary video and unsupported retained codecs are rejected. No frame rate,
 geometry or playback-speed change is requested. PGS is extracted as timed SUP data while retaining
 its usual `.pgs` filename extension. Preservation validation may reject incompatible source layouts.
+
+LPCM retention is implemented with strict validation, not blanket support for every Blu-ray LPCM
+format. Public WAV extraction fixtures cover 16- and 24-bit stereo, 5.1(side), and 7.1; shrink
+integration fixtures use 16-bit, 48 kHz audio and are conditional on external tools. Successful
+extraction or fixture coverage alone does not establish that a source can be retained or converted.
+Retained LPCM must have one complete LPCM payload per PES, stable format and a consistent sample
+clock: the first PES needs a PTS, later PTS anchors must agree with one clock phase, and any DTS
+must equal its PTS. Retention also requires tsMuxeR-compatible 5 ms PES payloads and compatible
+CLPI metadata. The writer checks output format, sample count, first PTS and byte-identical LPCM
+payloads. Unsupported framing, conflicting metadata or invalid timelines are rejected rather than
+silently treated as preserved. The inspector does not decode samples or validate padding-channel
+contents, 20-bit padding bits or unused header bits; its 20-bit sample count assumes three-byte
+storage and does not prove 20-bit conformance or decodability.
+
+**Blu-ray LPCM-to-AC-3 conversion in shrink and the direct M2TS-PID route is disabled** until
+encoder/resampler sample delay is validated and corrected; matching timestamps and durations do
+not prove sample alignment. Low-level shrink rejects a configured LPCM AC-3 operation during
+validation, before a plan or batch is produced. Disc planning keeps clips with a resolved LPCM
+conversion request unchanged and reserves their full source size. Execution and preservation
+guards prevent existing deferred jobs or transformed descriptors from publishing a converted pair.
+For standalone conversion and extraction details, see
+[LPCM operations](#lpcm-extraction-and-audio-conversion).
 
 The calculated video rate is rounded down and capped at 40000 kbps after planner safety, unchanged nonvideo packet
 bytes, estimated output bytes for converted audio, a further 2% mux reserve and 192/184 transport
@@ -164,16 +195,32 @@ language codes. All tracks matching a selected code are retained. For example:
 
 After language selection, `audioDowngradeRules` applies the first matching **compatible** rule
 to each retained audio track; a matching but incompatible rule falls through to the next one.
-Omitting the array, setting it to null, or supplying an empty array preserves legacy behavior:
-retained audio is not converted. Rules are global, including for playlist overrides; tracks
+Omitting the array, setting it to null, or supplying an empty array leaves retained audio unchanged.
+Rules are global, including for playlist overrides; tracks
 removed by language filtering are never converted. A shared clip still requires compatible
 playlist selections. Reusable rules that match no retained track or have an impossible explicit
 source/target combination are allowed. Structurally shadowed rules are rejected even if the
 earlier rule's target would be incompatible. Unsupported or unsafe clips remain unchanged.
 
+The four `target` intents are `AC3`, `CORE`, `AC3_STEREO` and `AC3_5_1`; low-level mode names
+are not aliases. `CORE` extracts DTS-HD's DTS core or TrueHD's AC-3 core. `AC3` extracts the TrueHD
+core regardless of channel count, but selects stereo encoding for other supported sources with 2–5
+known channels and 5.1 for 6+; thus 3–5 channels are downmixed to stereo, not upmixed. Mono or
+unknown channel counts skip encoding. Explicit stereo and 5.1 encode at 192 and 640 kbps respectively
+and require at least 2 and 6 known source channels. Inventory may not provide an exact channel count,
+especially for TrueHD or DTS-HD, so even a sufficiently multichannel source can skip an encode;
+rule selection does not probe to fill the missing count. Encoding is at 48 kHz, and a known source bitrate
+must exceed the selected rate. Unknown bitrate allows non-AC-3 input with a diagnostic and no savings
+guarantee, but skips AC-3 input. Core extraction has no fixed-profile bitrate gate and makes no fixed
+layout promise. Old persisted descriptors and generated batches have no compatibility or migration guarantee.
+
 For example, [the disc-shrink config](../examples/disc-shrink-config.json) extracts DTS cores
-from English DTS-HD, extracts the original AC-3 core from eligible English TrueHD, and converts eligible
-Spanish audio of any type to AC-3 192 kbps stereo; French audio is retained without conversion.
+from English DTS-HD, extracts the original AC-3 core from eligible English TrueHD, and requests
+AC-3 192 kbps stereo for eligible Spanish E-AC-3. LPCM may be retained or removed by language
+selection; its presence alone does not force a whole-clip copy. Only a rule that actually resolves
+to an LPCM conversion after selection keeps the entire clip unchanged because sample-delay
+alignment is unproven. An inapplicable rule can fall through, and an unselected LPCM track cannot
+trigger this fallback. Other unsafe or failed clip reductions retain or restore the original pair.
 See the [disc-shrink descriptor](descriptors.md#disc-shrink-descriptor) for the exact JSON shape,
 wildcards, ordering, validation and compatibility requirements.
 
@@ -205,8 +252,9 @@ The generated preflight invokes `low m2ts-extract --cache-reference JOB/cache-re
 (with absolute paths in generated descriptors). All three cache-mode flags are required
 together. `--input` must identify the cached original source and `--output` the existing cache
 directory. This mode reads cache metadata/timing and checks source, CLPI and artifact attributes
-and workspace placement; it performs **no filesystem writes, source transport parsing or
-extraction**. It rejects `--pids`, `--igs-demux` and source fingerprint options. Ordinary
+and workspace placement; it also reads and hashes the source when the cache has a pinned digest,
+as it must for selected LPCM. It performs **no filesystem writes, source transport parsing or
+extraction**. It rejects `--pids`, `--igs-demux`, LPCM WAV options and source fingerprint options. Ordinary
 `m2ts-extract` behavior is unchanged. See [cache reference schema](descriptors.md#extraction-cache-reference)
 and [batch preflight semantics](descriptors.md#batch-run-descriptor).
 
@@ -232,7 +280,8 @@ BRTS_CLI_BANNER=false ./brts_debug_launch.sh low clip-parse --input 00001.clpi
 | `mp4-info` | Inspect an MP4/MOV file and emit track metadata as JSON |
 | `m2ts-info` | Inspect stream and timing metadata of an M2TS file |
 | `m2ts-probe` | Probe M2TS transport and decoded video metadata |
-| `m2ts-extract` | Demux elementary streams from an M2TS file |
+| `m2ts-extract` | Demux elementary streams from an M2TS file, with optional separate LPCM WAV export |
+| `audio-convert` | Convert elementary audio or an M2TS audio PID to AC-3, or extract an audio core |
 | `m2ts-create` | Mux elementary streams into a new M2TS file with matching CLPI |
 | `m2ts-shrink` | Analyze stream selection; execute or defer video-required shrinking into a separate disc root |
 | `m2ts-igs-mux` | Mux an IGS stream into a new M2TS file with matching CLPI |
@@ -276,6 +325,42 @@ full-stream validation: absent HDR evidence is unknown, not proof of absence. A 
 files with no video streams return an empty `videoMetadataByPid` map. The backend defaults to `ffprobe` and falls back
 to the bounded FFmpeg library probe if the executable is unavailable; `brts.clpi.probe.engine=ffmpeg` selects the
 library explicitly.
+
+### LPCM extraction and audio conversion
+
+`low m2ts-extract --input FILE --output DIRECTORY --lpcm-wav-pid PID --lpcm-wav-output FILE`
+performs the normal elementary-stream extraction and additionally exports the selected LPCM PID
+to a separate lossless WAV (RF64 automatically for large output). Supply both WAV options together;
+the PID is decimal or `0x`-prefixed hexadecimal and must identify one LPCM PMT stream. If
+`--pids` specifies a nonempty filter, include that PID. The WAV destination must be new and separate from the
+source and extraction artifacts; publication requires hard-link support in its destination directory.
+These options cannot be used in read-only cache-validation mode. A WAV export failure can occur
+after ordinary extraction has already written files.
+
+WAV export requires external `ffmpeg` and `ffprobe`. It accepts only 16/24-bit stereo, 5.1(side),
+or 7.1 Blu-ray LPCM with matching probe metadata; 20-bit and other layouts are rejected. The
+implementation recognizes 48, 96 and 192 kHz headers, but this is not a claim that every
+rate/layout combination has been verified. It checks transport continuity, complete timed PES
+packets, a stable format and continuous sample-clock timestamps, then validates WAV metadata,
+sample count and sample bytes/channel order. It may be combined with or without
+`--preserve-timing`; it does not replace or alter the ordinary extraction artifacts. The WAV
+contains audio samples, **not the original M2TS presentation timestamps**; it is not a replacement
+for timing-preserving PES extraction or proof of AC-3 encoder/resampler sample alignment.
+
+`low audio-convert --input FILE --input-pid PID --output FILE --mode MODE` selects an exact audio
+PID from a 192-byte M2TS input; the PID is decimal or `0x`-prefixed hexadecimal. This route only
+accepts `AC3_192_KBPS_STEREO` or `AC3_640_KBPS_5_1`, not the core-extraction modes. It requires
+known source channels and rate and rejects channel expansion. The CLI rejects LPCM after probing,
+before reusing or deleting a generated output; the underlying PID conversion also rejects it even
+after a full source inspection, because encoder/resampler sample-delay alignment is unproven.
+For supported non-LPCM sources both profiles encode lossy AC-3 at 48 kHz.
+The output is a new raw elementary stream; this standalone operation does **not** guarantee
+preservation of the source timeline. Without `--input-pid`, input must be probeable audio,
+not headerless PCM. That generic route can accept a probeable PCM WAV, but does not
+preserve or prove the original M2TS timeline and is not a workaround for shrink's LPCM conversion
+restriction. The external FFmpeg executable is required for encoding.
+Conditional integration tests and runtime validation, not the listed formats alone, determine
+whether a particular source and toolchain work.
 
 ## `mid` — middle-level disc authoring operations
 

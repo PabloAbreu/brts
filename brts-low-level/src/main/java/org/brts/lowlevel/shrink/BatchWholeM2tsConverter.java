@@ -41,6 +41,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 
 import org.brts.common.json.JsonMapperFactory;
+import org.brts.common.m2ts.BlurayLpcmInspector;
 import org.brts.common.m2ts.ExtractionCache;
 import org.brts.common.m2ts.M2tsParser;
 import org.brts.common.m2ts.SourceFingerprint;
@@ -160,7 +161,7 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 			if (track.codingType() == null || track.codingType().isMenu()) {
 				throw new IllegalArgumentException("Unknown/interactive streams are unsupported");
 			}
-			if (retained.contains(track.pid())
+			if (retained.contains(track.pid()) && track.codingType() != StreamCodingType.LPCM
 					&& !M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(track.codingType())) {
 				throw new IllegalArgumentException("Unsupported retained codec: " + track.codingType());
 			}
@@ -170,6 +171,47 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		log.debug("Validated extraction cache for clip ID {}", request.clipId());
 		if (cache != null) {
 			validateCacheRequest(cache, request, source, sourceClpi, outputRoot, retained);
+		}
+		boolean retainsLpcm = retained.stream()
+				.anyMatch(pid -> inventory.track(pid).codingType() == StreamCodingType.LPCM);
+		boolean convertsLpcm = retained.stream()
+				.anyMatch(pid -> inventory.track(pid).codingType() == StreamCodingType.LPCM
+						&& config.getAudioDownconversions() != null
+						&& config.getAudioDownconversions().containsKey(pid));
+		if (convertsLpcm && cache == null)
+			throw new IOException("LPCM conversion requires a validated extraction cache for full timeline inspection");
+		String lpcmSourceHash = retainsLpcm && cache != null ? cache.timing().sourceSha256() : null;
+		if (retainsLpcm && cache != null) {
+			if (lpcmSourceHash == null || !lpcmSourceHash.matches("[0-9a-fA-F]{64}"))
+				throw new IOException(
+						"LPCM cache lacks an extraction-time source SHA-256; remove stale entry and replan");
+			SourceFingerprint.verify(source, lpcmSourceHash);
+		}
+		if (convertsLpcm) {
+			for (int pid : retained) {
+				if (inventory.track(pid).codingType() != StreamCodingType.LPCM
+						|| !config.getAudioDownconversions().containsKey(pid))
+					continue;
+				var timing = cache.timing().streams().stream().filter(s -> s.pid() == pid).findFirst()
+						.orElseThrow(() -> new IOException("Missing LPCM timing for PID " + pid));
+				var inspected = BlurayLpcmInspector.inspect(cache.directory().resolve(timing.fileName()), timing);
+				var format = inspected.format();
+				var track = inventory.track(pid);
+				var cachedStream = cache.manifest().info().getStreams().stream().filter(s -> s.getPid() == pid)
+						.findFirst().orElseThrow(() -> new IOException("Missing cached LPCM metadata for PID " + pid));
+				if (format.bitsPerSample() == 20
+						|| !Set.of(BlurayLpcmInspector.Layout.STEREO, BlurayLpcmInspector.Layout.FIVE_ONE,
+								BlurayLpcmInspector.Layout.SEVEN_ONE).contains(format.layout())
+						|| !Objects.equals(track.channels(), format.channels())
+						|| !Objects.equals(track.sampleRateHz(), format.sampleRateHz())
+						|| !Objects.equals(cachedStream.getChannels(), format.channels())
+						|| !Objects.equals(cachedStream.getSampleRateHz(), format.sampleRateHz())
+						|| format.channels() < config.getAudioDownconversions().get(pid).getChannels())
+					throw new IOException(
+							"Unsupported or inconsistent LPCM conversion format for PID " + pid + ": " + format);
+			}
+			ExtractionCache.validate(request.extractionCache());
+			SourceFingerprint.verify(source, lpcmSourceHash);
 		}
 		int bitrate = videoConversion ? ShrinkBitrateBudget.availableBitrateKbps(inventory, plan, retained) : 0;
 		if (videoConversion) {
@@ -188,8 +230,9 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		if (info.getProgramPidMap() != null && info.getProgramPidMap().size() > 1) {
 			throw new IOException("Multiple transport programs are unsupported");
 		}
-		boolean computeSha256 = request.computeSha256();
-		String sourceSha256 = computeSha256 ? SourceFingerprint.sha256(source) : null;
+		boolean computeSha256 = request.computeSha256() || lpcmSourceHash != null;
+		String sourceSha256 = lpcmSourceHash != null ? lpcmSourceHash
+				: computeSha256 ? SourceFingerprint.sha256(source) : null;
 		String sourceClpiSha256 = computeSha256 ? SourceFingerprint.sha256(sourceClpi) : null;
 		Path defaultWork = outputRoot.resolve(".brts-shrink").resolve(request.clipId());
 		if (cache != null) {
@@ -275,9 +318,20 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 					entry.setSampleRateHz(48_000);
 				}
 				entry.setBitrateKbps(downconversion.getBitrateKbps());
-				audioConversionSteps.add(step("audio-convert", "--input", extracted.resolve(name), "--output",
-						outputAudio, "--mode", downconversion.name(), "--metadata-output", audioMetadata,
-						"--resume-generated-output", null));
+				if (downconversion == M2tsShrinkConfig.AudioDownconversion.TRUEHD_AC3_CORE) {
+					entry.setChannels(null);
+					entry.setSampleRateHz(null);
+					entry.setBitrateKbps(null);
+				}
+				if (track.codingType() == StreamCodingType.LPCM) {
+					audioConversionSteps.add(step("audio-convert", "--input", source, "--input-pid", pid, "--output",
+							outputAudio, "--mode", downconversion.name(), "--metadata-output", audioMetadata,
+							"--resume-generated-output", null));
+				} else {
+					audioConversionSteps.add(step("audio-convert", "--input", extracted.resolve(name), "--output",
+							outputAudio, "--mode", downconversion.name(), "--metadata-output", audioMetadata,
+							"--resume-generated-output", null));
+				}
 			}
 			streams.add(entry);
 		}
@@ -327,6 +381,8 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		if (cache != null) {
 			ExtractionCache.validate(request.extractionCache());
 		}
+		if (lpcmSourceHash != null)
+			SourceFingerprint.verify(source, lpcmSourceHash);
 		Files.createDirectories(outputRoot);
 		if (!canonical(outputRoot).equals(outputRoot)) {
 			throw new IOException("Output root changed while preparing job workspace: " + outputRoot);

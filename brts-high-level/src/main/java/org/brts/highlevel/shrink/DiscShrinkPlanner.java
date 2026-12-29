@@ -99,26 +99,36 @@ public final class DiscShrinkPlanner {
 			refs.sort(String::compareTo);
 			Selection selection = selectionForClip(descriptor, clip, refs);
 			boolean canShrink = clip.reducible() && !clip.hasEmbeddedIgs();
+			boolean unalignedLpcm = false;
 			Map<Integer, AudioDownconversion> conversions = new LinkedHashMap<>();
 			if (canShrink) {
-				reducible.add(clip);
 				for (Stream stream : clip.streams()) {
 					if (stream.kind() == StreamKind.AUDIO && selection.audioPids().contains(stream.pid())) {
 						AudioDownconversion target = audioRules.resolve(clip.id(), stream);
 						if (target != null) {
 							conversions.put(stream.pid(), target);
+							unalignedLpcm |= stream.codingType() == StreamCodingType.LPCM;
 						}
 					}
 				}
+			}
+			if (unalignedLpcm) {
+				canShrink = false;
+				selection = allSelected(clip);
+				conversions.clear();
+			}
+			if (canShrink) {
+				reducible.add(clip);
 			} else {
 				committedFixedBytes = Math.addExact(committedFixedBytes, clip.sourceBytes());
 			}
-			result.put(clip.id(),
-					new ClipPlan(clip.id(), clip.sourceBytes(), clip.sourceBytes(), selection.audioPids(),
-							selection.subtitlePids(), refs, canShrink,
-							clip.hasEmbeddedIgs() ? "embedded IGS; copied without reduction"
+			result.put(clip.id(), new ClipPlan(clip.id(), clip.sourceBytes(), clip.sourceBytes(), selection.audioPids(),
+					selection.subtitlePids(), refs, canShrink,
+					unalignedLpcm
+							? "LPCM conversion disabled: encoder/resampler sample delay is not validated; copied without reduction"
+							: clip.hasEmbeddedIgs() ? "embedded IGS; copied without reduction"
 									: clip.reducible() ? null : "unsupported clip topology; copied without reduction",
-							conversions));
+					conversions));
 		}
 
 		long availableForReducible = Math.max(0, targetBytes - committedFixedBytes);

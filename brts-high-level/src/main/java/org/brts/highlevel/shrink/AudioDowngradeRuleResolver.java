@@ -30,6 +30,7 @@ import java.util.Locale;
 import java.util.Set;
 
 import org.brts.common.model.StreamCodingType;
+import org.brts.highlevel.shrink.DiscShrinkDescriptor.AudioDowngradeIntent;
 import org.brts.highlevel.shrink.DiscShrinkDescriptor.AudioDowngradeRule;
 import org.brts.highlevel.shrink.DiscShrinkPlanner.Stream;
 import org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion;
@@ -67,40 +68,76 @@ public final class AudioDowngradeRuleResolver {
 			if (!rule.matches(stream.codingType(), language)) {
 				continue;
 			}
-			String reason = inapplicableReason(stream, rule.target());
+			AudioDownconversion operation = operationFor(stream, rule.target());
+			String reason = inapplicableReason(stream, rule.target(), operation);
 			if (reason == null) {
-				log.debug("Clip {} PID {} rule {}: selected {}", clipId, stream.pid(), rule.index(), rule.target());
-				return rule.target();
+				if (isEncoding(operation) && stream.declaredBitrateKbps() == null) {
+					log.warn(
+							"Clip {} PID {} rule {} intent {}: source bitrate unknown; savings are not guaranteed for {}",
+							clipId, stream.pid(), rule.index(), rule.target(), operation);
+				}
+				log.debug("Clip {} PID {} rule {} intent {}: selected {}", clipId, stream.pid(), rule.index(),
+						rule.target(), operation);
+				return operation;
 			}
-			log.debug("Clip {} PID {} rule {}: {}", clipId, stream.pid(), rule.index(), reason);
+			log.debug("Clip {} PID {} rule {} intent {}: skipped ({})", clipId, stream.pid(), rule.index(),
+					rule.target(), reason);
 		}
 		log.debug("Clip {} PID {}: no applicable audio downgrade rule", clipId, stream.pid());
 		return null;
 	}
 
-	private static String inapplicableReason(Stream stream, AudioDownconversion target) {
+	private static AudioDownconversion operationFor(Stream stream, AudioDowngradeIntent intent) {
+		return switch (intent) {
+		case CORE -> {
+			if (stream.codingType() == StreamCodingType.DTS_HD
+					|| stream.codingType() == StreamCodingType.DTS_HD_MASTER_AUDIO) {
+				yield AudioDownconversion.DTS;
+			}
+			yield stream.codingType() == StreamCodingType.DOLBY_TRUEHD ? AudioDownconversion.TRUEHD_AC3_CORE : null;
+		}
+		case AC3 -> {
+			if (stream.codingType() == StreamCodingType.DOLBY_TRUEHD) {
+				yield AudioDownconversion.TRUEHD_AC3_CORE;
+			}
+			if (stream.channels() == null || stream.channels() < 2) {
+				yield null;
+			}
+			yield stream.channels() >= 6 ? AudioDownconversion.AC3_640_KBPS_5_1
+					: AudioDownconversion.AC3_192_KBPS_STEREO;
+		}
+		case AC3_STEREO -> AudioDownconversion.AC3_192_KBPS_STEREO;
+		case AC3_5_1 -> AudioDownconversion.AC3_640_KBPS_5_1;
+		};
+	}
+
+	private static boolean isEncoding(AudioDownconversion operation) {
+		return operation == AudioDownconversion.AC3_192_KBPS_STEREO
+				|| operation == AudioDownconversion.AC3_640_KBPS_5_1;
+	}
+
+	private static String inapplicableReason(Stream stream, AudioDowngradeIntent intent,
+			AudioDownconversion operation) {
 		StreamCodingType type = stream.codingType();
 		if (type == null || !type.isAudio()) {
 			return "source audio codec is unknown";
 		}
-		if (target == AudioDownconversion.DTS) {
-			return type == StreamCodingType.DTS_HD || type == StreamCodingType.DTS_HD_MASTER_AUDIO ? null
-					: "DTS core extraction requires DTS-HD HRA/MA";
+		if (operation == null) {
+			return intent == AudioDowngradeIntent.CORE ? "core extraction requires DTS-HD HRA/MA or TrueHD"
+					: "source channel count is unknown or insufficient for AC3";
 		}
-		// This mode extracts the original AC-3 core from TrueHD; it does not expand channels.
-		if (type == StreamCodingType.DOLBY_TRUEHD && target == AudioDownconversion.AC3_640_KBPS_5_1) {
+		if (!isEncoding(operation)) {
 			return null;
 		}
-		if (stream.channels() == null || stream.channels() < target.getChannels()) {
-			return "source channel count is unknown or insufficient for " + target;
+		if (stream.channels() == null || stream.channels() < operation.getChannels()) {
+			return "source channel count is unknown or insufficient for " + operation;
 		}
-		if (type == StreamCodingType.DOLBY_AC3) {
-			if (target == AudioDownconversion.AC3_640_KBPS_5_1) {
-				return "AC-3 to AC-3 640 is not a downgrade";
-			}
-			if (stream.declaredBitrateKbps() == null || stream.declaredBitrateKbps() <= 192) {
-				return "AC-3 source bitrate is unknown or not above 192 kbps";
-			}
+		Integer bitrate = stream.declaredBitrateKbps();
+		if (bitrate == null && type == StreamCodingType.DOLBY_AC3) {
+			return "AC-3 source bitrate is unknown";
+		}
+		if (bitrate != null && bitrate <= operation.getBitrateKbps()) {
+			return "source bitrate " + bitrate + " kbps is not above " + operation.getBitrateKbps() + " kbps";
 		}
 		return null;
 	}
@@ -141,17 +178,17 @@ public final class AudioDowngradeRuleResolver {
 				languages = Set.copyOf(languages);
 			}
 		}
-		AudioDownconversion target;
+		AudioDowngradeIntent target;
 		try {
-			target = AudioDownconversion.valueOf(source.getTarget());
+			target = AudioDowngradeIntent.valueOf(source.getTarget());
 		} catch (IllegalArgumentException | NullPointerException e) {
 			throw new IllegalArgumentException(
-					prefix + ".target must be a valid AudioDownconversion: " + source.getTarget(), e);
+					prefix + ".target must be one of AC3, CORE, AC3_STEREO, AC3_5_1: " + source.getTarget(), e);
 		}
 		return new Rule(index, type, languages, target);
 	}
 
-	private record Rule(int index, String type, Set<String> languages, AudioDownconversion target) {
+	private record Rule(int index, String type, Set<String> languages, AudioDowngradeIntent target) {
 		boolean covers(Rule other) {
 			return (type == null || type.equals(other.type))
 					&& (languages == null || other.languages != null && languages.containsAll(other.languages));

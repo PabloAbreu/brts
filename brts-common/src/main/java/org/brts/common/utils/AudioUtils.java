@@ -29,14 +29,22 @@ import static org.bytedeco.ffmpeg.global.avutil.*;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 
+import org.brts.common.m2ts.BlurayLpcmInspector;
+import org.brts.common.m2ts.M2tsExtractor;
+import org.brts.common.m2ts.M2tsParser;
+import org.brts.common.m2ts.SourceFingerprint;
 import org.brts.common.model.StreamCodingType;
 import org.bytedeco.ffmpeg.avcodec.AVPacket;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
@@ -52,6 +60,9 @@ import lombok.extern.slf4j.Slf4j;
  */
 @Slf4j
 public class AudioUtils {
+	/** Identity of the inspected M2TS PID conversion route; it is not a timing guarantee. */
+	public static final String M2TS_PID_CONVERSION_ROUTE = "m2ts-ffmpeg-pid-inspected-v2";
+
 	/** Blu-ray audio sample rate in hertz: 48 kHz. */
 	public static final int SAMPLE_RATE_48000_HZ = 48_000;
 
@@ -102,6 +113,9 @@ public class AudioUtils {
 	private static final AudioInfo PROBE_FAILED = new AudioInfo(-1.0, 0, 0, 0, 0);
 
 	static record ProbedAudio(AudioInfo info, boolean forcedTrueHd) {
+	}
+
+	private record M2tsAudioProbe(AudioInfo info, int codecId, String layout) {
 	}
 
 	/**
@@ -165,14 +179,81 @@ public class AudioUtils {
 	 * Uses FFmpeg's {@code avformat_open_input} / {@code avformat_find_stream_info} to inspect the first audio stream
 	 * in the file. All fields are filled with best-effort values; absent information is represented as {@code -1.0}
 	 * (duration) or {@code 0} (integer fields). If autodetection cannot determine channels or the TrueHD sample rate
-	 * for a {@code .thd} file, retries with the raw TrueHD demuxer. A TrueHD demuxer guess without usable channels and
-	 * sample rate is treated as a failed probe. This method never throws.
+	 * for a {@code .thd} file, or if its detected codec is not TrueHD, retries with the raw TrueHD demuxer. A TrueHD
+	 * demuxer guess without usable channels and sample rate is treated as a failed probe. This method never throws.
 	 *
 	 * @param audioPath path to the audio file (elementary stream or container)
 	 * @return probed audio info, or a sentinel with {@code durationSeconds=-1.0} and all-zero integer fields on failure
 	 */
 	public static AudioInfo probeAudioInfo(Path audioPath) {
 		return probeAudio(audioPath).info();
+	}
+
+	/**
+	 * Probes exactly one audio PID in a 192-byte-packet M2TS file. Unknown, duplicate or non-audio PIDs and streams
+	 * without a usable channel count and sample rate are rejected.
+	 *
+	 * @param sourcePath source M2TS file
+	 * @param pid        transport PID, from 1 to 0x1ffe
+	 * @return the selected stream's audio properties
+	 * @throws IOException              if the file cannot be read or probed
+	 * @throws IllegalArgumentException if the PID or stream is invalid
+	 */
+	public static AudioInfo probeM2tsAudioInfo(Path sourcePath, int pid) throws IOException {
+		return probeM2tsAudio(sourcePath, pid).info();
+	}
+
+	private static M2tsAudioProbe probeM2tsAudio(Path sourcePath, int pid) throws IOException {
+		validateM2ts(sourcePath, pid);
+		AVFormatContext context = new AVFormatContext(null);
+		AVInputFormat format = av_find_input_format("mpegts");
+		if (format == null || format.isNull() || avformat_open_input(context, sourcePath.toString(), format, null) < 0)
+			throw new IOException("Cannot open M2TS source: " + sourcePath);
+		try {
+			if (avformat_find_stream_info(context, (AVDictionary) null) < 0)
+				throw new IOException("Cannot probe M2TS source: " + sourcePath);
+			AVStream selected = null;
+			for (int i = 0; i < context.nb_streams(); i++) {
+				AVStream stream = context.streams(i);
+				if (stream.id() == pid) {
+					illegalArg(selected != null, "Duplicate M2TS PID: " + pid);
+					selected = stream;
+				}
+			}
+			illegalArg(selected == null || selected.codecpar().codec_type() != AVMEDIA_TYPE_AUDIO,
+					"M2TS PID is missing or not audio: " + pid);
+			var codec = selected.codecpar();
+			int channels = codec.ch_layout().nb_channels();
+			int rate = codec.sample_rate();
+			illegalArg(channels <= 0 || rate <= 0, "M2TS audio PID has unknown channels or sample rate: " + pid);
+			double duration = selected.duration() > 0 ? selected.duration() * av_q2d(selected.time_base())
+					: context.duration() > 0 ? context.duration() / 1_000_000.0 : -1.0;
+			byte[] layoutBytes = new byte[128];
+			int layoutLength = av_channel_layout_describe(codec.ch_layout(), layoutBytes, layoutBytes.length);
+			if (layoutLength > 0 && layoutLength <= layoutBytes.length && layoutBytes[layoutLength - 1] == 0)
+				layoutLength--;
+			String layout = layoutLength < 0 || layoutLength >= layoutBytes.length ? ""
+					: new String(layoutBytes, 0, layoutLength, StandardCharsets.UTF_8);
+			return new M2tsAudioProbe(
+					new AudioInfo(duration, codecIdToStreamTypeByte(codec.codec_id(), codec.profile()), channels, rate,
+							codec.bit_rate() > 0 ? (int) (codec.bit_rate() / 1000) : 0),
+					codec.codec_id(), layout);
+		} finally {
+			avformat_close_input(context);
+		}
+	}
+
+	private static void validateM2ts(Path sourcePath, int pid) throws IOException {
+		illegalArg(pid <= 0 || pid >= 0x1fff, "Invalid transport PID: " + pid);
+		illegalArg(sourcePath == null || !Files.isRegularFile(sourcePath) || !Files.isReadable(sourcePath),
+				"M2TS source is not a readable file: " + sourcePath);
+		long size = Files.size(sourcePath);
+		illegalArg(size < 192 * 3 || size % 192 != 0, "Source is not a 192-byte-packet M2TS: " + sourcePath);
+		try (InputStream input = Files.newInputStream(sourcePath)) {
+			byte[] packets = input.readNBytes(192 * 3);
+			illegalArg(packets.length != 192 * 3 || packets[4] != 0x47 || packets[196] != 0x47 || packets[388] != 0x47,
+					"Source is not a 192-byte-packet M2TS: " + sourcePath);
+		}
 	}
 
 	private static ProbedAudio probeAudio(Path audioPath) {
@@ -184,7 +265,8 @@ public class AudioUtils {
 		boolean usable = info.channels() > 0
 				&& (info.streamTypeByte() != StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte()
 						|| info.sampleRateHz() > 0);
-		if (usable || !isTrueHdElementaryStream(audioPath)) {
+		if (!isTrueHdElementaryStream(audioPath)
+				|| usable && info.streamTypeByte() == StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte()) {
 			return new ProbedAudio(info, false);
 		}
 		log.debug("probeAudioInfo: retrying '{}' with the raw TrueHD demuxer", audioPath);
@@ -269,7 +351,8 @@ public class AudioUtils {
 	 *
 	 * <p>
 	 * The destination must not already exist. The output is first written to a temporary file beside the destination
-	 * and published only after the entire mixed stream has been parsed successfully.
+	 * and published only after the entire mixed stream has been parsed and the core has been probed as usable 48 kHz
+	 * AC-3 with known channels and bitrate.
 	 *
 	 * @param sourcePath      readable Blu-ray TrueHD/AC-3 elementary-stream file
 	 * @param destinationPath destination for the raw {@code .ac3} elementary stream; must not exist
@@ -277,10 +360,19 @@ public class AudioUtils {
 	 * @throws IOException              if the stream is malformed, truncated or lacks an AC-3 core, or I/O fails
 	 */
 	public static void downgradeTrueHdToAc3(Path sourcePath, Path destinationPath) throws IOException {
+		downgradeTrueHdToAc3(sourcePath, destinationPath, AudioUtils::probeAudioInfo);
+	}
+
+	static void downgradeTrueHdToAc3(Path sourcePath, Path destinationPath, AudioInfoProbe outputProbe)
+			throws IOException {
 		validatePaths(sourcePath, destinationPath);
 		Path temporary = Files.createTempFile(destinationPath.toAbsolutePath().getParent(), ".truehd-to-ac3-", ".ac3");
 		try {
 			TrueHdAc3Extractor.extract(sourcePath, temporary);
+			AudioInfo info = outputProbe.probe(temporary);
+			if (info == null || info.streamTypeByte() != StreamCodingType.DOLBY_AC3.getCodingTypeByte()
+					|| info.channels() <= 0 || info.sampleRateHz() != SAMPLE_RATE_48000_HZ || info.bitrateKbps() <= 0)
+				throw new IOException("Extracted TrueHD AC-3 core is not usable 48 kHz AC-3: " + info);
 			Files.move(temporary, destinationPath);
 			log.debug("downgradeTrueHdToAc3: extracted '{}' to '{}'", sourcePath, destinationPath);
 		} finally {
@@ -415,15 +507,102 @@ public class AudioUtils {
 				ProcessUtils::run, AudioUtils::probeAudioInfo);
 	}
 
+	/**
+	 * Converts the exact audio PID of an M2TS file to a verified raw AC-3 profile. The source must have known channels
+	 * and sample rate; channel expansion is rejected. Blu-ray LPCM is inspected but conversion is rejected because the
+	 * AC-3 encoder and resampler delay is not proven or corrected. The destination must not exist and is published only
+	 * after the output has been verified and the source fingerprint rechecked. LPCM inspection requires temporary disk
+	 * space for the selected stream.
+	 *
+	 * @param sourcePath      M2TS source
+	 * @param pid             exact transport PID
+	 * @param destinationPath new raw AC-3 destination
+	 * @param mode            target profile
+	 * @throws IOException if probing, conversion or publication fails
+	 */
+	public static void convertM2tsAudioToAc3(Path sourcePath, int pid, Path destinationPath, Ac3ConversionMode mode)
+			throws IOException {
+		validatePaths(sourcePath, destinationPath);
+		String fingerprint = SourceFingerprint.sha256(sourcePath);
+		M2tsAudioProbe probe = probeM2tsAudio(sourcePath, pid);
+		validateAc3Conversion(probe.info(), mode);
+		if (probe.info().streamTypeByte() == StreamCodingType.LPCM.getCodingTypeByte()) {
+			if (probe.codecId() != AV_CODEC_ID_PCM_BLURAY)
+				throw new IOException("PID " + pid + " is not FFmpeg Blu-ray LPCM");
+			inspectLpcmSource(sourcePath, pid, fingerprint, probe);
+			rejectUnprovenLpcmConversionTiming();
+		}
+		Path staged = Files.createTempFile(destinationPath.toAbsolutePath().getParent(), ".audio-pid-", ".ac3");
+		try {
+			Files.delete(staged);
+			convertToAc3UsingProcessRunner(sourcePath, staged, mode, false, pid, ffmpeg(), ProcessUtils::run,
+					AudioUtils::probeAudioInfo);
+			SourceFingerprint.verify(sourcePath, fingerprint);
+			Files.move(staged, destinationPath);
+		} finally {
+			Files.deleteIfExists(staged);
+		}
+	}
+
+	/** Rejects LPCM conversion until decoded sample alignment is independently proved, not inferred from PTS. */
+	public static void rejectUnprovenLpcmConversionTiming() throws IOException {
+		throw new IOException("LPCM-to-AC-3 conversion is disabled: encoder/resampler sample delay is not "
+				+ "validated or corrected; matching PTS and duration do not prove sample alignment");
+	}
+
+	private static void inspectLpcmSource(Path source, int pid, String fingerprint, M2tsAudioProbe probe)
+			throws IOException {
+		var info = new M2tsParser().parse(source);
+		var matches = info.getStreams() == null ? List.<org.brts.common.m2ts.model.M2tsStreamInfo>of()
+				: info.getStreams().stream().filter(stream -> stream.getPid() == pid).toList();
+		if (matches.size() != 1 || matches.getFirst().getCodingType() != StreamCodingType.LPCM
+				|| matches.getFirst().getStreamTypeByte() != 0x80)
+			throw new IOException("PMT does not identify exactly one LPCM PID " + pid + " in " + source);
+		Path directory = Files.createTempDirectory("brts-lpcm-inspect-");
+		try {
+			var manifest = new M2tsExtractor().extractTiming(source, info, directory, Set.of(pid), fingerprint);
+			var timing = manifest.streams().getFirst();
+			var inspection = BlurayLpcmInspector.inspect(directory.resolve(timing.fileName()), timing);
+			validateLpcmFormat(pid, inspection.format(), probe.info(), probe.layout());
+		} finally {
+			try (var paths = Files.walk(directory)) {
+				for (Path path : paths.sorted(Comparator.reverseOrder()).toList())
+					Files.deleteIfExists(path);
+			}
+		}
+	}
+
+	static void validateLpcmFormat(int pid, BlurayLpcmInspector.Format format, AudioInfo info, String layout)
+			throws IOException {
+		String expected = switch (format.layout()) {
+		case STEREO -> "stereo";
+		case FIVE_ONE -> "5.1(side)";
+		case SEVEN_ONE -> "7.1";
+		default -> "";
+		};
+		if (expected.isEmpty() || format.bitsPerSample() != 16 && format.bitsPerSample() != 24
+				|| !expected.equals(layout) || format.channels() != info.channels()
+				|| format.sampleRateHz() != info.sampleRateHz())
+			throw new IOException("Unsupported or mismatched LPCM format for PID " + pid + ": " + format
+					+ ", FFmpeg layout=" + layout + ", audio=" + info);
+	}
+
 	static void convertToAc3UsingProcessRunner(Path sourcePath, Path destinationPath, Ac3ConversionMode mode,
 			boolean forceTrueHd, String ffmpeg, ProcessUtils.ProcessRunner processRunner, AudioInfoProbe outputProbe)
 			throws IOException {
+		convertToAc3UsingProcessRunner(sourcePath, destinationPath, mode, forceTrueHd, null, ffmpeg, processRunner,
+				outputProbe);
+	}
+
+	private static void convertToAc3UsingProcessRunner(Path sourcePath, Path destinationPath, Ac3ConversionMode mode,
+			boolean forceTrueHd, Integer pid, String ffmpeg, ProcessUtils.ProcessRunner processRunner,
+			AudioInfoProbe outputProbe) throws IOException {
 		validatePaths(sourcePath, destinationPath);
 
 		Path parent = destinationPath.toAbsolutePath().getParent();
 		Path temporary = Files.createTempFile(parent, ".audio-to-ac3-", ".ac3");
 		try {
-			List<String> command = buildAc3ConversionCommand(ffmpeg, sourcePath, temporary, mode, forceTrueHd);
+			List<String> command = buildAc3ConversionCommand(ffmpeg, sourcePath, temporary, mode, forceTrueHd, pid);
 			processRunner.run(command, "ffmpeg", "converting audio to AC-3");
 			illegalState(!Files.isRegularFile(temporary) || Files.size(temporary) == 0,
 					"FFmpeg completed without producing a non-empty AC-3 stream for '" + sourcePath + "'");
@@ -441,14 +620,24 @@ public class AudioUtils {
 
 	static List<String> buildAc3ConversionCommand(String ffmpeg, Path sourcePath, Path destinationPath,
 			Ac3ConversionMode mode, boolean forceTrueHd) {
+		return buildAc3ConversionCommand(ffmpeg, sourcePath, destinationPath, mode, forceTrueHd, null);
+	}
+
+	static List<String> buildAc3ConversionCommand(String ffmpeg, Path sourcePath, Path destinationPath,
+			Ac3ConversionMode mode, boolean forceTrueHd, Integer pid) {
 		List<String> command = new ArrayList<>();
 		command.add(ffmpeg);
 		command.addAll(List.of("-nostdin", "-hide_banner", "-loglevel", "error", "-y"));
 		if (forceTrueHd)
 			command.addAll(List.of("-f", "truehd"));
-		command.addAll(List.of("-i", sourcePath.toString(), "-map", "0:a:0", "-vn", "-ac",
-				Integer.toString(mode.channels), "-ar", Integer.toString(SAMPLE_RATE_48000_HZ), "-c:a", "ac3", "-b:a",
-				mode.bitrateKbps + "k", "-f", "ac3", destinationPath.toString()));
+		if (pid != null)
+			command.addAll(List.of("-xerror", "-err_detect", "explode", "-f", "mpegts"));
+		command.addAll(List.of("-i", sourcePath.toString(), "-map",
+				pid == null ? "0:a:0" : "0:i:0x" + Integer.toHexString(pid), "-vn"));
+		if (pid != null)
+			command.addAll(List.of("-sn", "-dn", "-channel_layout", mode.channels == 2 ? "stereo" : "5.1"));
+		command.addAll(List.of("-ac", Integer.toString(mode.channels), "-ar", Integer.toString(SAMPLE_RATE_48000_HZ),
+				"-c:a", "ac3", "-b:a", mode.bitrateKbps + "k", "-f", "ac3", destinationPath.toString()));
 		return List.copyOf(command);
 	}
 

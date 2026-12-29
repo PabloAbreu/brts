@@ -78,6 +78,19 @@ class M2tsExtractFingerprintTest {
 		assertThat(opts.preserveTiming).isFalse();
 	}
 
+	@Test
+	void lpcmWavOptionsAreExplicitAndMustBePaired() throws Exception {
+		var opts = new M2tsCli.ExtractOptions();
+		new CmdLineParser(opts).parseArgument("--input", "source.m2ts", "--output", "out", "--lpcm-wav-pid", "0x1101",
+				"--lpcm-wav-output", "audio.wav", "--preserve-timing");
+		assertThat(opts.lpcmWavPid).isEqualTo("0x1101");
+		assertThat(opts.lpcmWavOutput.toPath()).isEqualTo(Path.of("audio.wav"));
+		assertThat(opts.preserveTiming).isTrue();
+		opts.lpcmWavOutput = null;
+		assertThatThrownBy(() -> new M2tsCli.Extract().execute(opts)).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("must be supplied together");
+	}
+
 	private M2tsCli.ExtractOptions options(Path input, Path clpi, String sourceDigest, String clpiDigest) {
 		var opts = new M2tsCli.ExtractOptions();
 		opts.input = input.toFile();

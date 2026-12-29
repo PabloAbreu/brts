@@ -44,9 +44,9 @@ import org.brts.lowlevel.shrink.M2tsShrinkInventory.Track;
 import org.junit.jupiter.api.Test;
 
 class AudioDowngradeRuleResolverTest {
-	private static final String DTS_TARGET = "DTS";
-	private static final String AC3_640 = "AC3_640_KBPS_5_1";
-	private static final String AC3_192 = "AC3_192_KBPS_STEREO";
+	private static final String DTS_TARGET = "CORE";
+	private static final String AC3_640 = "AC3_5_1";
+	private static final String AC3_192 = "AC3_STEREO";
 
 	@Test
 	void legacyNullEmptyAndJsonRoundTrip() throws Exception {
@@ -54,8 +54,8 @@ class AudioDowngradeRuleResolverTest {
 			assertThat(plan(descriptor(json), audio(0x1100, DTS_HD, "eng", 6, 2000)).audioDownconversions()).isEmpty();
 		}
 		DiscShrinkDescriptor parsed = descriptor("{\"audioDowngradeRules\":[{\"audioType\":\"dTs-hD\","
-				+ "\"languages\":\"ENG\",\"target\":\"DTS\"},{\"audioType\":\"TrueHD\","
-				+ "\"languages\":[\"fra\",\"spa\"],\"target\":\"AC3_640_KBPS_5_1\"}]}");
+				+ "\"languages\":\"ENG\",\"target\":\"CORE\"},{\"audioType\":\"TrueHD\","
+				+ "\"languages\":[\"fra\",\"spa\"],\"target\":\"AC3_5_1\"}]}");
 		assertThat(parsed.getAudioDowngradeRules().get(0).getLanguages()).containsExactly("ENG");
 		assertThat(parsed.getAudioDowngradeRules().get(1).getLanguages()).containsExactly("fra", "spa");
 		String serialized = JsonMapperFactory.get().writeValueAsString(parsed);
@@ -66,7 +66,7 @@ class AudioDowngradeRuleResolverTest {
 	@Test
 	void matchesTypesLanguagesAndInventoryMetadata() throws Exception {
 		var resolver = resolver(descriptor(
-				rules("{\"audioType\":\"dTs-Hd\",\"languages\":[\"ENG\",\"fRa\"]," + "\"target\":\"DTS\"}")));
+				rules("{\"audioType\":\"dTs-Hd\",\"languages\":[\"ENG\",\"fRa\"]," + "\"target\":\"CORE\"}")));
 		for (StreamCodingType type : List.of(DTS_HD, DTS_HD_MASTER_AUDIO)) {
 			assertThat(resolver.resolve("00001", audio(0x1100, type, "eNg", null, null)))
 					.isEqualTo(AudioDownconversion.DTS);
@@ -87,13 +87,13 @@ class AudioDowngradeRuleResolverTest {
 	@Test
 	void wildcardAndExplicitUndMatchUnknownButOtherLanguagesDoNot() throws Exception {
 		for (String languages : List.of("null", "\"*\"", "\"AlL\"", "[\"und\"]")) {
-			var resolver = resolver(descriptor(rules("{\"languages\":" + languages + ",\"target\":\"DTS\"}")));
+			var resolver = resolver(descriptor(rules("{\"languages\":" + languages + ",\"target\":\"CORE\"}")));
 			for (String language : new String[] { null, "", "  ", "UND", " und " }) {
 				assertThat(resolver.resolve("00001", audio(0x1100, DTS_HD, language, null, null)))
 						.isEqualTo(AudioDownconversion.DTS);
 			}
 		}
-		var eng = resolver(descriptor(rules("{\"languages\":\"eng\",\"target\":\"DTS\"}")));
+		var eng = resolver(descriptor(rules("{\"languages\":\"eng\",\"target\":\"CORE\"}")));
 		assertThat(eng.resolve("00001", audio(0x1100, DTS_HD, null, 6, 1000))).isNull();
 	}
 
@@ -131,20 +131,127 @@ class AudioDowngradeRuleResolverTest {
 		}
 		assertThat(ac3.resolve("00001", audio(0x1100, DOLBY_AC3, "eng", 2, 193))).isEqualTo(AC3_192_KBPS_STEREO);
 		var high = resolver(descriptor(rules("{\"target\":\"" + AC3_640 + "\"}")));
-		assertThat(high.resolve("00001", audio(0x1100, DOLBY_AC3, "eng", 8, 1000))).isNull();
-		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 5, 1000))).isEqualTo(AC3_640_KBPS_5_1);
-		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 4, 1000))).isEqualTo(AC3_640_KBPS_5_1);
-		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", null, 1000))).isEqualTo(AC3_640_KBPS_5_1);
+		assertThat(high.resolve("00001", audio(0x1100, DOLBY_AC3, "eng", 8, 1000))).isEqualTo(AC3_640_KBPS_5_1);
+		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 5, 1000))).isNull();
+		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 4, 1000))).isNull();
+		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", null, 1000))).isNull();
 		assertThat(high.resolve("00001", audio(0x1100, DTS_HD, "eng", 5, 1000))).isNull();
 		assertThat(high.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 6, null))).isEqualTo(AC3_640_KBPS_5_1);
-		var impossible = resolver(descriptor(rules("{\"audioType\":\"TrueHD\",\"target\":\"DTS\"}")));
-		assertThat(impossible.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 6, 1000))).isNull();
+		var impossible = resolver(descriptor(rules("{\"audioType\":\"AC-3\",\"target\":\"CORE\"}")));
+		assertThat(impossible.resolve("00001", audio(0x1100, DOLBY_AC3, "eng", 6, 1000))).isNull();
+	}
+
+	@Test
+	void automaticIntentMapsChannelsAndCodecsWithoutUpsampling() throws Exception {
+		var auto = resolver(descriptor(rules("{\"target\":\"AC3\"}")));
+		for (StreamCodingType type : List.of(LPCM, DTS, DTS_EXPRESS, DTS_HD, DTS_HD_MASTER_AUDIO, DOLBY_AC3,
+				DOLBY_AC3_PLUS)) {
+			for (Integer channels : new Integer[] { null, 0, 1 }) {
+				assertThat(auto.resolve("00001", audio(0x1100, type, "eng", channels, 2000)))
+						.as("%s channels=%s", type, channels).isNull();
+			}
+			for (int channels : new int[] { 2, 3, 4, 5, 6, 8 }) {
+				assertThat(auto.resolve("00001", audio(0x1100, type, "eng", channels, 2000)))
+						.as("%s channels=%s", type, channels)
+						.isEqualTo(channels < 6 ? AC3_192_KBPS_STEREO : AC3_640_KBPS_5_1);
+			}
+		}
+		for (Integer channels : new Integer[] { null, 0, 1, 2, 6, 8 }) {
+			for (Integer bitrate : new Integer[] { null, 0, 192, 640, 2000 }) {
+				assertThat(auto.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", channels, bitrate)))
+						.isEqualTo(AudioDownconversion.TRUEHD_AC3_CORE);
+			}
+		}
+		assertThat(auto.resolve("00001", audio(0x1100, PRESENTATION_GRAPHICS, "eng", 6, 2000))).isNull();
+		assertThat(auto.resolve("00001", audio(0x1100, null, "eng", 6, 2000))).isNull();
+	}
+
+	@Test
+	void explicitProfilesAndAutomaticEncodingApplyBitrateGateToEveryCodec() throws Exception {
+		for (StreamCodingType type : List.of(LPCM, DTS, DTS_HD, DOLBY_TRUEHD, DOLBY_AC3, DOLBY_AC3_PLUS)) {
+			for (String intent : List.of("AC3_STEREO", "AC3_5_1", "AC3")) {
+				// Automatic TrueHD is extraction, tested separately.
+				if (type == DOLBY_TRUEHD && intent.equals("AC3")) {
+					continue;
+				}
+				int channels = intent.equals("AC3_STEREO") ? 2 : 6;
+				int targetBitrate = channels == 2 ? 192 : 640;
+				AudioDownconversion expected = channels == 2 ? AC3_192_KBPS_STEREO : AC3_640_KBPS_5_1;
+				var rule = resolver(descriptor(rules("{\"target\":\"" + intent + "\"}")));
+				for (int bitrate : new int[] { 0, targetBitrate - 1, targetBitrate }) {
+					assertThat(rule.resolve("00001", audio(0x1100, type, "eng", channels, bitrate)))
+							.as("%s %s bitrate=%s", type, intent, bitrate).isNull();
+				}
+				assertThat(rule.resolve("00001", audio(0x1100, type, "eng", channels, targetBitrate + 1)))
+						.as("%s %s above target", type, intent).isEqualTo(expected);
+				assertThat(rule.resolve("00001", audio(0x1100, type, "eng", channels, null)))
+						.as("%s %s unknown bitrate", type, intent).isEqualTo(type == DOLBY_AC3 ? null : expected);
+			}
+		}
+		var auto = resolver(descriptor(rules("{\"target\":\"AC3\"}")));
+		for (StreamCodingType type : List.of(LPCM, DTS_HD, DOLBY_AC3, DOLBY_AC3_PLUS)) {
+			assertThat(auto.resolve("00001", audio(0x1100, type, "eng", 5, 192))).isNull();
+			assertThat(auto.resolve("00001", audio(0x1100, type, "eng", 5, 193))).isEqualTo(AC3_192_KBPS_STEREO);
+			assertThat(auto.resolve("00001", audio(0x1100, type, "eng", 5, null)))
+					.isEqualTo(type == DOLBY_AC3 ? null : AC3_192_KBPS_STEREO);
+		}
+		assertThat(auto.resolve("00001", audio(0x1100, LPCM, "eng", 2, 193))).isEqualTo(AC3_192_KBPS_STEREO);
+		assertThat(auto.resolve("00001", audio(0x1100, LPCM, "eng", 6, 641))).isEqualTo(AC3_640_KBPS_5_1);
+		assertThat(auto.resolve("00001", audio(0x1100, LPCM, "eng", 8, 641))).isEqualTo(AC3_640_KBPS_5_1);
+		// Auto does not silently choose stereo when a 5.1 source fails the 640 kbps gate.
+		assertThat(auto.resolve("00001", audio(0x1100, DOLBY_AC3, "eng", 6, 448))).isNull();
+	}
+
+	@Test
+	void explicitProfilesRequireSufficientChannelsEvenForTrueHd() throws Exception {
+		for (StreamCodingType type : List.of(LPCM, DOLBY_TRUEHD, DOLBY_AC3)) {
+			for (String intent : List.of("AC3_STEREO", "AC3_5_1")) {
+				int minimum = intent.equals("AC3_STEREO") ? 2 : 6;
+				var rule = resolver(descriptor(rules("{\"target\":\"" + intent + "\"}")));
+				for (Integer channels : new Integer[] { null, 0, 1, minimum - 1 }) {
+					assertThat(rule.resolve("00001", audio(0x1100, type, "eng", channels, 2000)))
+							.as("%s %s channels=%s", type, intent, channels).isNull();
+				}
+				assertThat(rule.resolve("00001", audio(0x1100, type, "eng", minimum, 2000)))
+						.isEqualTo(minimum == 2 ? AC3_192_KBPS_STEREO : AC3_640_KBPS_5_1);
+			}
+		}
+	}
+
+	@Test
+	void coreIntentIsCodecSpecificAndIndependentOfChannelCountAndBitrate() throws Exception {
+		var core = resolver(descriptor(rules("{\"target\":\"CORE\"}")));
+		for (StreamCodingType type : List.of(DTS_HD, DTS_HD_MASTER_AUDIO, DOLBY_TRUEHD)) {
+			for (Integer channels : new Integer[] { null, 1, 2, 6, 8 }) {
+				for (Integer bitrate : new Integer[] { null, 0, 192, 640 }) {
+					assertThat(core.resolve("00001", audio(0x1100, type, "eng", channels, bitrate))).isEqualTo(
+							type == DOLBY_TRUEHD ? AudioDownconversion.TRUEHD_AC3_CORE : AudioDownconversion.DTS);
+				}
+			}
+		}
+		for (StreamCodingType type : List.of(DTS, DTS_EXPRESS, LPCM, DOLBY_AC3, DOLBY_AC3_PLUS,
+				PRESENTATION_GRAPHICS)) {
+			assertThat(core.resolve("00001", audio(0x1100, type, "eng", 8, 2000))).isNull();
+		}
+		assertThat(core.resolve("00001", audio(0x1100, null, "eng", 8, 2000))).isNull();
+	}
+
+	@Test
+	void bitrateFailureFallsThroughOnlyToStructurallyAllowedRules() throws Exception {
+		var fallback = resolver(
+				descriptor(rules("{\"audioType\":\"LPCM\",\"target\":\"AC3_5_1\"}," + "{\"target\":\"AC3_STEREO\"}")));
+		assertThat(fallback.resolve("00001", audio(0x1100, LPCM, "eng", 6, 640))).isEqualTo(AC3_192_KBPS_STEREO);
+		assertThat(fallback.resolve("00001", audio(0x1100, LPCM, "eng", 6, 192))).isNull();
+		assertThat(fallback.resolve("00001", audio(0x1100, LPCM, "eng", 6, 641))).isEqualTo(AC3_640_KBPS_5_1);
+		assertThatThrownBy(() -> resolver(
+				descriptor(rules("{\"target\":\"AC3_5_1\"}," + "{\"audioType\":\"LPCM\",\"target\":\"AC3_STEREO\"}"))))
+				.hasMessageContaining("audioDowngradeRules[1]").hasMessageContaining("shadowed");
 	}
 
 	@Test
 	void rejectsStructuralShadowRegardlessOfTargetAndAllowsPartialOverlap() throws Exception {
-		for (String earlier : List.of("{\"target\":\"DTS\"}",
-				"{\"audioType\":\"dts-hd\",\"languages\":[\"ENG\",\"fra\"],\"target\":\"DTS\"}")) {
+		for (String earlier : List.of("{\"target\":\"CORE\"}",
+				"{\"audioType\":\"dts-hd\",\"languages\":[\"ENG\",\"fra\"],\"target\":\"CORE\"}")) {
 			String later = "{\"audioType\":\"DTS-HD\",\"languages\":\"eng\",\"target\":\"" + AC3_192 + "\"}";
 			assertThatThrownBy(() -> resolver(descriptor(rules(earlier + "," + later))))
 					.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("audioDowngradeRules[0]")
@@ -152,37 +259,57 @@ class AudioDowngradeRuleResolverTest {
 					.hasMessageContaining("languages=").hasMessageContaining("shadowed");
 		}
 		var partial = resolver(descriptor(rules("{\"audioType\":\"DTS-HD\",\"languages\":[\"eng\",\"fra\"],"
-				+ "\"target\":\"DTS\"},{\"audioType\":\"DTS-HD\",\"languages\":[\"fra\",\"spa\"]," + "\"target\":\""
+				+ "\"target\":\"CORE\"},{\"audioType\":\"DTS-HD\",\"languages\":[\"fra\",\"spa\"]," + "\"target\":\""
 				+ AC3_192 + "\"}")));
 		assertThat(partial.resolve("00001", audio(0x1100, DTS_HD, "fra", 6, 1000))).isEqualTo(AudioDownconversion.DTS);
 		assertThat(partial.resolve("00001", audio(0x1100, DTS_HD, "spa", 6, 1000))).isEqualTo(AC3_192_KBPS_STEREO);
 		// A narrow predicate before a broad one is legal, even if the earlier target cannot apply.
 		var fallback = resolver(descriptor(
-				rules("{\"audioType\":\"TrueHD\",\"target\":\"DTS\"}," + "{\"target\":\"" + AC3_192 + "\"}")));
-		assertThat(fallback.resolve("00001", audio(0x1100, DOLBY_TRUEHD, "eng", 2, null)))
-				.isEqualTo(AC3_192_KBPS_STEREO);
+				rules("{\"audioType\":\"AC-3\",\"target\":\"CORE\"}," + "{\"target\":\"" + AC3_192 + "\"}")));
+		assertThat(fallback.resolve("00001", audio(0x1100, DOLBY_AC3, "eng", 2, 320))).isEqualTo(AC3_192_KBPS_STEREO);
 	}
 
 	@Test
 	void rejectsInvalidRuleValuesWithIndexedFields() throws Exception {
-		for (String rule : List.of("null", "{}", "{\"target\":null}", "{\"target\":\"bogus\"}", "{\"target\":\"dts\"}",
-				"{\"audioType\":\"DTS Express\",\"target\":\"DTS\"}", "{\"languages\":[],\"target\":\"DTS\"}",
-				"{\"languages\":\"en\",\"target\":\"DTS\"}", "{\"languages\":[\"*\",\"eng\"],\"target\":\"DTS\"}",
-				"{\"languages\":[\"ALL\",\"eng\"],\"target\":\"DTS\"}")) {
+		for (String rule : List.of("null", "{}", "{\"target\":null}", "{\"target\":\"bogus\"}", "{\"target\":\"core\"}",
+				"{\"target\":\"DTS\"}", "{\"target\":\"AC3_640_KBPS_5_1\"}", "{\"target\":\"AC3_192_KBPS_STEREO\"}",
+				"{\"target\":\"TRUEHD_AC3_CORE\"}", "{\"audioType\":\"DTS Express\",\"target\":\"CORE\"}",
+				"{\"languages\":[],\"target\":\"CORE\"}", "{\"languages\":\"en\",\"target\":\"CORE\"}",
+				"{\"languages\":[\"*\",\"eng\"],\"target\":\"CORE\"}",
+				"{\"languages\":[\"ALL\",\"eng\"],\"target\":\"CORE\"}")) {
 			DiscShrinkDescriptor descriptor = descriptor(rules(rule));
 			assertThatThrownBy(() -> resolver(descriptor)).isInstanceOf(IllegalArgumentException.class)
 					.hasMessageContaining("audioDowngradeRules[0]");
 		}
-		assertThatThrownBy(() -> resolver(descriptor(rules("{\"languages\":[],\"target\":\"DTS\"}"))))
+		assertThatThrownBy(() -> resolver(descriptor(rules("{\"languages\":[],\"target\":\"CORE\"}"))))
 				.hasMessageContaining(".languages");
-		assertThatThrownBy(() -> resolver(descriptor(rules("{\"audioType\":\"bad\",\"target\":\"DTS\"}"))))
+		assertThatThrownBy(() -> resolver(descriptor(rules("{\"audioType\":\"bad\",\"target\":\"CORE\"}"))))
 				.hasMessageContaining(".audioType");
 		assertThatThrownBy(() -> resolver(descriptor(rules("{}")))).hasMessageContaining(".target");
+		assertThatThrownBy(() -> resolver(
+				descriptor(rules("{\"audioType\":\"LPCM\",\"target\":\"AC3\"}," + "{\"target\":\"invalid\"}"))))
+				.hasMessageContaining("audioDowngradeRules[1].target");
+	}
+
+	@Test
+	void plannerRefusesAutomaticLpcmConversionAndRetainsAllTracks() throws Exception {
+		DiscShrinkDescriptor descriptor = descriptor(rules("{\"target\":\"AC3\"}"));
+		descriptor.setAudioLanguages(List.of("eng"));
+		List<Stream> streams = List.of(audio(0x1100, LPCM, "eng", 2, 1536), audio(0x1101, LPCM, "eng", 6, 4608),
+				audio(0x1102, LPCM, "eng", 8, 6144), audio(0x1103, DOLBY_TRUEHD, "eng", null, null),
+				audio(0x1104, DTS_HD, "eng", 6, 1500), audio(0x1105, LPCM, "fra", 8, 6144));
+		var result = new DiscShrinkPlanner()
+				.plan(descriptor, List.of(), List.of(new Clip("00001", 100, streams, false, true)), 0, 100).clips()
+				.get("00001");
+		assertThat(result.reducible()).isFalse();
+		assertThat(result.note()).contains("LPCM conversion disabled", "sample delay");
+		assertThat(result.audioDownconversions()).isEmpty();
+		assertThat(result.retainedAudioPids()).containsExactly(0x1100, 0x1101, 0x1102, 0x1103, 0x1104, 0x1105);
 	}
 
 	@Test
 	void plansOnlyRetainedAudioAfterOverridesAndSharedClipSelection() throws Exception {
-		DiscShrinkDescriptor descriptor = descriptor(rules("{\"target\":\"DTS\"}"));
+		DiscShrinkDescriptor descriptor = descriptor(rules("{\"target\":\"CORE\"}"));
 		descriptor.setAudioLanguages(List.of("fra"));
 		var override = new DiscShrinkDescriptor.PlaylistPreferences();
 		override.setAudioLanguages(List.of("eng"));
@@ -212,7 +339,7 @@ class AudioDowngradeRuleResolverTest {
 
 	@Test
 	void absentPlaylistsAndEmptyFilteringAreHandled() throws Exception {
-		DiscShrinkDescriptor descriptor = descriptor(rules("{\"target\":\"DTS\"}"));
+		DiscShrinkDescriptor descriptor = descriptor(rules("{\"target\":\"CORE\"}"));
 		descriptor.setAudioLanguages(List.of("jpn"));
 		assertThat(plan(descriptor, audio(0x1100, DTS_HD, "eng", 6, 1000)).audioDownconversions()).isEmpty();
 		descriptor.setAudioLanguages(null);

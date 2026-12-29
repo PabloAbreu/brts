@@ -46,6 +46,7 @@ import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.m2ts.ExtractionCache;
 import org.brts.common.m2ts.ExtractionCache.Identity;
 import org.brts.common.m2ts.M2tsExtractor;
+import org.brts.common.m2ts.SourceFingerprint;
 import org.brts.common.m2ts.TargetRootWorkspace;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
@@ -53,6 +54,8 @@ import org.brts.common.model.StreamCodingType;
 
 /** Builds immutable, target-local extraction entries, reused independently of bitrate and encoding engine. */
 public final class M2tsShrinkCache {
+	// Channel discovery semantics are part of the persisted metadata, not the extraction format.
+	private static final int DISCOVERY_VERSION = 3;
 	// Avoid OverlappingFileLockException for same-JVM callers; the file lock coordinates other processes.
 	private static final Object[] LOCKS = new Object[64];
 	static {
@@ -69,31 +72,42 @@ public final class M2tsShrinkCache {
 		M2tsTimingManifest extract(Path source, M2tsInfo info, Path directory, Set<Integer> pids) throws IOException;
 	}
 
+	@FunctionalInterface
+	public interface DigestTimingExtractor {
+		M2tsTimingManifest extract(Path source, M2tsInfo info, Path directory, Set<Integer> pids, String sourceSha256)
+				throws IOException;
+	}
+
 	public record Prepared(M2tsShrinkInventory inventory, ExtractionCache.Validated cache) {
 	}
 
-	private record Key(int version, int timingVersion, Identity source, Identity clpi, List<Integer> audioPids,
-			List<Integer> subtitlePids) {
+	private record Key(int version, int timingVersion, int discoveryVersion, Identity source, Identity clpi,
+			List<Integer> audioPids, List<Integer> subtitlePids) {
 	}
 
 	private final Discovery discovery;
-	private final TimingExtractor extractor;
+	private final DigestTimingExtractor extractor;
 
 	public M2tsShrinkCache() {
 		this(new M2tsShrinkInputResolver());
 	}
 
 	public M2tsShrinkCache(M2tsShrinkInputResolver resolver) {
-		this(resolver::discover, (source, info, directory, pids) -> new M2tsExtractor().extractTiming(source, info,
-				directory, pids, null));
+		this(resolver::discover, (source, info, directory, pids, hash) -> new M2tsExtractor().extractTiming(source,
+				info, directory, pids, hash));
 	}
 
 	public M2tsShrinkCache(Discovery discovery, TimingExtractor extractor) {
+		this(discovery, (source, info, directory, pids, hash) -> extractor.extract(source, info, directory, pids));
+		Objects.requireNonNull(extractor);
+	}
+
+	public M2tsShrinkCache(Discovery discovery, DigestTimingExtractor extractor) {
 		this.discovery = Objects.requireNonNull(discovery);
 		this.extractor = Objects.requireNonNull(extractor);
 	}
 
-	/** A cache hit performs attribute checks and small JSON reads only, never metadata discovery or a source scan. */
+	/** Cache hits avoid metadata discovery; selected LPCM is bound to an extraction-time source digest. */
 	public Prepared prepare(Path discRoot, String clipId, M2tsShrinkConfig config, Path outputRoot, Path workDir)
 			throws IOException {
 		if (clipId == null || !clipId.matches("[0-9]{5}"))
@@ -106,8 +120,8 @@ public final class M2tsShrinkCache {
 		Identity clpi = ExtractionCache.identity(sourceRoot.resolve("BDMV/CLIPINF/" + clipId + ".clpi"));
 		if (Path.of(source.path()).startsWith(target) || Path.of(clpi.path()).startsWith(target))
 			throw new IOException("Source pair aliases the target tree");
-		String key = key(new Key(ExtractionCache.VERSION, M2tsTimingManifest.CURRENT_VERSION, source, clpi,
-				normalized(config.getAudioPids()), normalized(config.getSubtitlePids())));
+		String key = key(new Key(ExtractionCache.VERSION, M2tsTimingManifest.CURRENT_VERSION, DISCOVERY_VERSION, source,
+				clpi, normalized(config.getAudioPids()), normalized(config.getSubtitlePids())));
 		Path parent = target.resolve(".brts-shrink/cache/" + clipId);
 		TargetRootWorkspace.directory(target, parent);
 		parent = TargetRootWorkspace.requireInside(target, parent);
@@ -136,8 +150,17 @@ public final class M2tsShrinkCache {
 				metadata.info().setSourcePath(source.path());
 				Path attempt = Files.createTempDirectory(parent, key + "-partial-");
 				TargetRootWorkspace.requireInside(target, attempt);
+				boolean containsLpcm = metadata.info().getStreams().stream()
+						.anyMatch(stream -> selected.contains(stream.getPid())
+								&& stream.getCodingType() == StreamCodingType.LPCM);
+				String sourceHash = containsLpcm ? SourceFingerprint.sha256(Path.of(source.path())) : null;
+				assertIdentity(source);
 				M2tsTimingManifest timing = extractor.extract(Path.of(source.path()), metadata.info(), attempt,
-						selected);
+						selected, sourceHash);
+				if (containsLpcm && !sourceHash.equalsIgnoreCase(timing.sourceSha256()))
+					throw new IOException(
+							"LPCM extraction did not retain the pre-extraction source SHA-256: " + source.path());
+				SourceFingerprint.verify(Path.of(source.path()), sourceHash);
 				assertIdentity(source);
 				assertIdentity(clpi);
 				Map<String, Identity> artifacts = new LinkedHashMap<>();
@@ -145,11 +168,15 @@ public final class M2tsShrinkCache {
 				for (var stream : timing.streams())
 					addArtifact(attempt, stream.fileName(), artifacts);
 				var manifest = new ExtractionCache.Manifest(ExtractionCache.VERSION, target.toString(), source, clpi,
-						metadata.info(), List.copyOf(new TreeSet<>(selected)), artifacts, inventory.duration90k());
+						metadata.info(), List.copyOf(new TreeSet<>(selected)), artifacts, inventory.duration90k(),
+						sourceHash);
 				Path marker = attempt.resolve(ExtractionCache.FILE_NAME);
 				ExtractionCache.write(marker, manifest);
 				// Validate BEFORE publication: failures remain visibly incomplete/diagnosable sibling attempts.
-				ExtractionCache.validate(ExtractionCache.reference(marker));
+				var checked = ExtractionCache.validate(ExtractionCache.reference(marker));
+				if (containsLpcm && !sourceHash.equalsIgnoreCase(checked.timing().sourceSha256()))
+					throw new IOException("LPCM timing manifest lacks the pre-extraction source SHA-256: " + marker);
+				SourceFingerprint.verify(Path.of(source.path()), sourceHash);
 				TargetRootWorkspace.requireInside(target, entry);
 				if (Files.exists(entry, LinkOption.NOFOLLOW_LINKS))
 					throw new IOException("Cache entry appeared during locked build: " + entry);
@@ -171,6 +198,12 @@ public final class M2tsShrinkCache {
 		if (!manifest.targetRoot().equals(target.toString()) || !manifest.source().equals(source)
 				|| !manifest.clpi().equals(clpi))
 			throw new IOException("Cache identity/key mismatch; remove stale entry and replan: " + entry);
+		if (validated.timing().streams().stream().anyMatch(stream -> stream.codingType() == StreamCodingType.LPCM)) {
+			String hash = validated.timing().sourceSha256();
+			if (hash == null || !hash.matches("[0-9a-fA-F]{64}"))
+				throw new IOException(
+						"LPCM cache lacks an extraction-time source SHA-256; remove stale entry and replan: " + entry);
+		}
 		var tracks = manifest.info().getStreams().stream().filter(stream -> stream.getCodingType() != null)
 				.map(stream -> new M2tsShrinkInventory.Track(stream.getPid(), stream.getCodingType(),
 						stream.getLanguage(), stream.getBitrateKbps(),

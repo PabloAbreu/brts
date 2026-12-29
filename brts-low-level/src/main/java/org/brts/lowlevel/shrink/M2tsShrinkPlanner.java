@@ -110,6 +110,8 @@ public final class M2tsShrinkPlanner {
 				"Source packet counts precisely measure input PID bytes, not future remux overhead or encoder output");
 		if (conversions.containsValue(M2tsShrinkConfig.AudioDownconversion.DTS))
 			warnings.add("DTS core output is budgeted at 1,509 kbps as a conservative upper bound");
+		if (conversions.containsValue(M2tsShrinkConfig.AudioDownconversion.TRUEHD_AC3_CORE))
+			warnings.add("TrueHD AC-3 core output is budgeted at 640 kbps; actual core attributes can differ");
 		var result = new M2tsShrinkPlan("PLANNED",
 				new M2tsShrinkPlan.M2tsShrinkInput(inventory.m2tsPath().toString(), inventory.clpiPath().toString(),
 						clipId, inventory.duration90k()),
