@@ -79,7 +79,8 @@ import lombok.extern.slf4j.Slf4j;
  * re-extracted from the digest-pinned source into the private attempt. Every attempt is retained; only a validated
  * normalized M2TS and regenerated CLPI are published. Supports one AVC/HEVC video, AC3/EAC3, Dolby TrueHD, DTS-family
  * audio, LPCM and PGS. LPCM retention requires inspected 5 ms PES payloads and byte-identical mux output; LPCM-to-AC3
- * is rejected until decoded sample alignment can be proved. AC3 uses syncframe/sample clocks independently of PES
+ * validates the source format, exact PID identity, output AC3 syncframes and source-relative PTS spans, accepting
+ * native encoder priming and small frame-boundary tail loss. AC3 uses syncframe/sample clocks independently of PES
  * boundaries. Other retained audio codecs require strict PES-grid checks (repacketization is unsupported). Video
  * requires one AUD-delimited single-slice picture per timestamped PES; unproven layouts fail closed. This writer checks
  * source video before mux, not before encoding in an upstream batch. Clock discontinuities, changed presentation grids
@@ -90,10 +91,6 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 	@Override
 	public void write(M2tsDescriptor descriptor, Path m2tsPath, Path clipPath) throws IOException {
 		validateFields(descriptor);
-		for (var stream : descriptor.getStreams())
-			if (stream.getSourceStreamTypeByte() != null
-					&& stream.getSourceStreamTypeByte() == StreamCodingType.LPCM.getCodingTypeByte())
-				AudioUtils.rejectUnprovenLpcmConversionTiming();
 		resolveAudioTransformationMetadata(descriptor);
 		Path source = absoluteFile(descriptor.getSourceM2ts());
 		Path sourceClpi = absoluteFile(descriptor.getSourceClpi());
@@ -696,8 +693,10 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 
 	static void validateLpcmConvertedPresentation(Path sourceEs, StreamTiming source, Path outputEs,
 			StreamTiming output, long shift, M2tsDescriptor.StreamEntry entry) throws IOException {
-		// Frame counts and timestamps alone cannot reveal encoder priming or resampler delay.
-		AudioUtils.rejectUnprovenLpcmConversionTiming();
+		// This intentionally validates only transport-level AC-3 framing and the existing one-frame PTS-span
+		// tolerance. Encoder priming and small tail loss are accepted for LPCM downconversion.
+		PreservationAc3Timeline.validate(outputEs, output);
+		validateConvertedAudioPresentation(source, output, shift, entry);
 	}
 
 	private static final double ALIAS_DRIFT_TICKS_PER_FRAME = 0.005;

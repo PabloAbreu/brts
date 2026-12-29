@@ -521,12 +521,6 @@ public final class DiscShrinkOrchestrator {
 					throw new IOException("Saved clip " + clip.clipId()
 							+ " is marked reducible but the inventory says it is unsupported or has embedded IGS");
 				}
-				if (clip.reducible()
-						&& surveyed.streams().stream().anyMatch(stream -> stream.codingType() == StreamCodingType.LPCM
-								&& clip.audioDownconversions().containsKey(stream.pid()))) {
-					throw new IOException("Saved clip " + clip.clipId()
-							+ " requests LPCM conversion, which is disabled until encoder/resampler sample delay is validated");
-				}
 				if (clip.reducible()) {
 					allocated = Math.addExact(allocated, clip.targetBytes());
 				} else {

@@ -116,12 +116,6 @@ public class M2tsShrinkConfig {
 			}
 			return;
 		}
-		if (track.codingType() == StreamCodingType.LPCM
-				&& (mode == AudioDownconversion.AC3_640_KBPS_5_1 || mode == AudioDownconversion.AC3_192_KBPS_STEREO)) {
-			throw new IllegalArgumentException("LPCM-to-AC-3 conversion is disabled for PID " + pid
-					+ " until encoder sample alignment is verified; remove the PID from audioDownconversions"
-					+ " to retain it unchanged, or select audioPids that omit it to drop it");
-		}
 		// Channel/no-op metadata is validated against the extracted ES by audio-convert's FFmpeg probe.
 	}
 

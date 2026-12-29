@@ -23,7 +23,6 @@
 package org.brts.cli.low;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.nio.file.Files;
@@ -63,9 +62,9 @@ class M2tsShrinkLpcmIntegrationTest {
 	@TempDir
 	Path temp;
 
-	@ParameterizedTest(name = "refuse LPCM conversion for layout {0} and retain source")
+	@ParameterizedTest(name = "shrink LPCM layout {0} to AC-3")
 	@ValueSource(ints = { 0, 1, 2 })
-	void rejectsRealLpcmConversionWithoutPublishing(int convertedIndex) throws Exception {
+	void shrinksRealLpcmTracksWithConversion(int convertedIndex) throws Exception {
 		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
 		assumeTrue(ffmpeg != null && ProcessUtils.findFullPath("ffprobe") != null, "FFmpeg and ffprobe required");
 		assumeTrue(TsMuxerUtils.isTsMuxeRAvailable(), "Configured tsMuxeR unavailable");
@@ -102,14 +101,35 @@ class M2tsShrinkLpcmIntegrationTest {
 		Path destination = temp.resolve("destination");
 		Path report = temp.resolve("report.json");
 		long target = Files.size(source) * 9 / 10;
-		assertThatThrownBy(() -> new M2tsShrinkCli.Shrink().run(new String[] { "--disc-root", sourceRoot.toString(),
+		new M2tsShrinkCli.Shrink().run(new String[] { "--disc-root", sourceRoot.toString(),
 				"--clip-id", "00000", "--config", config.toString(), "--target-bytes", Long.toString(target),
-				"--engine", "FFMPEG", "--output", destination.toString(), "--report", report.toString() }))
-				.hasStackTraceContaining("LPCM-to-AC-3 conversion is disabled")
-				.hasStackTraceContaining("encoder sample alignment");
-		assertThat(report).doesNotExist();
-		assertThat(destination.resolve("BDMV/STREAM/00000.m2ts")).doesNotExist();
-		assertThat(destination.resolve("BDMV/CLIPINF/00000.clpi")).doesNotExist();
+				"--engine", "FFMPEG", "--output", destination.toString(), "--report", report.toString() });
+		assertThat(report).isRegularFile();
+		Path output = destination.resolve("BDMV/STREAM/00000.m2ts");
+		Path outputClpi = destination.resolve("BDMV/CLIPINF/00000.clpi");
+		assertThat(output).isNotEmptyFile();
+		assertThat(outputClpi).isNotEmptyFile();
+		assertThat(Files.size(output)).isLessThanOrEqualTo(target).isLessThan(Files.size(source));
+		var outputInfo = new M2tsParser().parse(output);
+		assertThat(outputInfo.getStreams()).extracting(s -> s.getPid()).containsExactlyInAnyOrder(VIDEO_PID,
+				convertedPid, retainedPid);
+		Path outputEs = temp.resolve("converted-es");
+		new M2tsExtractor().extract(output, outputInfo, outputEs, null, true);
+		var outputTiming = M2tsTiming.read(outputEs.resolve(M2tsTimingManifest.FILE_NAME));
+		var outputAudio = timing(outputTiming, convertedPid);
+		var outputAudioInfo = org.brts.common.utils.AudioUtils
+				.probeAudioInfo(outputEs.resolve(outputAudio.fileName()));
+		assertThat(outputAudioInfo.channels()).isEqualTo(convertedIndex == 0 ? 2 : 6);
+		assertThat(outputAudioInfo.sampleRateHz()).isEqualTo(RATE);
+		assertThat(outputAudioInfo.bitrateKbps()).isEqualTo(convertedIndex == 0 ? 192 : 640);
+		var sourceAudio = timing(sourceTiming, convertedPid);
+		assertThat(outputAudio.firstPts90k()).isEqualTo(sourceAudio.firstPts90k());
+		long sourceSpan = sourceAudio.pesTimings().getLast().pts90k() - sourceAudio.firstPts90k();
+		long outputSpan = outputAudio.pesTimings().getLast().pts90k() - outputAudio.firstPts90k();
+		assertThat(Math.abs(outputSpan - sourceSpan)).isLessThanOrEqualTo(2880L);
+		var outputClip = new ClipInfoParser().parse(outputClpi);
+		assertThat(outputClip.getStreams()).extracting(s -> s.getPid()).containsExactlyInAnyOrder(VIDEO_PID,
+				convertedPid, retainedPid);
 		assertThat(SourceFingerprint.sha256(source)).isEqualTo(sourceHash);
 		assertThat(SourceFingerprint.sha256(sourceClpi)).isEqualTo(clpiHash);
 		assertThat(SourceFingerprint.sha256(sourcePlaylist)).isEqualTo(playlistHash);

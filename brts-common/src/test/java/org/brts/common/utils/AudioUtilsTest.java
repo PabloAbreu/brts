@@ -24,6 +24,7 @@
 package org.brts.common.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.bytedeco.ffmpeg.global.avcodec.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -255,16 +256,18 @@ class AudioUtilsTest {
 	}
 
 	@Test
-	void rejectsBrokenSelectedPidContinuityBeforeEncoding(@TempDir Path tempDir) throws Exception {
+	void convertsValidSelectedPidAndRejectsBrokenContinuityBeforeEncoding(@TempDir Path tempDir) throws Exception {
 		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
 		assumeTrue(ffmpeg != null, "FFmpeg is required");
 		Path source = Files.write(tempDir.resolve("source.m2ts"), syntheticLpcm());
 		assertThat(AudioUtils.probeM2tsAudioInfo(source, 0x1100).streamTypeByte()).isEqualTo(0x80);
 		Path good = tempDir.resolve("good.ac3");
-		assertThatThrownBy(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1100, good,
-				AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO)).isInstanceOf(IOException.class)
-				.hasMessageContaining("sample delay");
-		assertThat(good).doesNotExist();
+		AudioUtils.convertM2tsAudioToAc3(source, 0x1100, good, AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO);
+		assertThat(AudioUtils.probeAudioInfo(good)).satisfies(info -> {
+			assertThat(info.streamTypeByte()).isEqualTo(0x81);
+			assertThat(info.channels()).isEqualTo(2);
+			assertThat(info.sampleRateHz()).isEqualTo(48_000);
+		});
 		byte[] bytes = Files.readAllBytes(source);
 		int selected = 0;
 		for (int offset = 0; offset < bytes.length; offset += 192) {
@@ -299,28 +302,26 @@ class AudioUtilsTest {
 	}
 
 	@Test
-	void rejectsValidatedSurroundAndSevenOneLpcm(@TempDir Path tempDir) throws Exception {
+	void convertsValidatedSurroundAndSevenOneLpcm(@TempDir Path tempDir) throws Exception {
 		assumeTrue(ProcessUtils.findFullPath("ffmpeg") != null, "FFmpeg is required");
 		for (int channels : new int[] { 6, 8 }) {
 			Path source = Files.write(tempDir.resolve("source-" + channels + ".m2ts"), syntheticLpcm(channels, 24));
 			Path output = tempDir.resolve("converted-" + channels + ".ac3");
-			assertThatThrownBy(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1100, output,
-					AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1)).isInstanceOf(IOException.class)
-					.hasMessageContaining("sample delay");
-			assertThat(output).doesNotExist();
+			AudioUtils.convertM2tsAudioToAc3(source, 0x1100, output,
+					AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1);
+			assertThat(AudioUtils.probeAudioInfo(output).channels()).isEqualTo(6);
 		}
 	}
 
 	@Test
-	void rejectsLpcmAtAllBluRayRatesBeforePublishing(@TempDir Path tempDir) throws Exception {
+	void convertsLpcmAtAllBluRayRatesToAc3(@TempDir Path tempDir) throws Exception {
 		for (int rate : new int[] { 48_000, 96_000, 192_000 }) {
 			Path source = Files.write(tempDir.resolve("source-" + rate + ".m2ts"), syntheticLpcm(2, 16, rate));
 			Path output = tempDir.resolve("output-" + rate + ".ac3");
 			assertThat(AudioUtils.probeM2tsAudioInfo(source, 0x1100).sampleRateHz()).isEqualTo(rate);
-			assertThatThrownBy(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1100, output,
-					AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO)).isInstanceOf(IOException.class)
-					.hasMessageContaining("sample delay");
-			assertThat(output).doesNotExist();
+			AudioUtils.convertM2tsAudioToAc3(source, 0x1100, output,
+					AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO);
+			assertThat(AudioUtils.probeAudioInfo(output).sampleRateHz()).isEqualTo(48_000);
 		}
 	}
 
@@ -443,15 +444,12 @@ class AudioUtilsTest {
 		Path surround = tempDir.resolve("surround.ac3");
 		Path stereo = tempDir.resolve("stereo.ac3");
 		Path downmix = tempDir.resolve("downmix.ac3");
-		assertThatThrownBy(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1101, surround,
-				AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1)).isInstanceOf(IOException.class)
-				.hasMessageContaining("sample delay");
-		assertThatThrownBy(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1100, stereo,
-				AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO)).isInstanceOf(IOException.class)
-				.hasMessageContaining("sample delay");
-		assertThatThrownBy(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1101, downmix,
-				AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO)).isInstanceOf(IOException.class)
-				.hasMessageContaining("sample delay");
+		assertThatCode(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1101, surround,
+				AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1)).doesNotThrowAnyException();
+		assertThatCode(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1100, stereo,
+				AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO)).doesNotThrowAnyException();
+		assertThatCode(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1101, downmix,
+				AudioUtils.Ac3ConversionMode.AC3_192_KBPS_STEREO)).doesNotThrowAnyException();
 		Path rejected = tempDir.resolve("rejected.ac3");
 		assertThatThrownBy(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1100, rejected,
 				AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1)).isInstanceOf(IllegalArgumentException.class)
@@ -462,15 +460,15 @@ class AudioUtilsTest {
 				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Invalid transport PID");
 		assertThatThrownBy(() -> AudioUtils.probeM2tsAudioInfo(stereoWav, 0x1100))
 				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("192-byte-packet M2TS");
-		assertThat(surround).doesNotExist();
-		assertThat(stereo).doesNotExist();
-		assertThat(downmix).doesNotExist();
+		assertThat(AudioUtils.probeAudioInfo(surround).channels()).isEqualTo(6);
+		assertThat(AudioUtils.probeAudioInfo(stereo).channels()).isEqualTo(2);
+		assertThat(AudioUtils.probeAudioInfo(downmix).channels()).isEqualTo(2);
 		assertThat(rejected).doesNotExist();
 		assertThat(directoryNames(tempDir)).noneMatch(name -> name.startsWith(".audio-to-ac3-"));
 	}
 
 	@Test
-	void convertsGenerated96KhzSevenOneLpcm(@TempDir Path tempDir) throws Exception {
+	void convertsGenerated96KhzSevenOneLpcmToAc3(@TempDir Path tempDir) throws Exception {
 		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
 		String muxer = System.getProperty("brts.test.tsmuxer", ProcessUtils.findFullPath("tsMuxeR"));
 		assumeTrue(ffmpeg != null && muxer != null && Files.isExecutable(Path.of(muxer)),
@@ -494,10 +492,8 @@ class AudioUtilsTest {
 				"ffmpeg", "decoding 7.1 reference");
 		assertThat(Files.mismatch(decoded, original)).isEqualTo(-1);
 		Path output = tempDir.resolve("surround.ac3");
-		assertThatThrownBy(() -> AudioUtils.convertM2tsAudioToAc3(source, 0x1100, output,
-				AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1)).isInstanceOf(IOException.class)
-				.hasMessageContaining("sample delay");
-		assertThat(output).doesNotExist();
+		AudioUtils.convertM2tsAudioToAc3(source, 0x1100, output, AudioUtils.Ac3ConversionMode.AC3_640_KBPS_5_1);
+		assertThat(AudioUtils.probeAudioInfo(output).channels()).isEqualTo(6);
 	}
 
 	@Test

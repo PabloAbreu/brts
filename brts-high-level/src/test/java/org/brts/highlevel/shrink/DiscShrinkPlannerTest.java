@@ -34,6 +34,7 @@ import org.brts.highlevel.shrink.DiscShrinkPlanner.Clip;
 import org.brts.highlevel.shrink.DiscShrinkPlanner.Playlist;
 import org.brts.highlevel.shrink.DiscShrinkPlanner.Stream;
 import org.brts.highlevel.shrink.DiscShrinkPlanner.StreamKind;
+import org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion;
 import org.junit.jupiter.api.Test;
 
 class DiscShrinkPlannerTest {
@@ -140,7 +141,7 @@ class DiscShrinkPlannerTest {
 	}
 
 	@Test
-	void requestedLpcmConversionKeepsWholeClipAndReservesItsBytes() {
+	void requestedLpcmConversionRemainsInTheShrinkPlan() {
 		var descriptor = new DiscShrinkDescriptor();
 		descriptor.setAudioLanguages(List.of("eng"));
 		var rule = new DiscShrinkDescriptor.AudioDowngradeRule();
@@ -152,14 +153,14 @@ class DiscShrinkPlannerTest {
 		var eligible = new Clip("00002", 2000, List.of(), false, true);
 
 		var plan = planner.plan(descriptor, List.of(), List.of(clip, eligible), 100, 1600);
-		var refused = plan.clips().get("00001");
-		assertThat(refused.reducible()).isFalse();
-		assertThat(refused.note()).contains("LPCM conversion disabled", "sample delay");
-		assertThat(refused.retainedAudioPids()).containsExactly(0x1100, 0x1101);
-		assertThat(refused.audioDownconversions()).isEmpty();
-		assertThat(refused.targetBytes()).isEqualTo(1000);
-		assertThat(plan.fixedBytes()).isEqualTo(1100);
-		assertThat(plan.clips().get("00002").targetBytes()).isEqualTo(500);
+		var converted = plan.clips().get("00001");
+		assertThat(converted.reducible()).isTrue();
+		assertThat(converted.retainedAudioPids()).containsExactly(0x1100);
+		assertThat(converted.audioDownconversions()).containsEntry(0x1100,
+				AudioDownconversion.AC3_192_KBPS_STEREO);
+		assertThat(converted.targetBytes()).isEqualTo(500);
+		assertThat(plan.fixedBytes()).isEqualTo(100);
+		assertThat(plan.clips().get("00002").targetBytes()).isEqualTo(1000);
 	}
 
 	@Test

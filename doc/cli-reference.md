@@ -126,13 +126,11 @@ silently treated as preserved. The inspector does not decode samples or validate
 contents, 20-bit padding bits or unused header bits; its 20-bit sample count assumes three-byte
 storage and does not prove 20-bit conformance or decodability.
 
-**Blu-ray LPCM-to-AC-3 conversion in shrink and the direct M2TS-PID route is disabled** until
-encoder/resampler sample delay is validated and corrected; matching timestamps and durations do
-not prove sample alignment. Low-level shrink rejects a configured LPCM AC-3 operation during
-validation, before a plan or batch is produced. Disc planning keeps clips with a resolved LPCM
-conversion request unchanged and reserves their full source size. Execution and preservation
-guards prevent existing deferred jobs or transformed descriptors from publishing a converted pair.
-For standalone conversion and extraction details, see
+**Blu-ray LPCM-to-AC-3 conversion is supported** for inspected 16/24-bit stereo, 5.1(side), and 7.1
+tracks. The exact PID is decoded from the original M2TS, and the output is encoded as 48 kHz AC-3.
+The native FFmpeg encoder's approximately 5.3 ms priming and small frame-boundary tail loss are
+accepted; BRTS does not compensate for priming. Conversion is lossy. Unsupported/ambiguous LPCM
+layouts and malformed timing are rejected. For standalone conversion and extraction details, see
 [LPCM operations](#lpcm-extraction-and-audio-conversion).
 
 The calculated video rate is rounded down and capped at 40000 kbps after planner safety, unchanged nonvideo packet
@@ -345,14 +343,14 @@ packets, a stable format and continuous sample-clock timestamps, then validates 
 sample count and sample bytes/channel order. It may be combined with or without
 `--preserve-timing`; it does not replace or alter the ordinary extraction artifacts. The WAV
 contains audio samples, **not the original M2TS presentation timestamps**; it is not a replacement
-for timing-preserving PES extraction or proof of AC-3 encoder/resampler sample alignment.
+for timing-preserving PES extraction.
 
 `low audio-convert --input FILE --input-pid PID --output FILE --mode MODE` selects an exact audio
 PID from a 192-byte M2TS input; the PID is decimal or `0x`-prefixed hexadecimal. This route only
 accepts `AC3_192_KBPS_STEREO` or `AC3_640_KBPS_5_1`, not the core-extraction modes. It requires
-known source channels and rate and rejects channel expansion. The CLI rejects LPCM after probing,
-before reusing or deleting a generated output; the underlying PID conversion also rejects it even
-after a full source inspection, because encoder/resampler sample-delay alignment is unproven.
+known source channels and rate and rejects channel expansion. LPCM sources are fully inspected
+before conversion; the accepted encoder priming and tail loss are not corrected or reported in
+the output elementary stream.
 For supported non-LPCM sources both profiles encode lossy AC-3 at 48 kHz.
 The output is a new raw elementary stream; this standalone operation does **not** guarantee
 preservation of the source timeline. Without `--input-pid`, input must be probeable audio,

@@ -439,24 +439,13 @@ class BatchWholeM2tsConverterTest {
 	@ParameterizedTest
 	@EnumSource(value = M2tsShrinkConfig.AudioDownconversion.class, names = { "AC3_640_KBPS_5_1",
 			"AC3_192_KBPS_STEREO" })
-	void cachedLpcmConversionIsRejectedBeforePlanningOrBatchPreparation(M2tsShrinkConfig.AudioDownconversion mode)
+	void cachedLpcmConversionIsIncludedInTheShrinkPlan(M2tsShrinkConfig.AudioDownconversion mode)
 			throws Exception {
 		var original = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false);
 		var config = new M2tsShrinkConfig();
 		config.setAudioDownconversions(Map.of(0x1102, mode));
-		assertThatThrownBy(
-				() -> new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 180_000, Engine.FFMPEG))
-				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("LPCM-to-AC-3")
-				.hasMessageContaining("encoder sample alignment");
-		var request = new M2tsConversionRequest(original.inventory(), original.shrinkPlan(), config,
-				original.destinationRoot(), null, "00001", false, original.extractionCache());
-		AtomicInteger executions = new AtomicInteger();
-		assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, executions).prepare(request))
-				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("LPCM-to-AC-3")
-				.hasMessageContaining("4354");
-		assertThat(executions).hasValue(0);
-		assertThat(request.destinationRoot().resolve(".brts-shrink/00001/jobs")).doesNotExist();
-		ExtractionCache.validate(original.extractionCache());
+		var plan = new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 180_000, Engine.FFMPEG);
+		assertThat(plan.plannedAudioDownconversions()).containsEntry(0x1102, mode);
 	}
 
 	@ParameterizedTest
@@ -539,9 +528,12 @@ class BatchWholeM2tsConverterTest {
 		var original = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, true);
 		var config = new M2tsShrinkConfig();
 		config.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
-		assertThatThrownBy(
-				() -> new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 180_000, Engine.FFMPEG))
-				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("LPCM-to-AC-3");
+		var plan = new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 180_000, Engine.FFMPEG);
+		assertThat(plan.plannedAudioDownconversions()).containsKey(0x1102);
+		assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, new AtomicInteger()).prepare(
+				new M2tsConversionRequest(original.inventory(), plan, config, original.destinationRoot(), null,
+						"00001", false, original.extractionCache())))
+				.isInstanceOf(IOException.class).hasMessageContaining("declared LPCM audio length");
 		assertThat(original.destinationRoot().resolve(".brts-shrink/00001/jobs")).doesNotExist();
 	}
 
@@ -559,8 +551,12 @@ class BatchWholeM2tsConverterTest {
 		}, path -> info);
 		var convert = new M2tsShrinkConfig();
 		convert.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
-		assertThatThrownBy(() -> new M2tsShrinkPlanner().plan(inventory, "00001", convert, 1_000_000, Engine.FFMPEG))
-				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("LPCM-to-AC-3");
+		var convertPlan = new M2tsShrinkPlanner().plan(inventory, "00001", convert, 1_000_000, Engine.FFMPEG);
+		assertThat(convertPlan.plannedAudioDownconversions()).containsKey(0x1102);
+		var convertRequest = new M2tsConversionRequest(inventory, convertPlan, convert, original.destinationRoot(), null,
+				"00001", false);
+		assertThatThrownBy(() -> converter.prepare(convertRequest)).isInstanceOf(IOException.class)
+				.hasMessageContaining("validated extraction cache");
 		var drop = new M2tsShrinkConfig();
 		drop.setAudioPids(List.of());
 		var dropPlan = new M2tsShrinkPlanner().plan(inventory, "00001", drop, 1_000_000, Engine.FFMPEG);

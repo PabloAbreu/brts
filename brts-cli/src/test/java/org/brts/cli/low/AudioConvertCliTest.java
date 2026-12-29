@@ -122,47 +122,6 @@ class AudioConvertCliTest {
 	}
 
 	@Test
-	void rejectsLpcmCachedAndFreshOutputsBeforeResumeAtAllRates() throws Exception {
-		Path input = Files.writeString(temp.resolve("source.m2ts"), "source");
-		Path output = temp.resolve("output.ac3"), metadata = temp.resolve("metadata.json");
-		ConvertOptions options = new ConvertOptions();
-		new CmdLineParser(options).parseArgument("--input", input.toString(), "--input-pid", "0x1100", "--output",
-				output.toString(), "--mode", "AC3_192_KBPS_STEREO", "--metadata-output", metadata.toString(),
-				"--resume-generated-output");
-		for (int rate : new int[] { 48_000, 96_000, 192_000 }) {
-			AudioInfo source = new AudioInfo(1, 0x80, 2, rate, 0);
-			AudioInfo encoded = new AudioInfo(1, 0x81, 2, 48_000, 192);
-			Convert runner = new Convert(path -> encoded, (a, b, mode) -> {
-				throw new AssertionError();
-			}, (a, b) -> {
-				throw new AssertionError();
-			}, (a, b) -> {
-				throw new AssertionError();
-			}, (path, pid) -> source);
-			Files.deleteIfExists(output);
-			Files.deleteIfExists(metadata);
-			assertThatThrownBy(() -> runner.execute(options)).isInstanceOf(IOException.class)
-					.hasMessageContaining("sample delay");
-			assertThat(output).doesNotExist();
-			assertThat(metadata).doesNotExist();
-			Files.writeString(output, "cached");
-			var cached = (com.fasterxml.jackson.databind.node.ObjectNode) JsonMapperFactory.get().valueToTree(encoded);
-			cached.put("identityVersion", 1).put("inputRoute", AudioUtils.M2TS_PID_CONVERSION_ROUTE)
-					.put("inputPid", 0x1100).put("sourcePath", input.toRealPath().toString())
-					.put("sourceSha256", org.brts.common.m2ts.SourceFingerprint.sha256(input))
-					.put("outputSha256", org.brts.common.m2ts.SourceFingerprint.sha256(output))
-					.put("conversionMode", "AC3_192_KBPS_STEREO");
-			cached.set("sourceAudio", JsonMapperFactory.get().valueToTree(source));
-			JsonMapperFactory.get().writeValue(metadata.toFile(), cached);
-			byte[] savedMetadata = Files.readAllBytes(metadata);
-			assertThatThrownBy(() -> runner.execute(options)).isInstanceOf(IOException.class)
-					.hasMessageContaining("sample delay");
-			assertThat(Files.readString(output)).isEqualTo("cached");
-			assertThat(Files.readAllBytes(metadata)).isEqualTo(savedMetadata);
-		}
-	}
-
-	@Test
 	void resumeRebuildsOnMalformedSidecarAndChangedSourceOrOutput() throws Exception {
 		Path input = Files.writeString(temp.resolve("source.dts"), "source");
 		Path output = temp.resolve("core.dts");
@@ -700,7 +659,7 @@ class AudioConvertCliTest {
 	}
 
 	@Test
-	void rejectsLpcmConversionBeforeResumingOrDeletingCachedOutput() throws Exception {
+	void convertsAndResumesLpcmByExactPid() throws Exception {
 		String ffmpeg = ProcessUtils.findFullPath("ffmpeg");
 		String muxer = System.getProperty("brts.test.tsmuxer", ProcessUtils.findFullPath("tsMuxeR"));
 		assumeTrue(ffmpeg != null && muxer != null && Files.isExecutable(Path.of(muxer)),
@@ -741,14 +700,16 @@ class AudioConvertCliTest {
 		JsonMapperFactory.get().writeValue(metadata.toFile(), oldMetadata);
 		byte[] firstOutput = Files.readAllBytes(output);
 		byte[] firstMetadata = Files.readAllBytes(metadata);
-		assertThatThrownBy(() -> runner.execute(options)).isInstanceOf(IOException.class)
-				.hasMessageContaining("sample delay");
-		assertThat(Files.readAllBytes(output)).isEqualTo(firstOutput);
-		assertThat(Files.readAllBytes(metadata)).isEqualTo(firstMetadata);
-		options.inputPid = "4353";
-		assertThatThrownBy(() -> runner.execute(options)).isInstanceOf(IOException.class)
-				.hasMessageContaining("sample delay");
-		assertThat(Files.readAllBytes(output)).isEqualTo(firstOutput);
+		runner.execute(options);
+		assertThat(AudioUtils.probeAudioInfo(output).streamTypeByte()).isEqualTo(0x81);
+		assertThat(JsonMapperFactory.get().readTree(metadata.toFile()).path("inputPid").asInt()).isEqualTo(0x1100);
+		byte[] convertedOutput = Files.readAllBytes(output);
+		byte[] convertedMetadata = Files.readAllBytes(metadata);
+		runner.execute(options);
+		assertThat(Files.readAllBytes(output)).isEqualTo(convertedOutput);
+		assertThat(Files.readAllBytes(metadata)).isEqualTo(convertedMetadata);
+		assertThat(convertedOutput).isNotEqualTo(firstOutput);
+		assertThat(convertedMetadata).isNotEqualTo(firstMetadata);
 		options.inputPid = "0x1fff";
 		assertThatThrownBy(() -> runner.execute(options)).isInstanceOf(IllegalArgumentException.class)
 				.hasMessageContaining("--input-pid");

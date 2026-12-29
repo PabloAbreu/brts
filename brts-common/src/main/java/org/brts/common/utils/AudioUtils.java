@@ -509,10 +509,10 @@ public class AudioUtils {
 
 	/**
 	 * Converts the exact audio PID of an M2TS file to a verified raw AC-3 profile. The source must have known channels
-	 * and sample rate; channel expansion is rejected. Blu-ray LPCM is inspected but conversion is rejected because the
-	 * AC-3 encoder and resampler delay is not proven or corrected. The destination must not exist and is published only
-	 * after the output has been verified and the source fingerprint rechecked. LPCM inspection requires temporary disk
-	 * space for the selected stream.
+	 * and sample rate; channel expansion is rejected. Blu-ray LPCM is fully inspected before conversion; native AC-3
+	 * encoder priming and small frame-boundary tail loss are accepted without compensation. The destination must not
+	 * exist and is published only after the output has been verified and the source fingerprint rechecked. LPCM
+	 * inspection requires temporary disk space for the selected stream.
 	 *
 	 * @param sourcePath      M2TS source
 	 * @param pid             exact transport PID
@@ -530,7 +530,6 @@ public class AudioUtils {
 			if (probe.codecId() != AV_CODEC_ID_PCM_BLURAY)
 				throw new IOException("PID " + pid + " is not FFmpeg Blu-ray LPCM");
 			inspectLpcmSource(sourcePath, pid, fingerprint, probe);
-			rejectUnprovenLpcmConversionTiming();
 		}
 		Path staged = Files.createTempFile(destinationPath.toAbsolutePath().getParent(), ".audio-pid-", ".ac3");
 		try {
@@ -542,12 +541,6 @@ public class AudioUtils {
 		} finally {
 			Files.deleteIfExists(staged);
 		}
-	}
-
-	/** Rejects LPCM conversion until decoded sample alignment is independently proved, not inferred from PTS. */
-	public static void rejectUnprovenLpcmConversionTiming() throws IOException {
-		throw new IOException("LPCM-to-AC-3 conversion is disabled: encoder/resampler sample delay is not "
-				+ "validated or corrected; matching PTS and duration do not prove sample alignment");
 	}
 
 	private static void inspectLpcmSource(Path source, int pid, String fingerprint, M2tsAudioProbe probe)

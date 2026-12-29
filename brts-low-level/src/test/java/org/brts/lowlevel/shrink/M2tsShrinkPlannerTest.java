@@ -175,17 +175,15 @@ class M2tsShrinkPlannerTest {
 	@ParameterizedTest
 	@EnumSource(value = M2tsShrinkConfig.AudioDownconversion.class, names = { "AC3_640_KBPS_5_1",
 			"AC3_192_KBPS_STEREO" })
-	void rejectsLpcmAc3ConversionWhileAllowingRetentionAndRemoval(M2tsShrinkConfig.AudioDownconversion mode) {
+	void plansLpcmAc3ConversionWhileAllowingRetentionAndRemoval(M2tsShrinkConfig.AudioDownconversion mode) {
 		var inventory = inventory(20_000, track(0x1011, StreamCodingType.H264_AVC, 30),
 				track(0x1100, StreamCodingType.LPCM, 10, 6, 48_000, 4608));
 		var config = new M2tsShrinkConfig();
 		config.setAudioDownconversions(Map.of(0x1100, mode));
 		for (boolean explicitSelection : List.of(false, true)) {
 			config.setAudioPids(explicitSelection ? List.of(0x1100) : null);
-			assertThatThrownBy(() -> planner.plan(inventory, "00001", config, 30_000, Engine.FFMPEG))
-					.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("LPCM-to-AC-3")
-					.hasMessageContaining("4352").hasMessageContaining("encoder sample alignment")
-					.hasMessageContaining("audioDownconversions").hasMessageContaining("audioPids");
+			assertThat(planner.plan(inventory, "00001", config, 30_000, Engine.FFMPEG)
+					.plannedAudioDownconversions()).containsEntry(0x1100, mode);
 		}
 		config.setAudioDownconversions(Map.of());
 		assertThat(planner.plan(inventory, "00001", config, 30_000, Engine.FFMPEG).retainedAudioPids())

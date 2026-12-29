@@ -63,7 +63,7 @@ public class AudioConvertCli {
 		@Option(name = "--input", required = true, metaVar = "FILE", usage = "Input audio elementary stream, or M2TS with --input-pid (not headerless PCM)")
 		File input;
 
-		@Option(name = "--input-pid", metaVar = "PID", usage = "Exact audio PID in a 192-byte M2TS input, decimal or 0x-prefixed hexadecimal; AC-3 encoding only, LPCM disabled until sample timing is validated; no output timeline preservation guarantee")
+		@Option(name = "--input-pid", metaVar = "PID", usage = "Exact audio PID in a 192-byte M2TS input, decimal or 0x-prefixed hexadecimal; AC-3 encoding only; LPCM is decoded and resampled to 48 kHz")
 		String inputPid;
 
 		/** Destination must not already exist. */
@@ -177,9 +177,6 @@ public class AudioConvertCli {
 			} catch (IllegalArgumentException e) {
 				throw new IllegalArgumentException("Cannot convert audio '" + input + "': " + e.getMessage(), e);
 			}
-			// Check before resume or deletion: old metadata and matching PTS cannot establish sample alignment.
-			if (pid != null && sourceInfo.streamTypeByte() == StreamCodingType.LPCM.getCodingTypeByte())
-				AudioUtils.rejectUnprovenLpcmConversionTiming();
 			if (opts.resumeGeneratedOutput && (Files.exists(output) || Files.exists(metadataPath))) {
 				if (Files.isRegularFile(output) && Files.isRegularFile(metadataPath)) {
 					if (resumeMatches(input, output, metadataPath, opts.mode, pid, sourcePath, sourceHash,

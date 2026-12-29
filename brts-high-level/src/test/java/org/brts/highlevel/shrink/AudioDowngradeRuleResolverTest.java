@@ -292,7 +292,7 @@ class AudioDowngradeRuleResolverTest {
 	}
 
 	@Test
-	void plannerRefusesAutomaticLpcmConversionAndRetainsAllTracks() throws Exception {
+	void plannerResolvesAutomaticLpcmConversionByChannelCount() throws Exception {
 		DiscShrinkDescriptor descriptor = descriptor(rules("{\"target\":\"AC3\"}"));
 		descriptor.setAudioLanguages(List.of("eng"));
 		List<Stream> streams = List.of(audio(0x1100, LPCM, "eng", 2, 1536), audio(0x1101, LPCM, "eng", 6, 4608),
@@ -301,10 +301,15 @@ class AudioDowngradeRuleResolverTest {
 		var result = new DiscShrinkPlanner()
 				.plan(descriptor, List.of(), List.of(new Clip("00001", 100, streams, false, true)), 0, 100).clips()
 				.get("00001");
-		assertThat(result.reducible()).isFalse();
-		assertThat(result.note()).contains("LPCM conversion disabled", "sample delay");
-		assertThat(result.audioDownconversions()).isEmpty();
-		assertThat(result.retainedAudioPids()).containsExactly(0x1100, 0x1101, 0x1102, 0x1103, 0x1104, 0x1105);
+		assertThat(result.reducible()).isTrue();
+		assertThat(result.audioDownconversions()).containsEntry(0x1100,
+				org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO)
+				.containsEntry(0x1101,
+						org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion.AC3_640_KBPS_5_1)
+				.containsEntry(0x1102,
+						org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion.AC3_640_KBPS_5_1);
+		assertThat(result.audioDownconversions()).containsKey(0x1103).containsKey(0x1104).doesNotContainKey(0x1105);
+		assertThat(result.retainedAudioPids()).containsExactly(0x1100, 0x1101, 0x1102, 0x1103, 0x1104);
 	}
 
 	@Test

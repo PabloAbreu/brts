@@ -218,7 +218,8 @@ class PreservingM2tsClipWriterTest {
 		entry.setStreamTypeByte(0x81);
 		descriptor.setStreams(List.of(entry));
 		assertThatThrownBy(() -> new PreservingM2tsClipWriter().write(descriptor, temp.resolve("00001.m2ts"),
-				temp.resolve("00001.clpi"))).isInstanceOf(IOException.class).hasMessageContaining("sample delay");
+				temp.resolve("00001.clpi"))).isInstanceOf(IOException.class)
+				.hasMessageContaining("Transformed audio requires a probed output metadata sidecar");
 		assertThat(temp.resolve("00001.m2ts")).doesNotExist();
 		assertThat(temp.resolve("00001.clpi")).doesNotExist();
 	}
@@ -519,11 +520,11 @@ class PreservingM2tsClipWriterTest {
 		var entry = new M2tsDescriptor.StreamEntry();
 		entry.setPid(0x1100);
 		entry.setFile(output.toString());
+		entry.setStreamTypeByte(0x81);
 		entry.setSampleRateHz(48_000);
 		entry.setBitrateKbps(192);
-		assertThatThrownBy(() -> PreservingM2tsClipWriter.validateLpcmConvertedPresentation(sourceEs, sourceTiming,
-				output, outputTiming, 90_000, entry)).isInstanceOf(IOException.class)
-				.hasMessageContaining("sample delay");
+		PreservingM2tsClipWriter.validateLpcmConvertedPresentation(sourceEs, sourceTiming, output, outputTiming,
+				90_000, entry);
 		Path transport = Files.writeString(temp.resolve("source.m2ts"), "source");
 		Path metadata = temp.resolve("audio.json");
 		entry.setAudioMetadataFile(metadata.toString());

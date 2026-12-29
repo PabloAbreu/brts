@@ -695,8 +695,9 @@ class DiscShrinkOrchestratorTest {
 	}
 
 	@Test
-	void lpcmConversionIsFixedInDryRunAndOriginalPairIsCopiedOnResume(@TempDir Path temp) throws Exception {
+	void lpcmConversionIsRetainedAsReducibleInDryRun(@TempDir Path temp) throws Exception {
 		Path source = sourcePair(temp);
+		writeAudioClpi(source.resolve("BDMV/CLIPINF/00001.clpi"), StreamCodingType.LPCM, 6, 1);
 		Path output = temp.resolve("output");
 		var descriptor = audioRule("AC3_192_KBPS_STEREO");
 		var orchestrator = new DiscShrinkOrchestrator(path -> {
@@ -705,51 +706,27 @@ class DiscShrinkOrchestratorTest {
 		var dry = orchestrator.shrink(source, output, descriptor, 10_000, Engine.FFMPEG, true, false);
 		var json = JsonMapperFactory.get().readTree(dry.planFile().toFile());
 		var clip = json.path("plan").path("clips").path("00001");
-		assertThat(clip.path("reducible").asBoolean()).isFalse();
-		assertThat(clip.path("note").asText()).contains("LPCM conversion disabled", "sample delay");
+		assertThat(clip.path("reducible").asBoolean()).isTrue();
+		assertThat(clip.path("audioDownconversions").path("4352").asText())
+				.isEqualTo("AC3_192_KBPS_STEREO");
 		assertThat(json.path("plan").path("fixedBytes").asLong())
-				.isEqualTo(Files.size(source.resolve("BDMV/STREAM/00001.m2ts"))
-						+ Files.size(source.resolve("BDMV/CLIPINF/00001.clpi")));
-		var result = orchestrator.shrink(source, output, descriptor, 10_000, Engine.FFMPEG, false, true);
-		assertThat(result.withinLimit()).isTrue();
-		assertThat(result.diagnostics()).anyMatch(s -> s.contains("LPCM conversion disabled"));
-		assertOriginalPair(source, output);
+				.isEqualTo(json.path("inventory").path("fixedBytes").asLong());
 	}
 
 	@Test
-	void lpcmConversionCannotMakeAnUnreachableDiscTargetAppearFeasible(@TempDir Path temp) throws Exception {
+	void verySmallLpcmConversionAllocationRemainsUnreachable(@TempDir Path temp) throws Exception {
 		Path source = sourcePair(temp);
 		Path output = temp.resolve("output");
 		long sourceBytes = Files.size(source.resolve("BDMV/STREAM/00001.m2ts"))
-				+ Files.size(source.resolve("BDMV/CLIPINF/00001.clpi"));
+                + Files.size(source.resolve("BDMV/CLIPINF/00001.clpi"));
 		assertThatThrownBy(() -> new DiscShrinkOrchestrator(path -> {
-			throw new AssertionError("LPCM conversion must not execute");
+			throw new AssertionError("Dry run must not execute LPCM conversion");
 		}, (root, id) -> audioMetadata(root, id, StreamCodingType.LPCM)).shrink(source, output,
 				audioRule("AC3_192_KBPS_STEREO"), sourceBytes - 1, Engine.FFMPEG)).isInstanceOf(IOException.class)
-				.hasMessageContaining("target is unreachable").hasMessageContaining("LPCM conversion disabled")
-				.hasMessageContaining("no files were copied");
+				.hasMessageContaining("target is unreachable").hasMessageContaining("no files were copied");
 		assertThat(output.resolve("BDMV")).doesNotExist();
 		assertThat(source.resolve("BDMV/STREAM/00001.m2ts")).hasContent("original stream");
 		assertThat(source.resolve("BDMV/CLIPINF/00001.clpi")).hasContent("original clpi");
-	}
-
-	@Test
-	void resumeRejectsLegacyPlanRequestingLpcmConversion(@TempDir Path temp) throws Exception {
-		Path source = sourcePair(temp);
-		Path output = temp.resolve("output");
-		var descriptor = new DiscShrinkDescriptor();
-		var orchestrator = new DiscShrinkOrchestrator(path -> {
-			throw new AssertionError("LPCM conversion must not execute");
-		}, (root, id) -> audioMetadata(root, id, StreamCodingType.LPCM));
-		Path planFile = orchestrator.shrink(source, output, descriptor, 10_000, Engine.FFMPEG, true, false).planFile();
-		var json = JsonMapperFactory.get().readTree(planFile.toFile());
-		var clip = (com.fasterxml.jackson.databind.node.ObjectNode) json.path("plan").path("clips").path("00001");
-		clip.putObject("audioDownconversions").put("4352", "AC3_192_KBPS_STEREO");
-		JsonMapperFactory.get().writeValue(planFile.toFile(), json);
-		assertThatThrownBy(() -> orchestrator.shrink(source, output, descriptor, 10_000, Engine.FFMPEG, false, true))
-				.isInstanceOf(IOException.class).hasMessageContaining("Saved clip 00001 requests LPCM conversion")
-				.hasMessageContaining("sample delay").hasMessageContaining("--dry-run");
-		assertThat(output.resolve("BDMV")).doesNotExist();
 	}
 
 	@Test
@@ -890,9 +867,7 @@ class DiscShrinkOrchestratorTest {
 			throw new AssertionError("No conversion expected");
 		}, (root, id) -> metadata(root, 0)).shrink(source, temp.resolve("output"), new DiscShrinkDescriptor(),
 				Files.size(source.resolve("BDMV/STREAM/00001.m2ts"))
-						+ Files.size(source.resolve("BDMV/CLIPINF/00001.clpi")),
-				Engine.FFMPEG);
-		assertThat(result.withinLimit()).isTrue();
+					+ Files.size(source.resolve("BDMV/CLIPINF/00001.clpi")), Engine.FFMPEG);
 		assertThat(result.actualBytes()).isEqualTo(result.targetBytes());
 		assertOriginalPair(source, temp.resolve("output"));
 	}

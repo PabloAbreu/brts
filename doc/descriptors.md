@@ -36,16 +36,13 @@ unlisted retained audio PIDs are copied unchanged:
 | `DTS` | Extract the DTS core from DTS-HD HRA/MA only. |
 
 These operation names are also used by `low audio-convert --mode` in generated conversion steps.
-LPCM may be retained or removed, subject to strict preservation validation. Blu-ray LPCM-to-AC-3
-conversion is disabled in shrink and the standalone M2TS-PID route: encoder/resampler sample delay
-is not validated or corrected, and matching PTS and duration do not prove sample alignment.
-Low-level configuration validation rejects LPCM AC-3 operations before producing a plan or batch;
-remove the PID from `audioDownconversions` to retain it, or omit it from a non-null `audioPids`
-selection to drop it. Batch construction routes an LPCM conversion through the original M2TS and
-exact PID rather than the extracted PES file, but that route does not prove sample alignment or
-enable conversion. Execution and preservation guards prevent old jobs and transformed descriptors
-from publishing a converted pair. Disc planning instead keeps a clip with a resolved LPCM conversion request
-unchanged and counts its full size as fixed. Without `--input-pid`, standalone input must be
+LPCM may be retained, removed, or converted to AC-3 by a shrink rule. Supported LPCM conversions
+use the exact PID in the original M2TS rather than treating extracted PES bytes as raw PCM. Output
+is encoded at 48 kHz. FFmpeg encoder priming (about 5.3 ms in tested native encoder builds) and
+small frame-boundary tail loss are intentionally accepted and are neither compensated nor reported;
+the conversion is lossy. Supported inspected sources are limited to 16/24-bit stereo, 5.1(side),
+or 7.1. Ambiguous layouts, unsupported bit depths, malformed PES data and inconsistent timestamps
+fail rather than being guessed. Without `--input-pid`, standalone input must be
 probeable audio, not headerless PCM; a PCM WAV can use this generic route, but it does not prove
 or preserve the original M2TS timeline. See the [CLI LPCM details](cli-reference.md#lpcm-extraction-and-audio-conversion).
 The TrueHD core retains its actual bitrate and channel layout, which need not be 640 kbps or 5.1;
@@ -124,8 +121,8 @@ output format, sample count, first PTS and elementary bytes. The inspector does 
 or check padding-channel contents, 20-bit padding bits or unused header bits. Its three-byte
 storage assumption for 20-bit samples does not prove 20-bit conformance or decodability.
 Unsupported framing or timing is rejected. Unchanged audio/PGS retain strict byte/timing validation. For explicitly converted audio,
-the writer validates source first PTS and duration within one codec frame, but LPCM conversion is
-explicitly rejected because sample-delay alignment is unproven. Video checks remain strict.
+the writer validates output framing and source-relative PTS spans within one AC-3 frame; the known
+small LPCM encoder priming/tail effects are accepted. Video checks remain strict.
 Ordinary descriptors without preservation fields retain the existing writer behavior.
 
 `sourceM2tsSha256`, `sourceClpiSha256` and timing `sourceSha256` are optional content
@@ -248,9 +245,9 @@ E-AC-3 is requested as lossy AC-3 192 kbps stereo. Other
 Spanish and French audio and unknown-language audio match no rule and are not converted. Subtitle
 filtering is not specified, so all subtitles are retained. The rules can be reused even when a disc
 contains none of the specified languages or source types. LPCM tracks may be retained or removed by
-language selection; their presence alone does not force an unchanged whole-clip copy. Only a rule
-that resolves to a conversion for a retained LPCM track keeps the whole clip unchanged, including
-all its streams. Inapplicable rules fall through, and removed tracks cannot trigger this fallback.
+language selection; their presence alone does not force an unchanged whole-clip copy. A rule that
+resolves to a supported LPCM conversion encodes that retained track to its requested AC-3 profile.
+Inapplicable rules fall through, and removed tracks cannot trigger a conversion.
 
 Global `audioLanguages` and `subtitleLanguages` are arrays of three-letter ISO 639-2 codes. Omitted
 or null lists retain all tracks in that category; an empty list selects no known language codes.
@@ -266,8 +263,7 @@ conversion. Each object has these properties:
 - `audioType` is optional: `DTS-HD`, `DTS`, `TrueHD`, `E-AC-3`, `AC-3`, or `LPCM`. `DTS-HD` covers both
   HRA and MA; `DTS` means core DTS, not DTS Express. Omitted, null, `*`, or `all` matches any
   audio type, including other supported types. Matching is case-insensitive. `LPCM` can resolve to an
-  AC-3 encode request when the normal compatibility checks pass, but the whole clip is kept unchanged
-  while sample-delay alignment is unproven.
+  AC-3 encode request when the supported layout, bitrate, and stream validation checks pass.
 - `languages` is optional: one three-letter language string or a nonempty array of such strings.
   Omitted, null, `*`, or `all` matches any language. Matching is case-insensitive; a wildcard
   cannot be mixed with language codes in an array. A missing or blank track language is normalized
