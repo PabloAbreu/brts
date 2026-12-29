@@ -196,11 +196,6 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 		require(video != null, "One AVC/HEVC video is required");
 		validateSourceVideo(sourceInfo, video);
 		Path originalExtraction = cache == null ? stage.resolve("source-check") : cache.directory();
-		String lpcmSourceHash = lpcmPids.isEmpty() ? null
-				: cache != null ? cache.manifest().sourceSha256()
-						: manifest.sourceSha256() != null ? manifest.sourceSha256() : SourceFingerprint.sha256(source);
-		if (!lpcmPids.isEmpty())
-			SourceFingerprint.verify(source, lpcmSourceHash);
 		M2tsTimingManifest actualSource = cache == null ? extract(source, sourceInfo, originalExtraction, retained)
 				: cache.timing();
 		Map<Integer, StreamTiming> actualTimings = index(actualSource);
@@ -213,8 +208,9 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 			if (cache != null) {
 				lpcmExtraction = stage.resolve("source-lpcm-check");
 				actualTimings = index(extract(source, sourceInfo, lpcmExtraction, lpcmPids));
+				// The independent extraction must still correspond to the pinned source.
+				SourceFingerprint.verify(source, cache.manifest().sourceSha256());
 			}
-			SourceFingerprint.verify(source, lpcmSourceHash);
 			for (int pid : lpcmPids) {
 				StreamTiming original = actualTimings.get(pid);
 				require(original != null && original.codingType() == StreamCodingType.LPCM,
@@ -434,7 +430,6 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 		force(normalized);
 		force(normalizedClpi);
 		SourceFingerprint.verify(source, descriptor.getSourceM2tsSha256());
-		SourceFingerprint.verify(source, lpcmSourceHash);
 		SourceFingerprint.verify(sourceClpi, descriptor.getSourceClpiSha256());
 		for (var entry : descriptor.getStreams()) {
 			StreamTiming original = timings.get(entry.getPid());
@@ -681,9 +676,6 @@ public final class PreservingM2tsClipWriter implements M2tsClipWriter {
 				&& AudioUtils.M2TS_PID_CONVERSION_ROUTE.equals(metadata.path("inputRoute").asText())
 				&& metadata.path("inputPid").isIntegralNumber() && metadata.path("inputPid").asInt() == entry.getPid()
 				&& source.toRealPath().toString().equals(metadata.path("sourcePath").asText())
-				&& SourceFingerprint.sha256(source).equals(metadata.path("sourceSha256").asText())
-				&& SourceFingerprint.sha256(absoluteFile(entry.getFile()))
-						.equals(metadata.path("outputSha256").asText())
 				&& audio.path("streamTypeByte").asInt() == StreamCodingType.LPCM.getCodingTypeByte()
 				&& audio.path("channels").asInt() == inspection.format().channels()
 				&& audio.path("sampleRateHz").asInt() == inspection.format().sampleRateHz()

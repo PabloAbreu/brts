@@ -44,7 +44,6 @@ import java.util.function.Function;
 import org.brts.common.m2ts.BlurayLpcmInspector;
 import org.brts.common.m2ts.M2tsExtractor;
 import org.brts.common.m2ts.M2tsParser;
-import org.brts.common.m2ts.SourceFingerprint;
 import org.brts.common.model.StreamCodingType;
 import org.bytedeco.ffmpeg.avcodec.AVPacket;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
@@ -523,28 +522,25 @@ public class AudioUtils {
 	public static void convertM2tsAudioToAc3(Path sourcePath, int pid, Path destinationPath, Ac3ConversionMode mode)
 			throws IOException {
 		validatePaths(sourcePath, destinationPath);
-		String fingerprint = SourceFingerprint.sha256(sourcePath);
 		M2tsAudioProbe probe = probeM2tsAudio(sourcePath, pid);
 		validateAc3Conversion(probe.info(), mode);
 		if (probe.info().streamTypeByte() == StreamCodingType.LPCM.getCodingTypeByte()) {
 			if (probe.codecId() != AV_CODEC_ID_PCM_BLURAY)
 				throw new IOException("PID " + pid + " is not FFmpeg Blu-ray LPCM");
-			inspectLpcmSource(sourcePath, pid, fingerprint, probe);
+			inspectLpcmSource(sourcePath, pid, probe);
 		}
 		Path staged = Files.createTempFile(destinationPath.toAbsolutePath().getParent(), ".audio-pid-", ".ac3");
 		try {
 			Files.delete(staged);
 			convertToAc3UsingProcessRunner(sourcePath, staged, mode, false, pid, ffmpeg(), ProcessUtils::run,
 					AudioUtils::probeAudioInfo);
-			SourceFingerprint.verify(sourcePath, fingerprint);
 			Files.move(staged, destinationPath);
 		} finally {
 			Files.deleteIfExists(staged);
 		}
 	}
 
-	private static void inspectLpcmSource(Path source, int pid, String fingerprint, M2tsAudioProbe probe)
-			throws IOException {
+	private static void inspectLpcmSource(Path source, int pid, M2tsAudioProbe probe) throws IOException {
 		var info = new M2tsParser().parse(source);
 		var matches = info.getStreams() == null ? List.<org.brts.common.m2ts.model.M2tsStreamInfo>of()
 				: info.getStreams().stream().filter(stream -> stream.getPid() == pid).toList();
@@ -553,7 +549,7 @@ public class AudioUtils {
 			throw new IOException("PMT does not identify exactly one LPCM PID " + pid + " in " + source);
 		Path directory = Files.createTempDirectory("brts-lpcm-inspect-");
 		try {
-			var manifest = new M2tsExtractor().extractTiming(source, info, directory, Set.of(pid), fingerprint);
+			var manifest = new M2tsExtractor().extractTiming(source, info, directory, Set.of(pid), null);
 			var timing = manifest.streams().getFirst();
 			var inspection = BlurayLpcmInspector.inspect(directory.resolve(timing.fileName()), timing);
 			validateLpcmFormat(pid, inspection.format(), probe.info(), probe.layout());

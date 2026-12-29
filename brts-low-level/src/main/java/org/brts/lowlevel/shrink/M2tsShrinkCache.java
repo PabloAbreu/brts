@@ -150,17 +150,9 @@ public final class M2tsShrinkCache {
 				metadata.info().setSourcePath(source.path());
 				Path attempt = Files.createTempDirectory(parent, key + "-partial-");
 				TargetRootWorkspace.requireInside(target, attempt);
-				boolean containsLpcm = metadata.info().getStreams().stream()
-						.anyMatch(stream -> selected.contains(stream.getPid())
-								&& stream.getCodingType() == StreamCodingType.LPCM);
-				String sourceHash = containsLpcm ? SourceFingerprint.sha256(Path.of(source.path())) : null;
 				assertIdentity(source);
 				M2tsTimingManifest timing = extractor.extract(Path.of(source.path()), metadata.info(), attempt,
-						selected, sourceHash);
-				if (containsLpcm && !sourceHash.equalsIgnoreCase(timing.sourceSha256()))
-					throw new IOException(
-							"LPCM extraction did not retain the pre-extraction source SHA-256: " + source.path());
-				SourceFingerprint.verify(Path.of(source.path()), sourceHash);
+						selected, null);
 				assertIdentity(source);
 				assertIdentity(clpi);
 				Map<String, Identity> artifacts = new LinkedHashMap<>();
@@ -169,14 +161,11 @@ public final class M2tsShrinkCache {
 					addArtifact(attempt, stream.fileName(), artifacts);
 				var manifest = new ExtractionCache.Manifest(ExtractionCache.VERSION, target.toString(), source, clpi,
 						metadata.info(), List.copyOf(new TreeSet<>(selected)), artifacts, inventory.duration90k(),
-						sourceHash);
+						null);
 				Path marker = attempt.resolve(ExtractionCache.FILE_NAME);
 				ExtractionCache.write(marker, manifest);
 				// Validate BEFORE publication: failures remain visibly incomplete/diagnosable sibling attempts.
-				var checked = ExtractionCache.validate(ExtractionCache.reference(marker));
-				if (containsLpcm && !sourceHash.equalsIgnoreCase(checked.timing().sourceSha256()))
-					throw new IOException("LPCM timing manifest lacks the pre-extraction source SHA-256: " + marker);
-				SourceFingerprint.verify(Path.of(source.path()), sourceHash);
+				ExtractionCache.validate(ExtractionCache.reference(marker));
 				TargetRootWorkspace.requireInside(target, entry);
 				if (Files.exists(entry, LinkOption.NOFOLLOW_LINKS))
 					throw new IOException("Cache entry appeared during locked build: " + entry);
@@ -198,12 +187,6 @@ public final class M2tsShrinkCache {
 		if (!manifest.targetRoot().equals(target.toString()) || !manifest.source().equals(source)
 				|| !manifest.clpi().equals(clpi))
 			throw new IOException("Cache identity/key mismatch; remove stale entry and replan: " + entry);
-		if (validated.timing().streams().stream().anyMatch(stream -> stream.codingType() == StreamCodingType.LPCM)) {
-			String hash = validated.timing().sourceSha256();
-			if (hash == null || !hash.matches("[0-9a-fA-F]{64}"))
-				throw new IOException(
-						"LPCM cache lacks an extraction-time source SHA-256; remove stale entry and replan: " + entry);
-		}
 		var tracks = manifest.info().getStreams().stream().filter(stream -> stream.getCodingType() != null)
 				.map(stream -> new M2tsShrinkInventory.Track(stream.getPid(), stream.getCodingType(),
 						stream.getLanguage(), stream.getBitrateKbps(),

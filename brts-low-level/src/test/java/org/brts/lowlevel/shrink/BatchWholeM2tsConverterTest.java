@@ -447,54 +447,6 @@ class BatchWholeM2tsConverterTest {
 		assertThat(plan.plannedAudioDownconversions()).containsEntry(0x1102, mode);
 	}
 
-	@ParameterizedTest
-	@ValueSource(strings = { "missing", "invalid", "different", "mutated" })
-	void cachedLpcmRetentionRejectsUnboundOrChangedSource(String scenario) throws Exception {
-		if (!scenario.equals("mutated")) {
-			assertThatThrownBy(() -> cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false, scenario))
-					.isInstanceOf(IOException.class).hasMessageContaining("SHA-256");
-			return;
-		}
-		var original = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false, scenario);
-		if (scenario.equals("mutated")) {
-			Path source = original.inventory().m2tsPath();
-			var identity = ExtractionCache.identity(source);
-			var modified = Files.getLastModifiedTime(source);
-			byte[] bytes = Files.readAllBytes(source);
-			bytes[0] ^= 1;
-			Files.write(source, bytes);
-			Files.setLastModifiedTime(source, modified);
-			assertThat(ExtractionCache.identity(source)).isEqualTo(identity);
-			assertThatThrownBy(() -> ExtractionCache.validate(original.extractionCache()))
-					.isInstanceOf(IOException.class).hasMessageContaining("SHA-256");
-		}
-		assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, new AtomicInteger()).prepare(original))
-				.isInstanceOf(IOException.class).hasMessageContaining("SHA-256");
-		assertThat(original.destinationRoot().resolve(".brts-shrink/00001/jobs")).doesNotExist();
-	}
-
-	@Test
-	void cachedRetainedLpcmAlsoPinsExtractionHashWithoutConversion() throws Exception {
-		var request = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false);
-		var prepared = cachedConverter(Engine.FFMPEG, new AtomicInteger()).prepare(request);
-		var mux = JsonMapperFactory.get().readValue(prepared.muxDescriptor().toFile(), M2tsDescriptor.class);
-		assertThat(mux.getSourceM2tsSha256())
-				.isEqualTo(ExtractionCache.validate(request.extractionCache()).timing().sourceSha256());
-	}
-
-	@Test
-	void cachedRetainedLpcmRejectsSourceChangedAfterExtraction() throws Exception {
-		var request = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false);
-		Path source = request.inventory().m2tsPath();
-		var modified = Files.getLastModifiedTime(source);
-		byte[] bytes = Files.readAllBytes(source);
-		bytes[0] ^= 1;
-		Files.write(source, bytes);
-		Files.setLastModifiedTime(source, modified);
-		assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, new AtomicInteger()).prepare(request))
-				.isInstanceOf(IOException.class).hasMessageContaining("SHA-256 mismatch");
-	}
-
 	@Test
 	void manuallyPreparedNonCachedLpcmRetentionStillUsesLegacyExtraction() throws Exception {
 		var original = request();

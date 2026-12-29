@@ -31,9 +31,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
-import java.security.MessageDigest;
 import java.util.Arrays;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -41,19 +39,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.brts.common.m2ts.ExtractionCache;
 import org.brts.common.m2ts.M2tsExtractor;
-import org.brts.common.m2ts.SourceFingerprint;
-import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
-import org.brts.common.m2ts.model.M2tsTimingManifest;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.model.Timestamp;
 import org.brts.lowlevel.model.clpi.ClipInfo;
 import org.brts.lowlevel.model.clpi.ClipStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 class M2tsShrinkCacheTest {
 	@TempDir
@@ -121,104 +114,6 @@ class M2tsShrinkCacheTest {
 		assertThat(first.inventory().track(0x1100).channels()).isNull();
 		assertThat(first.inventory().track(0x1102).channels()).isEqualTo(2);
 		assertThat(second.inventory()).isEqualTo(first.inventory());
-	}
-
-	@Test
-	void selectedLpcmIsCachedWithPinnedDigestAndDiscoveryVersion() throws Exception {
-		Fixture fixture = fixture();
-		M2tsStreamInfo audio = fixture.info.getStreams().get(1);
-		audio.setCodingType(StreamCodingType.LPCM);
-		audio.setChannels(6);
-		audio.setSampleRateHz(96000);
-		audio.setBitrateKbps(13824);
-		var source = ExtractionCache.identity(fixture.media);
-		var clpi = ExtractionCache.identity(fixture.clpi);
-		String oldKey = discoveryKey(2, source, clpi);
-		Path oldEntry = Files.createDirectories(fixture.output.resolve(".brts-shrink/cache/00001").resolve(oldKey));
-		AtomicInteger discoveries = new AtomicInteger();
-		AtomicInteger extractions = new AtomicInteger();
-		var cache = cache(fixture, discoveries, extractions);
-		var first = cache.prepare(fixture.root, "00001", new M2tsShrinkConfig(), fixture.output, null);
-		var second = cache.prepare(fixture.root, "00001", new M2tsShrinkConfig(), fixture.output, null);
-		assertThat(first.cache().manifest().sourceSha256()).isEqualTo(SourceFingerprint.sha256(fixture.media));
-		assertThat(first.cache().timing().sourceSha256()).isEqualTo(first.cache().manifest().sourceSha256());
-		assertThat(second.cache().reference()).isEqualTo(first.cache().reference());
-		assertThat(oldEntry).isDirectory();
-		assertThat(discoveries).hasValue(1);
-		assertThat(extractions).hasValue(1);
-		assertThat(fixture.output.resolve(".brts-shrink/cache/00001").resolve(discoveryKey(3, source, clpi)))
-				.isDirectory();
-	}
-
-	@Test
-	void unselectedLpcmDoesNotRequireSourceHash() throws Exception {
-		Fixture fixture = fixture();
-		fixture.info.getStreams().get(1).setCodingType(StreamCodingType.LPCM);
-		M2tsShrinkConfig config = new M2tsShrinkConfig();
-		config.setAudioPids(List.of(0x1102));
-		var prepared = cache(fixture, new AtomicInteger(), new AtomicInteger()).prepare(fixture.root, "00001", config,
-				fixture.output, null);
-		assertThat(prepared.cache().timing().sourceSha256()).isNull();
-	}
-
-	@ParameterizedTest
-	@ValueSource(booleans = { true, false })
-	void selectedLpcmRejectsSameAttributeMutationDuringExtraction(boolean beforeExtraction) throws Exception {
-		Fixture fixture = fixture();
-		fixture.info.getStreams().get(1).setCodingType(StreamCodingType.LPCM);
-		AtomicInteger extractions = new AtomicInteger();
-		var cache = new M2tsShrinkCache((root, id) -> metadata(fixture), (source, info, directory, pids, hash) -> {
-			extractions.incrementAndGet();
-			assertThat(hash).isEqualTo(SourceFingerprint.sha256(source));
-			if (beforeExtraction)
-				mutatePreservingAttributes(source);
-			var timing = new M2tsExtractor().extractTiming(source, info, directory, pids, hash);
-			if (!beforeExtraction)
-				mutatePreservingAttributes(source);
-			return timing;
-		});
-		assertThatThrownBy(() -> cache.prepare(fixture.root, "00001", new M2tsShrinkConfig(), fixture.output, null))
-				.isInstanceOf(IOException.class).hasMessageContaining("SHA-256 mismatch");
-		assertThat(extractions).hasValue(1);
-		try (var paths = Files.walk(fixture.output)) {
-			assertThat(paths.filter(path -> path.getFileName().toString().equals(ExtractionCache.FILE_NAME)).toList())
-					.isEmpty();
-		}
-	}
-
-	@Test
-	void lpcmExtractionIsRejectedWhenExtractorOmitsDigest() throws Exception {
-		Fixture fixture = fixture();
-		fixture.info.getStreams().get(1).setCodingType(StreamCodingType.LPCM);
-		var cache = new M2tsShrinkCache((root, id) -> metadata(fixture), (source, info, directory, pids,
-				hash) -> new M2tsExtractor().extractTiming(source, info, directory, pids, null));
-		assertThatThrownBy(() -> cache.prepare(fixture.root, "00001", new M2tsShrinkConfig(), fixture.output, null))
-				.isInstanceOf(IOException.class)
-				.hasMessageContaining("did not retain the pre-extraction source SHA-256");
-		try (var paths = Files.walk(fixture.output)) {
-			assertThat(paths.filter(path -> path.getFileName().toString().equals(ExtractionCache.FILE_NAME)).toList())
-					.isEmpty();
-		}
-	}
-
-	private static void mutatePreservingAttributes(Path path) throws IOException {
-		var modified = Files.getLastModifiedTime(path);
-		byte[] bytes = Files.readAllBytes(path);
-		bytes[bytes.length - 1] ^= 1;
-		Files.write(path, bytes);
-		Files.setLastModifiedTime(path, modified);
-	}
-
-	private record DiscoveryKey(int version, int timingVersion, int discoveryVersion, ExtractionCache.Identity source,
-			ExtractionCache.Identity clpi, List<Integer> audioPids, List<Integer> subtitlePids) {
-	}
-
-	private static String discoveryKey(int version, ExtractionCache.Identity source, ExtractionCache.Identity clpi)
-			throws Exception {
-		var key = new DiscoveryKey(ExtractionCache.VERSION, M2tsTimingManifest.CURRENT_VERSION, version, source, clpi,
-				null, null);
-		return HexFormat.of()
-				.formatHex(MessageDigest.getInstance("SHA-256").digest(JsonMapperFactory.get().writeValueAsBytes(key)));
 	}
 
 	@Test

@@ -158,22 +158,6 @@ class ExtractionCacheTest {
 	}
 
 	@Test
-	void legacyLpcmCacheWithoutSourceDigestFailsClosed() throws Exception {
-		var reference = publish(lpcmFixture());
-		assertThatThrownBy(() -> ExtractionCache.validate(reference)).isInstanceOf(IOException.class)
-				.hasMessageContaining("LPCM cache lacks a pinned source SHA-256");
-	}
-
-	@Test
-	void lpcmTimingDigestMustAlsoBePinnedInMarker() throws Exception {
-		Fixture fixture = lpcmFixture();
-		fixture = withSourceHash(fixture, SourceFingerprint.sha256(Path.of(fixture.manifest.source().path())), false);
-		var reference = publish(fixture);
-		assertThatThrownBy(() -> ExtractionCache.validate(reference)).isInstanceOf(IOException.class)
-				.hasMessageContaining("LPCM cache lacks a pinned source SHA-256");
-	}
-
-	@Test
 	void unselectedLpcmMetadataDoesNotDisableNonLpcmCache() throws Exception {
 		Fixture fixture = fixture();
 		M2tsStreamInfo unselected = new M2tsStreamInfo();

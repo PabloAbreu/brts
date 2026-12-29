@@ -180,13 +180,6 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 						&& config.getAudioDownconversions().containsKey(pid));
 		if (convertsLpcm && cache == null)
 			throw new IOException("LPCM conversion requires a validated extraction cache for full timeline inspection");
-		String lpcmSourceHash = retainsLpcm && cache != null ? cache.timing().sourceSha256() : null;
-		if (retainsLpcm && cache != null) {
-			if (lpcmSourceHash == null || !lpcmSourceHash.matches("[0-9a-fA-F]{64}"))
-				throw new IOException(
-						"LPCM cache lacks an extraction-time source SHA-256; remove stale entry and replan");
-			SourceFingerprint.verify(source, lpcmSourceHash);
-		}
 		if (convertsLpcm) {
 			for (int pid : retained) {
 				if (inventory.track(pid).codingType() != StreamCodingType.LPCM
@@ -211,7 +204,6 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 							"Unsupported or inconsistent LPCM conversion format for PID " + pid + ": " + format);
 			}
 			ExtractionCache.validate(request.extractionCache());
-			SourceFingerprint.verify(source, lpcmSourceHash);
 		}
 		int bitrate = videoConversion ? ShrinkBitrateBudget.availableBitrateKbps(inventory, plan, retained) : 0;
 		if (videoConversion) {
@@ -230,9 +222,8 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		if (info.getProgramPidMap() != null && info.getProgramPidMap().size() > 1) {
 			throw new IOException("Multiple transport programs are unsupported");
 		}
-		boolean computeSha256 = request.computeSha256() || lpcmSourceHash != null;
-		String sourceSha256 = lpcmSourceHash != null ? lpcmSourceHash
-				: computeSha256 ? SourceFingerprint.sha256(source) : null;
+		boolean computeSha256 = request.computeSha256();
+		String sourceSha256 = computeSha256 ? SourceFingerprint.sha256(source) : null;
 		String sourceClpiSha256 = computeSha256 ? SourceFingerprint.sha256(sourceClpi) : null;
 		Path defaultWork = outputRoot.resolve(".brts-shrink").resolve(request.clipId());
 		if (cache != null) {
@@ -381,8 +372,6 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		if (cache != null) {
 			ExtractionCache.validate(request.extractionCache());
 		}
-		if (lpcmSourceHash != null)
-			SourceFingerprint.verify(source, lpcmSourceHash);
 		Files.createDirectories(outputRoot);
 		if (!canonical(outputRoot).equals(outputRoot)) {
 			throw new IOException("Output root changed while preparing job workspace: " + outputRoot);

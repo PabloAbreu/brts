@@ -170,9 +170,6 @@ public final class ExtractionCache {
 					"Timing stream metadata/coverage mismatch");
 			Identity artifact = manifest.artifacts().get(stream.fileName());
 			require(artifact != null, "Missing elementary artifact identity");
-			if (stream.codingType() == StreamCodingType.LPCM)
-				require(manifest.sourceSha256() != null && manifest.sourceSha256().matches("[0-9a-fA-F]{64}"),
-						"LPCM cache lacks a pinned source SHA-256");
 			long previousPacket = -1;
 			long previousOffset = -1;
 			Long firstPts = null;

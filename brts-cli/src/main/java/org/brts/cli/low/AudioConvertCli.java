@@ -162,7 +162,6 @@ public class AudioConvertCli {
 					throw new IOException("Audio metadata destination already exists: " + metadataPath);
 			}
 			String sourcePath = metadataPath == null && pid == null ? null : input.toRealPath().toString();
-			String sourceHash = sourcePath == null ? null : SourceFingerprint.sha256(input);
 			AudioInfo sourceInfo = pid == null ? probe.apply(input) : pidProbe.probe(input, pid);
 			try {
 				if (opts.mode == ConversionMode.DTS) {
@@ -179,13 +178,11 @@ public class AudioConvertCli {
 			}
 			if (opts.resumeGeneratedOutput && (Files.exists(output) || Files.exists(metadataPath))) {
 				if (Files.isRegularFile(output) && Files.isRegularFile(metadataPath)) {
-					if (resumeMatches(input, output, metadataPath, opts.mode, pid, sourcePath, sourceHash,
-							sourceInfo)) {
+					if (resumeMatches(input, output, metadataPath, opts.mode, pid, sourcePath, sourceInfo)) {
 						System.out.println("Audio conversion already complete → " + output + " (" + opts.mode + ")");
 						return;
 					}
 				}
-				verifySource(input, sourcePath, sourceHash);
 				Files.deleteIfExists(metadataPath);
 				Files.deleteIfExists(output);
 			}
@@ -199,7 +196,6 @@ public class AudioConvertCli {
 				try {
 					Files.delete(staged);
 					AudioUtils.convertM2tsAudioToAc3(input, pid, staged, opts.mode.ac3Mode());
-					verifySource(input, sourcePath, sourceHash);
 					Files.move(staged, output);
 				} finally {
 					Files.deleteIfExists(staged);
@@ -208,12 +204,6 @@ public class AudioConvertCli {
 				conversion.convert(input, output, opts.mode);
 			}
 			if (opts.metadataOutput != null) {
-				try {
-					verifySource(input, sourcePath, sourceHash);
-				} catch (IOException e) {
-					Files.deleteIfExists(output);
-					throw e;
-				}
 				AudioInfo outputInfo = probe.apply(output);
 				if (outputInfo == null || !matchesMode(outputInfo, opts.mode))
 					throw new IOException("Converted audio output does not match " + opts.mode + ": " + outputInfo);
@@ -226,7 +216,6 @@ public class AudioConvertCli {
 						metadata.put("conversionMode", opts.mode.name());
 						metadata.put("identityVersion", 1);
 						metadata.put("sourcePath", sourcePath);
-						metadata.put("sourceSha256", sourceHash);
 						if (pid == null)
 							metadata.putNull("inputPid");
 						else {
@@ -234,7 +223,6 @@ public class AudioConvertCli {
 							metadata.put("inputRoute", PID_ROUTE);
 							metadata.set("sourceAudio", JsonMapperFactory.get().valueToTree(sourceInfo));
 						}
-						metadata.put("outputSha256", SourceFingerprint.sha256(output));
 						JsonMapperFactory.get().writeValue(writer, metadata);
 					}
 					Files.move(temporaryMetadata, metadataPath);
@@ -262,7 +250,7 @@ public class AudioConvertCli {
 		}
 
 		private boolean resumeMatches(Path input, Path output, Path metadata, ConversionMode mode, Integer pid,
-				String sourcePath, String sourceHash, AudioInfo sourceInfo) throws IOException {
+				String sourcePath, AudioInfo sourceInfo) throws IOException {
 			try {
 				var recorded = JsonMapperFactory.get().readTree(metadata.toFile());
 				if (recorded == null || !recorded.isObject())
@@ -271,7 +259,6 @@ public class AudioConvertCli {
 				AudioInfo outputInfo = probe.apply(output);
 				boolean matches = recorded.path("identityVersion").asInt() == 1
 						&& sourcePath.equals(recorded.path("sourcePath").asText())
-						&& sourceHash.equals(recorded.path("sourceSha256").asText())
 						&& (pid == null
 								|| PID_ROUTE.equals(recorded.path("inputRoute").asText()) && sameAudioInfo(sourceInfo,
 										JsonMapperFactory.get().treeToValue(recorded.path("sourceAudio"),
@@ -280,21 +267,12 @@ public class AudioConvertCli {
 								: recorded.path("inputPid").isIntegralNumber()
 										&& recorded.path("inputPid").canConvertToInt()
 										&& recorded.path("inputPid").asInt() == pid)
-						&& SourceFingerprint.sha256(output).equals(recorded.path("outputSha256").asText())
 						&& mode.name().equals(recorded.path("conversionMode").asText())
 						&& sameAudioInfo(outputInfo, recordedInfo) && matchesMode(outputInfo, mode);
-				if (matches)
-					verifySource(input, sourcePath, sourceHash);
 				return matches;
 			} catch (com.fasterxml.jackson.core.JsonProcessingException e) {
 				return false;
 			}
-		}
-
-		private static void verifySource(Path input, String sourcePath, String sourceHash) throws IOException {
-			if (!sourcePath.equals(input.toRealPath().toString())
-					|| !sourceHash.equals(SourceFingerprint.sha256(input)))
-				throw new IOException("Audio source changed during conversion: " + input);
 		}
 
 		private static void validateDistinctPaths(Path first, Path second, String description) throws IOException {

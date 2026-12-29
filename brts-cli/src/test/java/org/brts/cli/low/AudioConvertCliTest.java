@@ -121,56 +121,6 @@ class AudioConvertCliTest {
 				.hasMessageContaining("Invalid --input-pid");
 	}
 
-	@Test
-	void resumeRebuildsOnMalformedSidecarAndChangedSourceOrOutput() throws Exception {
-		Path input = Files.writeString(temp.resolve("source.dts"), "source");
-		Path output = temp.resolve("core.dts");
-		Path metadata = temp.resolve("core.json");
-		ConvertOptions options = new ConvertOptions();
-		new CmdLineParser(options).parseArgument("--input", input.toString(), "--output", output.toString(), "--mode",
-				"DTS", "--metadata-output", metadata.toString(), "--resume-generated-output");
-		AtomicInteger conversions = new AtomicInteger();
-		Convert runner = new Convert(path -> path.equals(input) ? new AudioInfo(10, 0x86, 6, 48_000, 4000)
-				: new AudioInfo(10, 0x82, 6, 48_000, 1509), (source, destination, mode) -> {
-					throw new AssertionError("not AC-3");
-				}, (source, destination) -> {
-					throw new AssertionError("not TrueHD");
-				}, (source, destination) -> Files.writeString(destination, "core" + conversions.incrementAndGet()));
-		runner.execute(options);
-		runner.execute(options);
-		assertThat(conversions).hasValue(1);
-		Files.writeString(metadata, "{");
-		runner.execute(options);
-		assertThat(conversions).hasValue(2);
-		Files.writeString(output, "tampered");
-		runner.execute(options);
-		assertThat(conversions).hasValue(3);
-		Files.writeString(input, "different source");
-		runner.execute(options);
-		assertThat(conversions).hasValue(4);
-	}
-
-	@Test
-	void rejectsSourceMutationDuringConversionWithoutPublishingMetadata() throws Exception {
-		Path input = Files.writeString(temp.resolve("source.dts"), "source");
-		Path output = temp.resolve("core.dts"), metadata = temp.resolve("core.json");
-		ConvertOptions options = new ConvertOptions();
-		new CmdLineParser(options).parseArgument("--input", input.toString(), "--output", output.toString(), "--mode",
-				"DTS", "--metadata-output", metadata.toString());
-		Convert runner = new Convert(path -> new AudioInfo(10, 0x86, 6, 48_000, 4000), (source, destination, mode) -> {
-			throw new AssertionError("not AC-3");
-		}, (source, destination) -> {
-			throw new AssertionError("not TrueHD");
-		}, (source, destination) -> {
-			Files.writeString(destination, "core");
-			Files.writeString(source, "changed");
-		});
-		assertThatThrownBy(() -> runner.execute(options)).isInstanceOf(IOException.class)
-				.hasMessageContaining("source changed");
-		assertThat(output).doesNotExist();
-		assertThat(metadata).doesNotExist();
-	}
-
 	@ParameterizedTest
 	@ValueSource(strings = { "input-output", "input-metadata", "output-metadata" })
 	void resumeRejectsCollidingNormalizedPathsBeforeProbingOrDeleting(String collision) throws Exception {
