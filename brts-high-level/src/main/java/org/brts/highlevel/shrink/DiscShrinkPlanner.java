@@ -110,17 +110,20 @@ public final class DiscShrinkPlanner {
 					}
 				}
 			}
-			if (canShrink) {
+			// Interlaced clips may still be filtered, but no savings are assumed in the disc budget.
+			if (canShrink && !clip.interlaced()) {
 				reducible.add(clip);
 			} else {
 				committedFixedBytes = Math.addExact(committedFixedBytes, clip.sourceBytes());
 			}
-			result.put(clip.id(),
-					new ClipPlan(clip.id(), clip.sourceBytes(), clip.sourceBytes(), selection.audioPids(),
-							selection.subtitlePids(), refs, canShrink,
-							clip.hasEmbeddedIgs() ? "embedded IGS; copied without reduction"
-									: clip.reducible() ? null : "unsupported clip topology; copied without reduction",
-							conversions));
+			result.put(clip.id(), new ClipPlan(clip.id(), clip.sourceBytes(), clip.sourceBytes(), selection.audioPids(),
+					selection.subtitlePids(), refs, canShrink,
+					clip.hasEmbeddedIgs() ? "embedded IGS; copied without reduction"
+							: !clip.reducible() ? "unsupported clip topology; copied without reduction"
+									: clip.interlaced()
+											? "interlaced video; full source size reserved; no estimated savings"
+											: null,
+					conversions));
 		}
 
 		long availableForReducible = Math.max(0, targetBytes - committedFixedBytes);
@@ -317,9 +320,14 @@ public final class DiscShrinkPlanner {
 	}
 
 	/** Inventory entry; playlist references contain main PlayItem clips only, not type-3 SubPath assets. */
-	public record Clip(String id, long sourceBytes, List<Stream> streams, boolean hasEmbeddedIgs, boolean reducible) {
+	public record Clip(String id, long sourceBytes, List<Stream> streams, boolean hasEmbeddedIgs, boolean reducible,
+			boolean interlaced) {
 		public Clip {
 			streams = streams == null ? List.of() : List.copyOf(streams);
+		}
+
+		public Clip(String id, long sourceBytes, List<Stream> streams, boolean hasEmbeddedIgs, boolean reducible) {
+			this(id, sourceBytes, streams, hasEmbeddedIgs, reducible, false);
 		}
 	}
 

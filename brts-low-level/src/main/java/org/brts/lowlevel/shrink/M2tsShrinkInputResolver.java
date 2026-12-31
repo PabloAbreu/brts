@@ -141,6 +141,8 @@ public final class M2tsShrinkInputResolver {
 			}
 			if (stream.getLanguage() == null)
 				stream.setLanguage(clipStream.getLanguage());
+			if (stream.getCodingType().isVideo() && clipStream.getVideoFormat() != null)
+				stream.setVideoFormat(clipStream.getVideoFormat());
 			if (stream.getCodingType() == StreamCodingType.LPCM) {
 				LpcmFormat format = lpcm.get(stream.getPid()).format;
 				if (format == null)

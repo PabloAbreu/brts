@@ -176,12 +176,10 @@ public final class DiscShrinkOrchestrator {
 				if (unsafe.isEmpty()) {
 					break;
 				}
-				planningClips = planningClips
-						.stream().map(
-								clip -> unsafe.contains(clip.id())
-										? new DiscShrinkPlanner.Clip(clip.id(), clip.sourceBytes(), clip.streams(),
-												clip.hasEmbeddedIgs(), false)
-										: clip)
+				planningClips = planningClips.stream()
+						.map(clip -> unsafe.contains(clip.id()) ? new DiscShrinkPlanner.Clip(clip.id(),
+								clip.sourceBytes(), clip.streams(), clip.hasEmbeddedIgs(), false, clip.interlaced())
+								: clip)
 						.toList();
 			}
 		}
@@ -197,17 +195,20 @@ public final class DiscShrinkOrchestrator {
 						"Reducible file {}.m2ts: source={} bytes, target={} bytes, retained audio PIDs={}, subtitle PIDs={}",
 						clipPlan.clipId(), clipPlan.sourceBytes(), clipPlan.targetBytes(), clipPlan.retainedAudioPids(),
 						clipPlan.retainedSubtitlePids());
+				if (clipPlan.note() != null) {
+					log.info("Clip {}.m2ts estimation: {}", clipPlan.clipId(), clipPlan.note());
+				}
 			} else {
 				log.info("Keeping {}.m2ts unchanged ({} bytes): {}", clipPlan.clipId(), clipPlan.sourceBytes(),
 						clipPlan.note());
 			}
 		}
 		if (!resume) {
-			plan.clips().values().stream().filter(p -> !p.reducible())
+			plan.clips().values().stream().filter(p -> p.note() != null)
 					.sorted(Comparator.comparing(DiscShrinkPlanner.ClipPlan::clipId)).forEach(p -> diagnostics
 							.add("Clip " + p.clipId() + ".m2ts (" + p.sourceBytes() + " bytes): " + p.note()));
 		}
-		validateFeasibility(plan, diagnostics);
+		validateFeasibility(plan, inventory.clips(), diagnostics);
 		if (dryRun) {
 			PlanSnapshot snapshot = createSnapshot(source, destination, descriptor, targetBytes, engine, plan,
 					inventory, diagnostics);
@@ -346,9 +347,10 @@ public final class DiscShrinkOrchestrator {
 		return result;
 	}
 
-	private static void validateFeasibility(DiscShrinkPlanner.Plan plan, List<String> diagnostics) throws IOException {
-		long nonemptyReducibleClips = plan.clips().values().stream().filter(p -> p.reducible() && p.sourceBytes() > 0)
-				.count();
+	private static void validateFeasibility(DiscShrinkPlanner.Plan plan, List<DiscShrinkPlanner.Clip> clips,
+			List<String> diagnostics) throws IOException {
+		long nonemptyReducibleClips = clips.stream()
+				.filter(c -> !c.interlaced() && c.sourceBytes() > 0 && plan.clips().get(c.id()).reducible()).count();
 		if (plan.fixedBytes() < plan.targetBytes()
 				|| (plan.fixedBytes() == plan.targetBytes() && nonemptyReducibleClips == 0)) {
 			return;
@@ -521,7 +523,7 @@ public final class DiscShrinkOrchestrator {
 					throw new IOException("Saved clip " + clip.clipId()
 							+ " is marked reducible but the inventory says it is unsupported or has embedded IGS");
 				}
-				if (clip.reducible()) {
+				if (clip.reducible() && !surveyed.interlaced()) {
 					allocated = Math.addExact(allocated, clip.targetBytes());
 				} else {
 					expectedFixed = Math.addExact(expectedFixed, clip.sourceBytes());
@@ -529,7 +531,7 @@ public final class DiscShrinkOrchestrator {
 			}
 			if (expectedFixed != saved.plan().fixedBytes()) {
 				throw new IOException("Saved disc-shrink fixed bytes mismatch: plan=" + saved.plan().fixedBytes()
-						+ ", inventory plus unchanged clips=" + expectedFixed + " bytes");
+						+ ", inventory plus unchanged/interlaced clips=" + expectedFixed + " bytes");
 			}
 			long total = Math.addExact(saved.plan().fixedBytes(), allocated);
 			if (total > targetBytes) {
@@ -542,7 +544,7 @@ public final class DiscShrinkOrchestrator {
 		}
 		DiscShrinkPlanner.Plan normalized = new DiscShrinkPlanner.Plan(saved.plan().targetBytes(),
 				saved.plan().fixedBytes(), allocated, saved.plan().clips());
-		validateFeasibility(normalized, new ArrayList<>(saved.diagnostics()));
+		validateFeasibility(normalized, saved.inventory().clips(), new ArrayList<>(saved.diagnostics()));
 		return normalized;
 	}
 
@@ -764,7 +766,17 @@ public final class DiscShrinkOrchestrator {
 				log.debug("Clip {}: playlist references this clip as a menu SubPath", clipId);
 			}
 			List<DiscShrinkPlanner.Stream> streams = tracks.stream().map(DiscShrinkPlanner.Stream::new).toList();
-			clips.add(new DiscShrinkPlanner.Clip(clipId, clip.getValue(), streams, hasIgs, supported));
+			boolean interlaced = clipMetadata.info().getStreams() != null
+					&& clipMetadata.info().getStreams().stream().anyMatch(stream -> {
+						if (stream.getPid() != 0x1011 || stream.getCodingType() == null
+								|| !stream.getCodingType().isVideo()) {
+							return false;
+						}
+						Integer format = stream.getVideoFormat();
+						// Blu-ray video-format codes: 480i, 576i and 1080i.
+						return format != null && (format == 1 || format == 2 || format == 4);
+					});
+			clips.add(new DiscShrinkPlanner.Clip(clipId, clip.getValue(), streams, hasIgs, supported, interlaced));
 		}
 		long fixed = 0;
 		try (var paths = Files.walk(root)) {
