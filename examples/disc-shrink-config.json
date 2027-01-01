@@ -1,0 +1,8 @@
+{
+	"audioLanguages" : ["eng","fra","spa"],
+	"audioDowngradeRules" : [
+		{ "audioType" : "DTS-HD", "languages" : "eng", "target" : "CORE" },
+		{ "audioType" : "TrueHD", "languages" : "eng", "target" : "CORE" },
+		{ "audioType" : "E-AC-3", "languages" : "spa", "target" : "AC3_STEREO" }
+	]
+}

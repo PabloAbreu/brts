@@ -44,6 +44,7 @@ import org.brts.common.m2ts.ExtractionCache;
 import org.brts.common.m2ts.M2tsExtractor;
 import org.brts.common.m2ts.M2tsParser;
 import org.brts.common.m2ts.M2tsTiming;
+import org.brts.common.m2ts.SourceFingerprint;
 import org.brts.common.m2ts.TargetRootWorkspace;
 import org.brts.common.m2ts.model.M2tsDescriptor;
 import org.brts.common.m2ts.model.M2tsInfo;
@@ -156,6 +157,97 @@ class PreservingM2tsClipWriterCacheTest {
 	}
 
 	@Test
+	void lpcmCacheRejectsSameAttributeSourceMutationBeforeWriterAndPublication() throws Exception {
+		var fixture = fixture(true);
+		validate(fixture, fixture.stage());
+		var identity = ExtractionCache.identity(fixture.source());
+		var modified = Files.getLastModifiedTime(fixture.source());
+		byte[] bytes = Files.readAllBytes(fixture.source());
+		bytes[0] ^= 1;
+		Files.write(fixture.source(), bytes);
+		Files.setLastModifiedTime(fixture.source(), modified);
+		assertThat(ExtractionCache.identity(fixture.source())).isEqualTo(identity);
+		assertThatThrownBy(() -> validate(fixture, fixture.stage())).isInstanceOf(IOException.class)
+				.hasMessageContaining("SHA-256 mismatch");
+		try (var backend = mockStatic(TsMuxerUtils.class)) {
+			assertWriteRejected(fixture, "SHA-256 mismatch");
+			backend.verifyNoInteractions();
+		}
+		assertThat(fixture.root()).doesNotExist();
+	}
+
+	@Test
+	void writerUsesReextractedLpcmDespiteSameAttributeCachedMutation() throws Exception {
+		var fixture = fixture(true);
+		Path cached = Path.of(fixture.descriptor().getStreams().get(1).getFile());
+		var identity = ExtractionCache.identity(cached);
+		var modified = Files.getLastModifiedTime(cached);
+		byte[] altered = Files.readAllBytes(cached);
+		altered[20] ^= 1;
+		Files.write(cached, altered);
+		Files.setLastModifiedTime(cached, modified);
+		assertThat(ExtractionCache.identity(cached)).isEqualTo(identity);
+		assertThat(validate(fixture, fixture.stage())).isNotNull();
+		byte[] original = lpcmPacket();
+		var originalTiming = new StreamTiming(0x1100, "source.lpcm", StreamCodingType.LPCM, 900L, null,
+				List.of(new PesTiming(1, 0, 900L, null)), List.of());
+		try (var backend = mockStatic(TsMuxerUtils.class);
+				var extractors = mockConstruction(M2tsExtractor.class, (mock, context) -> doAnswer(invocation -> {
+					Path output = invocation.getArgument(2);
+					Files.createDirectories(output);
+					Files.write(output.resolve(originalTiming.fileName()), original);
+					M2tsTiming.write(output.resolve(M2tsTimingManifest.FILE_NAME),
+							new M2tsTimingManifest(2, fixture.source().toString(), 384, null, List.of(originalTiming),
+									null, Map.of(0x1011, 1L, 0x1100, 1L)));
+					return null;
+				}).when(mock).extract(any(Path.class), any(M2tsInfo.class), any(Path.class), any(), eq(true)));
+				var clpiParsers = mockConstruction(ClipInfoParser.class,
+						(mock, context) -> when(mock.parse(any(Path.class))).thenReturn(originalClip(true)));
+				var geometry = mockStatic(PreservationVideoGeometry.class);
+				var timeline = mockStatic(PreservationVideoTimeline.class)) {
+			backend.when(TsMuxerUtils::resolveTsMuxeRBinary).thenReturn(temp.resolve("missing-tsmuxer").toString());
+			assertWriteRejected(fixture, "Cannot run program");
+			assertThat(extractors.constructed()).hasSize(1);
+			verify(extractors.constructed().getFirst()).extract(eq(fixture.source()), any(M2tsInfo.class),
+					any(Path.class), eq(Set.of(0x1100)), eq(true));
+		}
+		Path stage;
+		try (var paths = Files.list(fixture.root())) {
+			stage = paths.filter(Files::isDirectory).findFirst().orElseThrow();
+		}
+		Path independent = stage.resolve("source-lpcm-check/source.lpcm");
+		assertThat(Files.readAllBytes(independent)).isEqualTo(original).isNotEqualTo(altered);
+		assertThat(Files.readString(stage.resolve("preservation.meta"))).contains(independent.toString())
+				.doesNotContain(cached.toString()).contains("timeshift=10ms");
+		PreservingM2tsClipWriter.validatePresentation(originalTiming, originalTiming, 0, independent, independent);
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.validatePresentation(originalTiming, originalTiming, 0,
+				independent, cached)).isInstanceOf(IOException.class).hasMessageContaining("Copied LPCM bytes");
+	}
+
+	@Test
+	void writerRejectsSameAttributeSourceMutationDuringIndependentLpcmExtraction() throws Exception {
+		var fixture = fixture(true);
+		try (var backend = mockStatic(TsMuxerUtils.class);
+				var extractors = mockConstruction(M2tsExtractor.class, (mock, context) -> doAnswer(invocation -> {
+					Path output = invocation.getArgument(2);
+					Files.createDirectories(output);
+					var sourceTime = Files.getLastModifiedTime(fixture.source());
+					byte[] bytes = Files.readAllBytes(fixture.source());
+					bytes[0] ^= 1;
+					Files.write(fixture.source(), bytes);
+					Files.setLastModifiedTime(fixture.source(), sourceTime);
+					M2tsTiming.write(output.resolve(M2tsTimingManifest.FILE_NAME), timing(fixture.source(), 0));
+					return null;
+				}).when(mock).extract(any(Path.class), any(M2tsInfo.class), any(Path.class), any(), eq(true)));
+				var clpiParsers = mockConstruction(ClipInfoParser.class,
+						(mock, context) -> when(mock.parse(any(Path.class))).thenReturn(originalClip(true)))) {
+			backend.when(TsMuxerUtils::resolveTsMuxeRBinary).thenReturn("unused-tsmuxer");
+			assertWriteRejected(fixture, "SHA-256 mismatch");
+			assertThat(extractors.constructed()).hasSize(1);
+		}
+	}
+
+	@Test
 	void repeatedPublicationGateRejectsStageReplacedByEscapingSymlink() throws Exception {
 		var fixture = fixture();
 		validate(fixture, fixture.stage());
@@ -241,27 +333,47 @@ class PreservingM2tsClipWriterCacheTest {
 	}
 
 	private Fixture fixture() throws IOException {
+		return fixture(false);
+	}
+
+	private Fixture fixture(boolean lpcm) throws IOException {
 		Path sourceRoot = Files.createDirectory(temp.resolve("source"));
 		Path targetRoot = TargetRootWorkspace.prepare(sourceRoot, temp.resolve("target"), null);
-		Path source = Files.write(sourceRoot.resolve("00001.m2ts"), new byte[192]).toRealPath();
+		Path source = Files.write(sourceRoot.resolve("00001.m2ts"), new byte[lpcm ? 384 : 192]).toRealPath();
 		Path clpi = Files.writeString(sourceRoot.resolve("00001.clpi"), "original CLPI").toRealPath();
 		Path directory = Files.createDirectory(targetRoot.resolve("cache"));
 		Path es = Files.writeString(directory.resolve("pid_1011.h264"), "original video ES");
 		Path timing = directory.resolve(M2tsTimingManifest.FILE_NAME);
-		M2tsTiming.write(timing, timing(source, 0L));
+		Path audioEs = lpcm ? Files.write(directory.resolve("pid_1100.lpcm"), lpcmPacket()) : null;
+		var baseTiming = timing(source, 0L);
+		var audioTiming = new StreamTiming(0x1100, "pid_1100.lpcm", StreamCodingType.LPCM, 0L, null,
+				List.of(new PesTiming(1, 0, 0L, null)), List.of());
+		M2tsTiming.write(timing,
+				lpcm ? new M2tsTimingManifest(2, source.toString(), 384, null,
+						List.of(baseTiming.streams().getFirst(), audioTiming), SourceFingerprint.sha256(source),
+						Map.of(0x1011, 1L, 0x1100, 1L)) : baseTiming);
 		var stream = new M2tsStreamInfo();
 		stream.setPid(0x1011);
 		stream.setCodingType(StreamCodingType.H264_AVC);
 		stream.setStreamTypeByte(0x1b);
+		var audioStream = new M2tsStreamInfo();
+		audioStream.setPid(0x1100);
+		audioStream.setCodingType(StreamCodingType.LPCM);
+		audioStream.setStreamTypeByte(0x80);
 		var info = new M2tsInfo();
 		info.setSourcePath(source.toString());
-		info.setTotalPackets(1);
-		info.setStreams(List.of(stream));
+		info.setTotalPackets(lpcm ? 2 : 1);
+		info.setStreams(lpcm ? List.of(stream, audioStream) : List.of(stream));
 		Path marker = directory.resolve(ExtractionCache.FILE_NAME);
-		ExtractionCache.write(marker, new ExtractionCache.Manifest(ExtractionCache.VERSION, targetRoot.toString(),
-				ExtractionCache.identity(source), ExtractionCache.identity(clpi), info, List.of(0x1011),
-				Map.of(es.getFileName().toString(), relative(es), M2tsTimingManifest.FILE_NAME, relative(timing)),
-				90_000));
+		ExtractionCache.write(marker,
+				new ExtractionCache.Manifest(ExtractionCache.VERSION, targetRoot.toString(),
+						ExtractionCache.identity(source), ExtractionCache.identity(clpi), info,
+						lpcm ? List.of(0x1011, 0x1100) : List.of(0x1011),
+						lpcm ? Map.of(es.getFileName().toString(), relative(es), audioEs.getFileName().toString(),
+								relative(audioEs), M2tsTimingManifest.FILE_NAME, relative(timing))
+								: Map.of(es.getFileName().toString(), relative(es), M2tsTimingManifest.FILE_NAME,
+										relative(timing)),
+						90_000, lpcm ? SourceFingerprint.sha256(source) : null));
 		var descriptor = new M2tsDescriptor();
 		descriptor.setOutputName("00001");
 		descriptor.setSourceM2ts(source.toString());
@@ -275,7 +387,12 @@ class PreservingM2tsClipWriterCacheTest {
 		video.setFrameRateFps(25.0);
 		video.setVideoFormat(6);
 		video.setFile(es.toString());
-		descriptor.setStreams(List.of(video));
+		var audio = new M2tsDescriptor.StreamEntry();
+		audio.setPid(0x1100);
+		audio.setStreamTypeByte(0x80);
+		if (lpcm)
+			audio.setFile(audioEs.toString());
+		descriptor.setStreams(lpcm ? List.of(video, audio) : List.of(video));
 		Path target = targetRoot.resolve("BDMV/STREAM/00001.m2ts");
 		Path targetClpi = targetRoot.resolve("BDMV/CLIPINF/00001.clpi");
 		Path root = target.getParent().resolve(".brts-preserve-00001");
@@ -290,13 +407,31 @@ class PreservingM2tsClipWriterCacheTest {
 	}
 
 	private static ClipInfo originalClip() {
+		return originalClip(false);
+	}
+
+	private static ClipInfo originalClip(boolean lpcm) {
 		var stream = new ClipStream();
 		stream.setPid(0x1011);
 		stream.setCodingType(StreamCodingType.H264_AVC);
 		var clip = new ClipInfo();
 		clip.setApplicationType(ClipInfo.APPLICATION_TYPE_MOVIE);
-		clip.setStreams(List.of(stream));
+		var audio = new ClipStream();
+		audio.setPid(0x1100);
+		audio.setCodingType(StreamCodingType.LPCM);
+		audio.setAudioChannelLayout(3);
+		audio.setSampleRate(1);
+		clip.setStreams(lpcm ? List.of(stream, audio) : List.of(stream));
 		return clip;
+	}
+
+	private static byte[] lpcmPacket() {
+		byte[] packet = new byte[964];
+		packet[0] = 3;
+		packet[1] = (byte) 0xc0;
+		packet[2] = 0x31;
+		packet[3] = 0x40;
+		return packet;
 	}
 
 	private static ExtractionCache.Identity relative(Path path) throws IOException {

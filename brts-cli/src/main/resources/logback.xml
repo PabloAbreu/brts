@@ -1,12 +1,31 @@
 <configuration>
+    <include resource="logback-file.xml"/>
     <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
         <target>System.err</target>
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>WARN</level>
+        </filter>
         <encoder>
             <pattern>%d{HH:mm:ss.SSS} - %-5level %logger{36} - %msg%n</pattern>
         </encoder>
     </appender>
-    <logger name="org.brts.highlevel.shrink.DiscShrinkOrchestrator" level="INFO"/>
-    <root level="WARN">
+    <appender name="PROGRESS_CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <target>System.err</target>
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>INFO</level>
+        </filter>
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} - %-5level %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+    <logger name="org.brts" level="DEBUG"/>
+    <!-- Route progress separately to avoid duplicate console and file output. -->
+    <logger name="org.brts.highlevel.shrink.DiscShrinkOrchestrator" additivity="false">
+        <appender-ref ref="PROGRESS_CONSOLE"/>
+        <appender-ref ref="FILE"/>
+    </logger>
+    <root level="INFO">
         <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="FILE"/>
     </root>
 </configuration>

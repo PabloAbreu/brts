@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 import org.brts.common.m2ts.AudioChannelLayoutConverter;
@@ -102,8 +103,8 @@ import lombok.extern.slf4j.Slf4j;
  */
 @Slf4j
 public class TitleMenuGenerator {
-	/** Standard Blu-ray IGS stream type byte (0x91). */
-	private static final int IGS_STREAM_TYPE = 0x91;
+	/** Standard Blu-ray IGS stream type byte. */
+	private static final int IGS_STREAM_TYPE = StreamCodingType.INTERACTIVE_GRAPHICS.getCodingTypeByte();
 
 	/** Standard Blu-ray IGS PID. */
 	private static final int IGS_PID = 0x1400;
@@ -295,7 +296,7 @@ public class TitleMenuGenerator {
 			Path tempDir = Files.createTempDirectory("brts-bg-extract-");
 			try {
 				// Extract elementary streams
-				var allPids = new java.util.LinkedHashSet<Integer>();
+				var allPids = new LinkedHashSet<Integer>();
 				for (M2tsStreamInfo s : info.getStreams()) {
 					allPids.add(s.getPid());
 				}

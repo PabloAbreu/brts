@@ -24,6 +24,7 @@
 package org.brts.cli.low;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -35,6 +36,7 @@ import java.util.stream.Collectors;
 import org.brts.cli.BaseOptions;
 import org.brts.cli.FeatureRunner;
 import org.brts.common.m2ts.ExtractionCache;
+import org.brts.common.m2ts.LpcmWavExtractor;
 import org.brts.common.m2ts.M2tsExtractor;
 import org.brts.common.m2ts.M2tsParser;
 import org.brts.common.m2ts.SourceFingerprint;
@@ -43,6 +45,7 @@ import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.utils.BrtsFileConfig;
+import org.brts.common.utils.Extensions;
 import org.brts.lowlevel.clpi.M2tsClpiRegenBuilder;
 import org.brts.lowlevel.clpi.M2tsVideoMetadataProbe;
 import org.brts.lowlevel.clpi.M2tsVideoMetadataProbeFactory;
@@ -53,6 +56,7 @@ import org.brts.lowlevel.m2ts.M2tsDumpFormatter;
 import org.brts.lowlevel.m2ts.M2tsDumpTableFormatter;
 import org.brts.lowlevel.m2ts.M2tsDumper;
 import org.brts.lowlevel.m2ts.M2tsIgsMuxer;
+import org.brts.lowlevel.m2ts.PreservingM2tsClipWriter;
 import org.brts.lowlevel.model.clpi.ClipInfo;
 import org.brts.lowlevel.writer.ClipInfoWriter;
 import org.kohsuke.args4j.Option;
@@ -166,6 +170,12 @@ public class M2tsCli {
 		@Option(name = "--preserve-timing", usage = "Preserve source timing in timing.json and extract PGS as timed SUP")
 		boolean preserveTiming;
 
+		@Option(name = "--lpcm-wav-pid", usage = "Source LPCM PID (decimal or 0x hex) for a separate lossless WAV; requires --lpcm-wav-output")
+		String lpcmWavPid;
+
+		@Option(name = "--lpcm-wav-output", usage = "New WAV/RF64 path for --lpcm-wav-pid; 16/24-bit stereo, 5.1(side), or 7.1 only; does not preserve source timestamps")
+		File lpcmWavOutput;
+
 		@Option(name = "--cache-reference", usage = "JSON file holding a pinned extraction cache reference (requires --validate-cache-only and --preserve-timing)")
 		Path cacheReference;
 
@@ -205,9 +215,9 @@ public class M2tsCli {
 					throw new IllegalArgumentException(
 							"--cache-reference, --validate-cache-only and --preserve-timing are required together");
 				if (opts.pids != null || opts.igsDemux || opts.sourceSha256 != null || opts.sourceClpi != null
-						|| opts.sourceClpiSha256 != null)
+						|| opts.sourceClpiSha256 != null || opts.lpcmWavPid != null || opts.lpcmWavOutput != null)
 					throw new IllegalArgumentException(
-							"Cache validation does not permit --pids, --igs-demux or source fingerprint options");
+							"Cache validation does not permit extraction or source fingerprint options");
 				var reference = loadJson(opts.cacheReference.toFile(), ExtractionCache.Reference.class);
 				var cache = ExtractionCache.validate(reference);
 				if (!inputPath.toRealPath().equals(Path.of(cache.manifest().source().path()))
@@ -218,6 +228,12 @@ public class M2tsCli {
 				return;
 			}
 
+			if ((opts.lpcmWavPid == null) != (opts.lpcmWavOutput == null))
+				throw new IllegalArgumentException("--lpcm-wav-pid and --lpcm-wav-output must be supplied together");
+			Integer wavPid = opts.lpcmWavPid == null ? null : parsePid(opts.lpcmWavPid);
+			if (opts.lpcmWavOutput != null
+					&& Files.exists(opts.lpcmWavOutput.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+				throw new java.nio.file.FileAlreadyExistsException(opts.lpcmWavOutput.toString());
 			if ((opts.sourceClpi == null) != (opts.sourceClpiSha256 == null))
 				throw new IllegalArgumentException("--source-clpi and --source-clpi-sha256 must be supplied together");
 			if (opts.sourceSha256 != null)
@@ -236,7 +252,46 @@ public class M2tsCli {
 						.collect(Collectors.toCollection(HashSet::new));
 			}
 
+			if (wavPid != null) {
+				if (pidFilter != null && !pidFilter.isEmpty() && !pidFilter.contains(wavPid))
+					throw new IllegalArgumentException("--lpcm-wav-pid must be included in --pids");
+				if (info.getStreams() == null || info
+						.getStreams().stream().filter(s -> s.getPid() == wavPid
+								&& s.getCodingType() == StreamCodingType.LPCM && s.getStreamTypeByte() == 0x80)
+						.count() != 1)
+					throw new IllegalArgumentException("--lpcm-wav-pid must select one LPCM PMT stream: " + wavPid);
+				Path wav = resolveExistingAncestors(opts.lpcmWavOutput.toPath());
+				Path dir = resolveExistingAncestors(outputDir);
+				if (dir.startsWith(wav) || overlaps(wav, dir.resolve("timing.json")))
+					throw new IllegalArgumentException("--lpcm-wav-output must be separate from extraction artifacts");
+				Path source = inputPath.toRealPath();
+				Path clpi = opts.sourceClpi == null ? null : opts.sourceClpi.toPath().toRealPath();
+				for (M2tsStreamInfo stream : info.getStreams()) {
+					Path artifact = dir.resolve(
+							String.format("pid_%04x.%s", stream.getPid(), Extensions.extensionForStream(stream)));
+					if (overlaps(wav, artifact)
+							|| opts.igsDemux && stream.getCodingType() == StreamCodingType.INTERACTIVE_GRAPHICS
+									&& overlaps(wav, dir.resolve(String.format("pid_%04x_igs", stream.getPid()))))
+						throw new IllegalArgumentException(
+								"--lpcm-wav-output must be separate from extraction artifacts");
+					if (pidFilter == null || pidFilter.isEmpty() || pidFilter.contains(stream.getPid())) {
+						Path resolved = resolveExistingAncestors(artifact);
+						if (sameFile(resolved, source) || sameFile(resolved, clpi))
+							throw new IllegalArgumentException(
+									"Extraction artifact would overwrite a source file: " + artifact);
+					}
+				}
+				if (opts.preserveTiming) {
+					Path timing = resolveExistingAncestors(dir.resolve("timing.json"));
+					if (sameFile(timing, source) || sameFile(timing, clpi))
+						throw new IllegalArgumentException("Timing artifact would overwrite a source file: " + timing);
+				}
+			}
 			new M2tsExtractor().extract(inputPath, info, outputDir, pidFilter, opts.preserveTiming, opts.sourceSha256);
+			if (wavPid != null) {
+				new LpcmWavExtractor().extract(inputPath, wavPid, opts.lpcmWavOutput.toPath(), opts.sourceSha256);
+				System.out.println("LPCM WAV → " + opts.lpcmWavOutput);
+			}
 			System.out.println("Extraction complete → " + outputDir);
 
 			// Optionally demux IGS streams
@@ -254,6 +309,36 @@ public class M2tsCli {
 					}
 				}
 			}
+		}
+
+		private static int parsePid(String value) {
+			try {
+				String text = value.trim();
+				int pid = text.startsWith("0x") || text.startsWith("0X") ? Integer.parseInt(text.substring(2), 16)
+						: Integer.parseInt(text);
+				if (pid <= 0 || pid > 0x1ffe)
+					throw new NumberFormatException();
+				return pid;
+			} catch (NumberFormatException e) {
+				throw new IllegalArgumentException("Invalid --lpcm-wav-pid: " + value, e);
+			}
+		}
+
+		private static Path resolveExistingAncestors(Path path) throws IOException {
+			Path absolute = path.toAbsolutePath().normalize();
+			Path ancestor = absolute;
+			while (!Files.exists(ancestor, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+				ancestor = ancestor.getParent();
+			return ancestor.toRealPath().resolve(ancestor.relativize(absolute));
+		}
+
+		private static boolean overlaps(Path first, Path second) {
+			return first.startsWith(second) || second.startsWith(first);
+		}
+
+		private static boolean sameFile(Path artifact, Path source) throws IOException {
+			return source != null
+					&& (artifact.equals(source) || Files.exists(artifact) && Files.isSameFile(artifact, source));
 		}
 
 	}
@@ -376,7 +461,7 @@ public class M2tsCli {
 					|| descriptor.getTimingManifest() != null || descriptor.getMaximumOutputBytes() != null
 					|| descriptor.getExtractionCacheReference() != null;
 			if (preservation) {
-				new org.brts.lowlevel.m2ts.PreservingM2tsClipWriter().write(descriptor, m2tsPath, clpiPath);
+				new PreservingM2tsClipWriter().write(descriptor, m2tsPath, clpiPath);
 			} else {
 				M2tsClipWriterFactory.createWriter().write(descriptor, m2tsPath, clpiPath);
 			}

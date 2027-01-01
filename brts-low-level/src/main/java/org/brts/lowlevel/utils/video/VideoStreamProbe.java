@@ -50,6 +50,7 @@ import org.bytedeco.ffmpeg.avutil.AVMasteringDisplayMetadata;
 import org.bytedeco.ffmpeg.avutil.AVPixFmtDescriptor;
 import org.bytedeco.ffmpeg.avutil.AVRational;
 import org.bytedeco.javacpp.BytePointer;
+import org.bytedeco.javacpp.Loader;
 import org.bytedeco.javacpp.Pointer;
 
 /**
@@ -284,7 +285,7 @@ public final class VideoStreamProbe {
 			return true;
 		}
 		// FFmpeg uses the platform errno for EAGAIN (35 on macOS, 11 on Linux/Windows).
-		int again = org.bytedeco.javacpp.Loader.getPlatform().startsWith("macosx") ? -35 : -11;
+		int again = Loader.getPlatform().startsWith("macosx") ? -35 : -11;
 		if (receive != again && receive != AVERROR_EOF) {
 			check(receive, path, "receive first video frame");
 		}

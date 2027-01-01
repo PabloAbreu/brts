@@ -29,12 +29,16 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.brts.common.menu.TextRenderer;
+import org.brts.common.menu.TextStyle;
+import org.brts.common.utils.BrtsI18NLabels;
 import org.brts.lowlevel.igs.model.IgsBog;
 import org.brts.lowlevel.igs.model.IgsButton;
 import org.brts.lowlevel.igs.model.IgsDisplaySet;
 import org.brts.lowlevel.model.bdmv.MovieObjects.NavigationCommand;
 import org.brts.lowlevel.titlemenu.descriptor.LayoutConfig;
 import org.brts.lowlevel.titlemenu.descriptor.LayoutType;
+import org.brts.lowlevel.titlemenu.descriptor.StreamMenuItem;
 import org.brts.lowlevel.titlemenu.descriptor.TitleEntry;
 import org.brts.lowlevel.titlemenu.descriptor.TitleMenuDescriptor;
 import org.brts.lowlevel.titlemenu.layout.LayoutResult;
@@ -231,9 +235,8 @@ class TitleMenuIgsBuilderTest {
 		IgsButton settingsButton = displaySet.getCompositionSegment().getInteractiveComposition().getPages().get(1)
 				.getBogs().get(2).getButtons().get(0);
 
-		var rendered = org.brts.common.menu.TextRenderer.renderTextButton(
-				org.brts.common.utils.BrtsI18NLabels.getLabel(org.brts.common.utils.BrtsI18NLabels.MENU_SETTINGS),
-				new org.brts.common.menu.TextStyle().withDefaults(), 800);
+		var rendered = TextRenderer.renderTextButton(BrtsI18NLabels.getLabel(BrtsI18NLabels.MENU_SETTINGS),
+				new TextStyle().withDefaults(), 800);
 		assertThat(settingsButton.getXPos()).isEqualTo(descriptor.getScreenWidth() - rendered.width() - 40);
 		assertThat(settingsButton.getYPos()).isEqualTo(descriptor.getScreenHeight() - rendered.height() - 80);
 	}
@@ -291,17 +294,15 @@ class TitleMenuIgsBuilderTest {
 		assertThat(pages.get(2).getBogs()).hasSize(3); // 2 tracks + back
 	}
 
-	private static org.brts.lowlevel.titlemenu.descriptor.StreamMenuItem audioItem(String description,
-			int streamNumber) {
-		var item = new org.brts.lowlevel.titlemenu.descriptor.StreamMenuItem();
+	private static StreamMenuItem audioItem(String description, int streamNumber) {
+		var item = new StreamMenuItem();
 		item.setDescription(description);
 		item.setStreamNumber(streamNumber);
 		return item;
 	}
 
-	private static org.brts.lowlevel.titlemenu.descriptor.StreamMenuItem subtitleItem(String description,
-			int streamNumber) {
-		var item = new org.brts.lowlevel.titlemenu.descriptor.StreamMenuItem();
+	private static StreamMenuItem subtitleItem(String description, int streamNumber) {
+		var item = new StreamMenuItem();
 		item.setDescription(description);
 		item.setStreamNumber(streamNumber);
 		return item;

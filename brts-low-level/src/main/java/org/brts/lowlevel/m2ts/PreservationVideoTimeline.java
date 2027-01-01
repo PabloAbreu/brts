@@ -37,6 +37,7 @@ import org.bytedeco.ffmpeg.avcodec.AVCodecContext;
 import org.bytedeco.ffmpeg.avcodec.AVCodecParserContext;
 import org.bytedeco.javacpp.BytePointer;
 import org.bytedeco.javacpp.IntPointer;
+import org.bytedeco.javacpp.Pointer;
 
 import org.brts.common.m2ts.model.M2tsTimingManifest.StreamTiming;
 import org.brts.common.model.StreamCodingType;
@@ -90,7 +91,7 @@ final class PreservationVideoTimeline {
 		AVCodecParserContext parser = av_parser_init(avc ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC);
 		AVCodecContext codec = avcodec_alloc_context3(null);
 		try (BytePointer input = new BytePointer(65536 + AV_INPUT_BUFFER_PADDING_SIZE);
-				BytePointer output = new BytePointer((org.bytedeco.javacpp.Pointer) null);
+				BytePointer output = new BytePointer((Pointer) null);
 				IntPointer size = new IntPointer(1);
 				var stream = Files.newInputStream(es)) {
 			require(parser != null && !parser.isNull() && codec != null && !codec.isNull(),

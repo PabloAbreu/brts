@@ -33,10 +33,12 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -44,6 +46,7 @@ import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.m2ts.ExtractionCache;
 import org.brts.common.m2ts.ExtractionCache.Identity;
 import org.brts.common.m2ts.M2tsExtractor;
+import org.brts.common.m2ts.SourceFingerprint;
 import org.brts.common.m2ts.TargetRootWorkspace;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
@@ -51,6 +54,8 @@ import org.brts.common.model.StreamCodingType;
 
 /** Builds immutable, target-local extraction entries, reused independently of bitrate and encoding engine. */
 public final class M2tsShrinkCache {
+	// Channel discovery semantics are part of the persisted metadata, not the extraction format.
+	private static final int DISCOVERY_VERSION = 3;
 	// Avoid OverlappingFileLockException for same-JVM callers; the file lock coordinates other processes.
 	private static final Object[] LOCKS = new Object[64];
 	static {
@@ -67,31 +72,42 @@ public final class M2tsShrinkCache {
 		M2tsTimingManifest extract(Path source, M2tsInfo info, Path directory, Set<Integer> pids) throws IOException;
 	}
 
+	@FunctionalInterface
+	public interface DigestTimingExtractor {
+		M2tsTimingManifest extract(Path source, M2tsInfo info, Path directory, Set<Integer> pids, String sourceSha256)
+				throws IOException;
+	}
+
 	public record Prepared(M2tsShrinkInventory inventory, ExtractionCache.Validated cache) {
 	}
 
-	private record Key(int version, int timingVersion, Identity source, Identity clpi, List<Integer> audioPids,
-			List<Integer> subtitlePids) {
+	private record Key(int version, int timingVersion, int discoveryVersion, Identity source, Identity clpi,
+			List<Integer> audioPids, List<Integer> subtitlePids) {
 	}
 
 	private final Discovery discovery;
-	private final TimingExtractor extractor;
+	private final DigestTimingExtractor extractor;
 
 	public M2tsShrinkCache() {
 		this(new M2tsShrinkInputResolver());
 	}
 
 	public M2tsShrinkCache(M2tsShrinkInputResolver resolver) {
-		this(resolver::discover, (source, info, directory, pids) -> new M2tsExtractor().extractTiming(source, info,
-				directory, pids, null));
+		this(resolver::discover, (source, info, directory, pids, hash) -> new M2tsExtractor().extractTiming(source,
+				info, directory, pids, hash));
 	}
 
 	public M2tsShrinkCache(Discovery discovery, TimingExtractor extractor) {
-		this.discovery = java.util.Objects.requireNonNull(discovery);
-		this.extractor = java.util.Objects.requireNonNull(extractor);
+		this(discovery, (source, info, directory, pids, hash) -> extractor.extract(source, info, directory, pids));
+		Objects.requireNonNull(extractor);
 	}
 
-	/** A cache hit performs attribute checks and small JSON reads only, never metadata discovery or a source scan. */
+	public M2tsShrinkCache(Discovery discovery, DigestTimingExtractor extractor) {
+		this.discovery = Objects.requireNonNull(discovery);
+		this.extractor = Objects.requireNonNull(extractor);
+	}
+
+	/** Cache hits avoid metadata discovery; selected LPCM is bound to an extraction-time source digest. */
 	public Prepared prepare(Path discRoot, String clipId, M2tsShrinkConfig config, Path outputRoot, Path workDir)
 			throws IOException {
 		if (clipId == null || !clipId.matches("[0-9]{5}"))
@@ -104,8 +120,8 @@ public final class M2tsShrinkCache {
 		Identity clpi = ExtractionCache.identity(sourceRoot.resolve("BDMV/CLIPINF/" + clipId + ".clpi"));
 		if (Path.of(source.path()).startsWith(target) || Path.of(clpi.path()).startsWith(target))
 			throw new IOException("Source pair aliases the target tree");
-		String key = key(new Key(ExtractionCache.VERSION, M2tsTimingManifest.CURRENT_VERSION, source, clpi,
-				normalized(config.getAudioPids()), normalized(config.getSubtitlePids())));
+		String key = key(new Key(ExtractionCache.VERSION, M2tsTimingManifest.CURRENT_VERSION, DISCOVERY_VERSION, source,
+				clpi, normalized(config.getAudioPids()), normalized(config.getSubtitlePids())));
 		Path parent = target.resolve(".brts-shrink/cache/" + clipId);
 		TargetRootWorkspace.directory(target, parent);
 		parent = TargetRootWorkspace.requireInside(target, parent);
@@ -134,8 +150,9 @@ public final class M2tsShrinkCache {
 				metadata.info().setSourcePath(source.path());
 				Path attempt = Files.createTempDirectory(parent, key + "-partial-");
 				TargetRootWorkspace.requireInside(target, attempt);
+				assertIdentity(source);
 				M2tsTimingManifest timing = extractor.extract(Path.of(source.path()), metadata.info(), attempt,
-						selected);
+						selected, null);
 				assertIdentity(source);
 				assertIdentity(clpi);
 				Map<String, Identity> artifacts = new LinkedHashMap<>();
@@ -143,7 +160,8 @@ public final class M2tsShrinkCache {
 				for (var stream : timing.streams())
 					addArtifact(attempt, stream.fileName(), artifacts);
 				var manifest = new ExtractionCache.Manifest(ExtractionCache.VERSION, target.toString(), source, clpi,
-						metadata.info(), List.copyOf(new TreeSet<>(selected)), artifacts, inventory.duration90k());
+						metadata.info(), List.copyOf(new TreeSet<>(selected)), artifacts, inventory.duration90k(),
+						null);
 				Path marker = attempt.resolve(ExtractionCache.FILE_NAME);
 				ExtractionCache.write(marker, manifest);
 				// Validate BEFORE publication: failures remain visibly incomplete/diagnosable sibling attempts.
@@ -172,7 +190,8 @@ public final class M2tsShrinkCache {
 		var tracks = manifest.info().getStreams().stream().filter(stream -> stream.getCodingType() != null)
 				.map(stream -> new M2tsShrinkInventory.Track(stream.getPid(), stream.getCodingType(),
 						stream.getLanguage(), stream.getBitrateKbps(),
-						validated.timing().sourcePacketCounts().getOrDefault(stream.getPid(), 0L)))
+						validated.timing().sourcePacketCounts().getOrDefault(stream.getPid(), 0L), stream.getChannels(),
+						stream.getSampleRateHz()))
 				.toList();
 		var inventory = new M2tsShrinkInventory(Path.of(source.path()), Path.of(clpi.path()), source.size(),
 				manifest.duration90k(), tracks);
@@ -227,7 +246,7 @@ public final class M2tsShrinkCache {
 		if (pids == null)
 			return null;
 		if (pids.stream().anyMatch(pid -> pid == null || pid < 0x20 || pid > 0x1FFE)
-				|| new java.util.HashSet<>(pids).size() != pids.size())
+				|| new HashSet<>(pids).size() != pids.size())
 			throw new IllegalArgumentException("Selection must contain unique PIDs in 0x20..0x1FFE");
 		return pids.stream().sorted().toList();
 	}

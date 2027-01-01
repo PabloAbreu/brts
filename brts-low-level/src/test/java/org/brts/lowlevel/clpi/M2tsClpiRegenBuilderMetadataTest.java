@@ -30,6 +30,8 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -91,8 +93,8 @@ class M2tsClpiRegenBuilderMetadataTest {
 		});
 		var source = info(stream(0x1011, StreamCodingType.H265_HEVC, 8));
 		var options = new ClpiRegenOptions();
-		for (Integer pid : java.util.Arrays.asList(null, -1, 0x2000, 0x1015)) {
-			options.setExcludedStreamPids(java.util.Collections.singleton(pid));
+		for (Integer pid : Arrays.asList(null, -1, 0x2000, 0x1015)) {
+			options.setExcludedStreamPids(Collections.singleton(pid));
 			assertThatThrownBy(() -> builder.prepareMetadata(INPUT, source, options))
 					.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("not a known stream PID");
 		}

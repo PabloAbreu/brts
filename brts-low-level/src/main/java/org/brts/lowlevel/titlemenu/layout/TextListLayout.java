@@ -34,6 +34,7 @@ import org.brts.common.menu.TextRenderer.ButtonImages;
 import org.brts.common.menu.TextStyle;
 import org.brts.common.utils.BrtsI18NLabels;
 import org.brts.lowlevel.bdmv.NavigationCommandUtils;
+import org.brts.lowlevel.model.bdmv.MovieObjects.NavigationCommand;
 import org.brts.lowlevel.titlemenu.descriptor.BoundingBox;
 import org.brts.lowlevel.titlemenu.descriptor.LayoutConfig;
 import org.brts.lowlevel.titlemenu.descriptor.TitleEntry;
@@ -330,7 +331,7 @@ public class TextListLayout implements TitleMenuLayout {
 	}
 
 	private static List<LayoutResult.PositionedButton> audioButtons(TitleMenuDescriptor descriptor, TextStyle style,
-			List<org.brts.lowlevel.model.bdmv.MovieObjects.NavigationCommand> backCommands) {
+			List<NavigationCommand> backCommands) {
 		List<LayoutResult.PositionedButton> buttons = new ArrayList<>();
 		descriptor.getAudioItems().forEach(item -> {
 			TextStyle itemStyle = resolveItemStyle(item.getStyle(), style);
@@ -342,7 +343,7 @@ public class TextListLayout implements TitleMenuLayout {
 	}
 
 	private static List<LayoutResult.PositionedButton> subtitleButtons(TitleMenuDescriptor descriptor, TextStyle style,
-			List<org.brts.lowlevel.model.bdmv.MovieObjects.NavigationCommand> backCommands) {
+			List<NavigationCommand> backCommands) {
 		List<LayoutResult.PositionedButton> buttons = new ArrayList<>();
 		descriptor.getSubtitleItems().forEach(item -> {
 			TextStyle itemStyle = resolveItemStyle(item.getStyle(), style);
@@ -354,7 +355,7 @@ public class TextListLayout implements TitleMenuLayout {
 	}
 
 	private static LayoutResult.PositionedButton renderSettingsButton(String text, TextStyle style, int x, int y,
-			List<org.brts.lowlevel.model.bdmv.MovieObjects.NavigationCommand> commands) {
+			List<NavigationCommand> commands) {
 		ButtonImages images = TextRenderer.renderTextButton(text, style, SETTINGS_BUTTON_MAX_WIDTH);
 		LayoutResult.PositionedButton button = new LayoutResult.PositionedButton();
 		button.setX(x);

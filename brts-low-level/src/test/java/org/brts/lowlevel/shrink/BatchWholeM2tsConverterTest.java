@@ -25,6 +25,12 @@ package org.brts.lowlevel.shrink;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -46,6 +52,7 @@ import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
 import org.brts.common.model.StreamCodingType;
+import org.brts.common.utils.BrtsFileConfig;
 import org.brts.lowlevel.batch.BatchRunDescriptor;
 import org.brts.lowlevel.shrink.WholeM2tsConverter.M2tsConversionRequest;
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
@@ -53,6 +60,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class BatchWholeM2tsConverterTest {
@@ -133,6 +141,56 @@ class BatchWholeM2tsConverterTest {
 	}
 
 	@Test
+	void separateCeilingIsPersistedWithoutChangingVideoAllocation() throws Exception {
+		var original = cachedRequest(false);
+		var converter = cachedConverter(Engine.FFMPEG, new AtomicInteger());
+		var strict = converter.prepare(original);
+		var relaxed = new M2tsConversionRequest(original.inventory(), original.shrinkPlan(), original.config(),
+				original.destinationRoot(), null, original.clipId(), false, original.extractionCache(),
+				original.inventory().sourceBytes());
+		var disc = converter.prepare(relaxed);
+		assertThat(disc.workspace()).isNotEqualTo(strict.workspace());
+		assertThat(disc.targetBytes()).isEqualTo(strict.targetBytes());
+		assertThat(disc.videoBitrateKbps()).isEqualTo(strict.videoBitrateKbps());
+		assertThat(JsonMapperFactory.get().readValue(disc.muxDescriptor().toFile(), M2tsDescriptor.class)
+				.getMaximumOutputBytes()).isEqualTo(original.inventory().sourceBytes());
+		assertThat(JsonMapperFactory.get().readValue(strict.muxDescriptor().toFile(), M2tsDescriptor.class)
+				.getMaximumOutputBytes()).isEqualTo(original.shrinkPlan().targetBytes());
+		ExtractionCache.validate(original.extractionCache());
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,1000001,false", "true,1000001,true", "true,2000000,true", "true,2000001,false",
+			"true,0,false" })
+	void publishedSizeUsesExplicitCeilingOrStrictDefault(boolean relaxed, int outputBytes, boolean accepted)
+			throws Exception {
+		var original = request();
+		var request = new M2tsConversionRequest(original.inventory(), original.shrinkPlan(), original.config(),
+				original.destinationRoot(), null, original.clipId(), false, null,
+				relaxed ? original.inventory().sourceBytes() : null);
+		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
+			Files.write(request.destinationRoot().resolve("BDMV/STREAM/00001.m2ts"), new byte[outputBytes]);
+			Files.write(request.destinationRoot().resolve("BDMV/CLIPINF/00001.clpi"), new byte[1]);
+		}, path -> metadata());
+		if (accepted) {
+			assertThat(converter.convert(request).outputBytes()).isEqualTo(outputBytes);
+		} else {
+			assertThatThrownBy(() -> converter.convert(request)).isInstanceOf(IOException.class)
+					.hasMessageContaining("maximum output byte limit");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(longs = { 0, -1 })
+	void rejectsNonpositiveExplicitCeiling(long ceiling) throws Exception {
+		var original = request();
+		assertThatThrownBy(() -> new M2tsConversionRequest(original.inventory(), original.shrinkPlan(),
+				original.config(), original.destinationRoot(), null, original.clipId(), false, null, ceiling))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("maximumOutputBytes must be positive");
+	}
+
+	@Test
 	void executorFailurePropagatesWithoutPublishing() throws Exception {
 		var request = request();
 		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
@@ -201,25 +259,92 @@ class BatchWholeM2tsConverterTest {
 	}
 
 	@Test
-	void rejectsAudioTransformsAndBitrateHints() throws Exception {
-		var request = request();
+	void audioDownconversionRunsBeforeVideoAndUsesOutputCodecMetadata() throws Exception {
+		var original = request();
+		var config = new M2tsShrinkConfig();
+		config.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
+				original.inventory().sourceBytes(), original.inventory().duration90k(),
+				List.of(new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H264_AVC, null, null, 1000),
+						new M2tsShrinkInventory.Track(0x1102, StreamCodingType.DTS, "eng", null, 100, 2, 48_000),
+						new M2tsShrinkInventory.Track(0x1200, StreamCodingType.PRESENTATION_GRAPHICS, "fra", null,
+								10)));
+		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", config, 1_000_000, Engine.FFMPEG);
+		var request = new M2tsConversionRequest(inventory, plan, config, original.destinationRoot(), null, "00001",
+				true);
 		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
 		}, path -> metadata());
-		request.config().setFixedAudioBitrateKbps(Map.of(0x1102, 640));
-		assertThatThrownBy(() -> converter.prepare(request)).isInstanceOf(IllegalArgumentException.class)
-				.hasMessageContaining("bitrate hints");
-		request.config().setFixedAudioBitrateKbps(Map.of());
-		request.config().setMinimumAudioBitrateKbps(Map.of(0x1102, 640));
-		assertThatThrownBy(() -> converter.prepare(request)).isInstanceOf(IllegalArgumentException.class);
-		request.config().setMinimumAudioBitrateKbps(Map.of());
-		request.config().setAudioDowngrades(Map.of(0x1102, M2tsShrinkConfig.AudioDowngrade.DTS_TO_AC3));
-		assertThatThrownBy(() -> converter.prepare(request)).isInstanceOf(IllegalArgumentException.class);
+
+		var prepared = converter.prepare(request);
+		var batch = JsonMapperFactory.get().readValue(prepared.batchDescriptor().toFile(), BatchRunDescriptor.class);
+		var mux = JsonMapperFactory.get().readValue(prepared.muxDescriptor().toFile(), M2tsDescriptor.class);
+		assertThat(batch.getSteps()).extracting(s -> s.getCommand()).containsExactly("m2ts-extract", "audio-convert",
+				"video-convert", "m2ts-create");
+		assertThat(batch.getSteps().get(1).toCommandTokens()).containsSubsequence("--mode", "AC3_192_KBPS_STEREO",
+				"--metadata-output");
+		var convertedAudio = mux.getStreams().get(1);
+		assertThat(convertedAudio.getStreamTypeByte()).isEqualTo(StreamCodingType.DOLBY_AC3.getCodingTypeByte());
+		assertThat(convertedAudio.getSourceStreamTypeByte()).isEqualTo(StreamCodingType.DTS.getCodingTypeByte());
+		assertThat(convertedAudio.getChannels()).isEqualTo(2);
+		assertThat(convertedAudio.getSampleRateHz()).isEqualTo(48_000);
+		assertThat(convertedAudio.getAudioMetadataFile()).endsWith("audio_pid_1102.json");
+		assertThat(batch.getSteps().get(2).toCommandTokens()).containsSubsequence("--shrink-budget",
+				prepared.workspace().resolve("video-budget.json").toString());
+		var budget = JsonMapperFactory.get().readValue(prepared.workspace().resolve("video-budget.json").toFile(),
+				ShrinkVideoBudget.class);
+		assertThat(budget.convertedAudioFiles()).containsEntry(0x1102, convertedAudio.getFile());
+		assertThat(budget.targetBytes()).isEqualTo(plan.targetBytes());
+		assertThat(budget.safetyReserveBytes()).isEqualTo(plan.safetyReserveBytes());
+		assertThat(budget.fixedNonvideoTransportBytes()).isEqualTo(10 * 192);
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = M2tsShrinkConfig.AudioDownconversion.class, names = { "TRUEHD_AC3_CORE", "AC3_640_KBPS_5_1" })
+	void trueHdBatchKeepsOperationIdentityAndOnlyEncodesHaveFixedMetadata(M2tsShrinkConfig.AudioDownconversion mode)
+			throws Exception {
+		var original = request();
+		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
+				original.inventory().sourceBytes(), original.inventory().duration90k(),
+				List.of(new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H264_AVC, null, null, 1000),
+						new M2tsShrinkInventory.Track(0x1102, StreamCodingType.DOLBY_TRUEHD, "eng", 4000, 100, 8,
+								96_000),
+						new M2tsShrinkInventory.Track(0x1200, StreamCodingType.PRESENTATION_GRAPHICS, "fra", null,
+								10)));
+		var info = metadata();
+		var sourceAudio = info.getStreams().get(1);
+		sourceAudio.setCodingType(StreamCodingType.DOLBY_TRUEHD);
+		sourceAudio.setStreamTypeByte(0x83);
+		sourceAudio.setChannels(8);
+		sourceAudio.setSampleRateHz(96_000);
+		var config = new M2tsShrinkConfig();
+		config.setAudioDownconversions(Map.of(0x1102, mode));
+		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", config, 1_000_000, Engine.FFMPEG);
+		var request = new M2tsConversionRequest(inventory, plan, config, original.destinationRoot(), null, "00001",
+				true);
+		var prepared = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
+		}, path -> info).prepare(request);
+		var batch = JsonMapperFactory.get().readValue(prepared.batchDescriptor().toFile(), BatchRunDescriptor.class);
+		assertThat(batch.getSteps().get(1).toCommandTokens()).containsSubsequence("--mode", mode.name());
+		var mux = JsonMapperFactory.get().readValue(prepared.muxDescriptor().toFile(), M2tsDescriptor.class);
+		var audio = mux.getStreams().get(1);
+		assertThat(audio.getAudioConversionMode()).isEqualTo(mode.name());
+		assertThat(audio.getStreamTypeByte()).isEqualTo(0x81);
+		assertThat(audio.getSourceStreamTypeByte()).isEqualTo(0x83);
+		if (mode == M2tsShrinkConfig.AudioDownconversion.TRUEHD_AC3_CORE) {
+			assertThat(audio.getChannels()).isNull();
+			assertThat(audio.getSampleRateHz()).isNull();
+			assertThat(audio.getBitrateKbps()).isNull();
+		} else {
+			assertThat(audio.getChannels()).isEqualTo(6);
+			assertThat(audio.getSampleRateHz()).isEqualTo(48_000);
+			assertThat(audio.getBitrateKbps()).isEqualTo(640);
+		}
 	}
 
 	@Test
 	void ignoresHevcDolbyVisionCompanionPidDuringPreparation() throws Exception {
 		var original = request();
-		var tracks = new java.util.ArrayList<>(original.inventory().tracks());
+		var tracks = new ArrayList<>(original.inventory().tracks());
 		tracks.removeIf(track -> track.pid() == 0x1011);
 		tracks.add(new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H265_HEVC, null, null, 1000));
 		tracks.add(new M2tsShrinkInventory.Track(0x1015, StreamCodingType.H265_HEVC, null, null, 100));
@@ -247,7 +372,7 @@ class BatchWholeM2tsConverterTest {
 			"DTS_EXPRESS" })
 	void preparesBluRayDolbyAndDtsVariants(StreamCodingType type) throws Exception {
 		var original = request();
-		var tracks = new java.util.ArrayList<>(original.inventory().tracks());
+		var tracks = new ArrayList<>(original.inventory().tracks());
 		tracks.add(new M2tsShrinkInventory.Track(0x1300, type, "eng", null, 50));
 		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
 				original.inventory().sourceBytes(), original.inventory().duration90k(), tracks);
@@ -255,7 +380,7 @@ class BatchWholeM2tsConverterTest {
 		var request = new M2tsConversionRequest(inventory, plan, original.config(), original.destinationRoot(), null,
 				"00001", true);
 		var info = metadata();
-		var streams = new java.util.ArrayList<>(info.getStreams());
+		var streams = new ArrayList<>(info.getStreams());
 		streams.add(stream(0x1300, type));
 		info.setStreams(streams);
 		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
@@ -279,7 +404,7 @@ class BatchWholeM2tsConverterTest {
 		for (var extraVideo : List.of(new M2tsShrinkInventory.Track(0x1015, StreamCodingType.H264_AVC, null, null, 1),
 				new M2tsShrinkInventory.Track(0x1016, StreamCodingType.H265_HEVC, null, null, 1),
 				new M2tsShrinkInventory.Track(0x1015, StreamCodingType.H265_HEVC, null, null, 1))) {
-			var tracks = new java.util.ArrayList<>(original.inventory().tracks());
+			var tracks = new ArrayList<>(original.inventory().tracks());
 			tracks.add(extraVideo);
 			if (extraVideo.pid() == 0x1015 && extraVideo.codingType() == StreamCodingType.H265_HEVC) {
 				tracks.add(new M2tsShrinkInventory.Track(0x1016, StreamCodingType.H265_HEVC, null, null, 1));
@@ -295,14 +420,15 @@ class BatchWholeM2tsConverterTest {
 	}
 
 	@ParameterizedTest
-	@EnumSource(value = StreamCodingType.class, names = { "LPCM", "TEXT_SUBTITLE", "INTERACTIVE_GRAPHICS", "VC1" })
+	@EnumSource(value = StreamCodingType.class, names = { "TEXT_SUBTITLE", "INTERACTIVE_GRAPHICS", "VC1" })
 	void rejectsUnsupportedStreams(StreamCodingType type) throws Exception {
 		var original = request();
-		var tracks = new java.util.ArrayList<>(original.inventory().tracks());
+		var tracks = new ArrayList<>(original.inventory().tracks());
 		tracks.add(new M2tsShrinkInventory.Track(0x1300, type, "eng", null, 1));
 		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
-				2_000_000, 900_000, tracks);
+				2_000_000, 90_000, tracks);
 		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", original.config(), 1_000_000, Engine.FFMPEG);
+		assertThat(plan.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED);
 		var request = new M2tsConversionRequest(inventory, plan, original.config(), original.destinationRoot(), null,
 				"00001", true);
 		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
@@ -310,10 +436,94 @@ class BatchWholeM2tsConverterTest {
 		assertThatThrownBy(() -> converter.prepare(request)).isInstanceOf(IllegalArgumentException.class);
 	}
 
+	@ParameterizedTest
+	@EnumSource(value = M2tsShrinkConfig.AudioDownconversion.class, names = { "AC3_640_KBPS_5_1",
+			"AC3_192_KBPS_STEREO" })
+	void cachedLpcmConversionIsIncludedInTheShrinkPlan(M2tsShrinkConfig.AudioDownconversion mode) throws Exception {
+		var original = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, false);
+		var config = new M2tsShrinkConfig();
+		config.setAudioDownconversions(Map.of(0x1102, mode));
+		var plan = new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 180_000, Engine.FFMPEG);
+		assertThat(plan.plannedAudioDownconversions()).containsEntry(0x1102, mode);
+	}
+
+	@Test
+	void manuallyPreparedNonCachedLpcmRetentionStillUsesLegacyExtraction() throws Exception {
+		var original = request();
+		var tracks = new ArrayList<>(original.inventory().tracks());
+		tracks.set(1, new M2tsShrinkInventory.Track(0x1102, StreamCodingType.LPCM, "eng", null, 100, 2, 48_000));
+		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
+				original.inventory().sourceBytes(), original.inventory().duration90k(), tracks);
+		var info = metadata();
+		info.getStreams().get(1).setCodingType(StreamCodingType.LPCM);
+		info.getStreams().get(1).setStreamTypeByte(0x80);
+		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", original.config(), 1_000_000, Engine.FFMPEG);
+		var request = new M2tsConversionRequest(inventory, plan, original.config(), original.destinationRoot(), null,
+				"00001", false);
+		var prepared = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
+		}, path -> info).prepare(request);
+		var batch = JsonMapperFactory.get().readValue(prepared.batchDescriptor().toFile(), BatchRunDescriptor.class);
+		assertThat(batch.getPreflightSteps()).isEmpty();
+		assertThat(batch.getSteps().getFirst().toCommandTokens()).contains("m2ts-extract", "--preserve-timing")
+				.doesNotContain("--source-sha256");
+		var mux = JsonMapperFactory.get().readValue(prepared.muxDescriptor().toFile(), M2tsDescriptor.class);
+		assertThat(mux.getSourceM2tsSha256()).isNull();
+		assertThat(mux.getStreams()).anySatisfy(stream -> {
+			assertThat(stream.getPid()).isEqualTo(0x1102);
+			assertThat(stream.getSourceStreamTypeByte()).isNull();
+		});
+	}
+
+	@Test
+	void malformedCachedLpcmConversionIsRejectedAtPlanning() throws Exception {
+		var original = cachedRequest(false, List.of(0x1011, 0x1102, 0x1200), true, true);
+		var config = new M2tsShrinkConfig();
+		config.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		var plan = new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 180_000, Engine.FFMPEG);
+		assertThat(plan.plannedAudioDownconversions()).containsKey(0x1102);
+		assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, new AtomicInteger())
+				.prepare(new M2tsConversionRequest(original.inventory(), plan, config, original.destinationRoot(), null,
+						"00001", false, original.extractionCache())))
+				.isInstanceOf(IOException.class).hasMessageContaining("declared LPCM audio length");
+		assertThat(original.destinationRoot().resolve(".brts-shrink/00001/jobs")).doesNotExist();
+	}
+
+	@Test
+	void lpcmCanBeDroppedButConversionWithoutCacheIsRejectedAtPlanning() throws Exception {
+		var original = request();
+		var tracks = new ArrayList<>(original.inventory().tracks());
+		tracks.set(1, new M2tsShrinkInventory.Track(0x1102, StreamCodingType.LPCM, "eng", null, 100, 2, 48_000));
+		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath(), original.inventory().clpiPath(),
+				original.inventory().sourceBytes(), original.inventory().duration90k(), tracks);
+		var info = metadata();
+		info.getStreams().get(1).setCodingType(StreamCodingType.LPCM);
+		info.getStreams().get(1).setStreamTypeByte(0x80);
+		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
+		}, path -> info);
+		var convert = new M2tsShrinkConfig();
+		convert.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		var convertPlan = new M2tsShrinkPlanner().plan(inventory, "00001", convert, 1_000_000, Engine.FFMPEG);
+		assertThat(convertPlan.plannedAudioDownconversions()).containsKey(0x1102);
+		var convertRequest = new M2tsConversionRequest(inventory, convertPlan, convert, original.destinationRoot(),
+				null, "00001", false);
+		assertThatThrownBy(() -> converter.prepare(convertRequest)).isInstanceOf(IOException.class)
+				.hasMessageContaining("validated extraction cache");
+		var drop = new M2tsShrinkConfig();
+		drop.setAudioPids(List.of());
+		var dropPlan = new M2tsShrinkPlanner().plan(inventory, "00001", drop, 1_000_000, Engine.FFMPEG);
+		var dropRequest = new M2tsConversionRequest(inventory, dropPlan, drop, original.destinationRoot(), null,
+				"00001", false);
+		var prepared = converter.prepare(dropRequest);
+		var mux = JsonMapperFactory.get().readValue(prepared.muxDescriptor().toFile(), M2tsDescriptor.class);
+		assertThat(mux.getStreams()).extracting(s -> s.getPid()).doesNotContain(0x1102);
+	}
+
 	@Test
 	void bitrateRoundsDownAtMinimumBoundary() {
 		var inventory = budgetInventory(90_000, 0);
 		assertThat(ShrinkBitrateBudget.calculate(inventory, budgetPlan(inventory, 137), Set.of(0x1011))).isEqualTo(1);
+		assertThat(ShrinkBitrateBudget.availableBitrateKbps(inventory, budgetPlan(inventory, 136), Set.of(0x1011)))
+				.isZero();
 		assertThatThrownBy(() -> ShrinkBitrateBudget.calculate(inventory, budgetPlan(inventory, 136), Set.of(0x1011)))
 				.isInstanceOf(IllegalArgumentException.class);
 	}
@@ -342,6 +552,151 @@ class BatchWholeM2tsConverterTest {
 		var inventory = budgetInventory(0, 0);
 		assertThatThrownBy(() -> ShrinkBitrateBudget.calculate(inventory, budgetPlan(inventory, 1000), Set.of()))
 				.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("duration");
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "157735, 999, 1000, false", "157871, 1000, 1000, true", "158008, 1001, 1000, true",
+			"157871, 1000, 1001, false", "157735, 999, 999, true" })
+	void converterRechecksExactFloorAndConfiguredMinimum(long target, int bitrate, int minimum, boolean allowed)
+			throws Exception {
+		var original = request();
+		var stalePlan = new M2tsShrinkPlanner(() -> 1).plan(original.inventory(), "00001", original.config(), target,
+				Engine.FFMPEG);
+		assertThat(stalePlan.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED);
+		var request = withPlan(original, stalePlan);
+		AtomicInteger executions = new AtomicInteger();
+		AtomicInteger reads = new AtomicInteger();
+		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> executions.incrementAndGet(), path -> {
+			reads.incrementAndGet();
+			return metadata();
+		});
+		try (var config = mockStatic(BrtsFileConfig.class)) {
+			var properties = mock(BrtsFileConfig.class);
+			config.when(BrtsFileConfig::getInstance).thenReturn(properties);
+			when(properties.parseIntProperty(ShrinkBitrateBudget.MINIMUM_BITRATE_PROPERTY, 1000)).thenReturn(minimum);
+			if (allowed) {
+				var prepared = converter.prepare(request);
+				assertThat(prepared.videoBitrateKbps()).isEqualTo(bitrate);
+				var batch = JsonMapperFactory.get().readValue(prepared.batchDescriptor().toFile(),
+						BatchRunDescriptor.class);
+				assertThat(batch.getSteps().get(1).toCommandTokens()).containsSubsequence("--bitrate-kbps",
+						Integer.toString(bitrate));
+				assertThat(reads).hasValue(1);
+			} else {
+				assertThatThrownBy(() -> converter.prepare(request)).isInstanceOf(IllegalArgumentException.class)
+						.hasMessageContaining(bitrate + " kbps").hasMessageContaining(minimum + " kbps")
+						.hasMessageContaining("original M2TS/CLPI");
+				assertThatThrownBy(() -> converter.convert(request)).isInstanceOf(IllegalArgumentException.class)
+						.hasMessageContaining("below the configured minimum");
+				assertThat(reads).hasValue(0);
+				assertThat(request.destinationRoot()).doesNotExist();
+			}
+			assertThat(executions).hasValue(0);
+		}
+	}
+
+	@Test
+	void cachedStaleVideoPlanIsRejectedBeforeJobDescriptorsOrExecution() throws Exception {
+		var original = cachedRequest(false);
+		var stale = new M2tsShrinkPlanner(() -> 1).plan(original.inventory(), "00001", original.config(), 100_000,
+				Engine.FFMPEG);
+		assertThat(stale.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED);
+		var request = withPlan(original, stale);
+		AtomicInteger executions = new AtomicInteger();
+		try (var config = mockStatic(BrtsFileConfig.class)) {
+			var properties = mock(BrtsFileConfig.class);
+			config.when(BrtsFileConfig::getInstance).thenReturn(properties);
+			when(properties.parseIntProperty(ShrinkBitrateBudget.MINIMUM_BITRATE_PROPERTY, 1000)).thenReturn(1000);
+			assertThatThrownBy(() -> cachedConverter(Engine.FFMPEG, executions).convert(request))
+					.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("below the configured minimum")
+					.hasMessageContaining("1000 kbps");
+		}
+		assertThat(executions).hasValue(0);
+		assertThat(request.destinationRoot().resolve(".brts-shrink/00001")).doesNotExist();
+		assertThat(request.destinationRoot().resolve("BDMV")).doesNotExist();
+		ExtractionCache.validate(request.extractionCache());
+	}
+
+	@Test
+	void explicitSkipAndManuallyConstructedZeroCapacityVideoPlanCannotExecute() throws Exception {
+		var original = request();
+		var skip = new M2tsShrinkPlanner(() -> 1000).plan(original.inventory(), "00001", original.config(), 1,
+				Engine.FFMPEG);
+		assertThat(skip.decision()).isEqualTo(M2tsShrinkPlan.Decision.VIDEO_BITRATE_BELOW_MINIMUM);
+		var manual = new M2tsShrinkPlan(skip.status(), skip.input(), skip.targetBytes(), skip.safetyReserveBytes(),
+				skip.sourceBytes(), skip.exactDroppedTransportBytes(), skip.estimatedBytesAfterPidRemoval(),
+				skip.estimatedBytesAfterAudioDownconversion(), M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED,
+				skip.retainedAudioPids(), skip.retainedSubtitlePids(), skip.removedPids(),
+				skip.plannedAudioDownconversions(), skip.audioConversionEstimates(), skip.engine(), skip.warnings());
+		AtomicInteger executions = new AtomicInteger();
+		var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> executions.incrementAndGet(), path -> {
+			throw new AssertionError("Metadata must not be read");
+		});
+		try (var config = mockStatic(BrtsFileConfig.class)) {
+			var properties = mock(BrtsFileConfig.class);
+			config.when(BrtsFileConfig::getInstance).thenReturn(properties);
+			when(properties.parseIntProperty(ShrinkBitrateBudget.MINIMUM_BITRATE_PROPERTY, 1000)).thenReturn(1000);
+			assertThatThrownBy(() -> converter.prepare(withPlan(original, skip)))
+					.isInstanceOf(IllegalArgumentException.class)
+					.hasMessageContaining("Only audio-conversion or video-conversion plans");
+			assertThatThrownBy(() -> converter.convert(withPlan(original, manual)))
+					.isInstanceOf(IllegalArgumentException.class).hasMessageContaining("0 kbps")
+					.hasMessageContaining("1000 kbps");
+		}
+		assertThat(executions).hasValue(0);
+		assertThat(original.destinationRoot()).doesNotExist();
+	}
+
+	@Test
+	void audioOnlyPreparationDoesNotConsultInvalidVideoMinimum() throws Exception {
+		var original = request();
+		var audioConfig = new M2tsShrinkConfig();
+		audioConfig.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		var plan = new M2tsShrinkPlanner(() -> {
+			throw new AssertionError("Video threshold was consulted");
+		}).plan(original.inventory(), "00001", audioConfig, 3_000_000, Engine.FFMPEG);
+		assertThat(plan.decision()).isEqualTo(M2tsShrinkPlan.Decision.AUDIO_CONVERSION_FITS_ESTIMATE);
+		var request = new M2tsConversionRequest(original.inventory(), plan, audioConfig, original.destinationRoot(),
+				null, "00001", false);
+		try (var config = mockStatic(BrtsFileConfig.class)) {
+			config.when(BrtsFileConfig::getInstance).thenThrow(new AssertionError("Video configuration was consulted"));
+			var converter = new BatchWholeM2tsConverter(Engine.FFMPEG, path -> {
+				throw new AssertionError("executed");
+			}, path -> metadata());
+			var prepared = converter.prepare(request);
+			assertThat(prepared.videoBitrateKbps()).isZero();
+			var batch = JsonMapperFactory.get().readValue(prepared.batchDescriptor().toFile(),
+					BatchRunDescriptor.class);
+			assertThat(batch.getSteps()).extracting(s -> s.getCommand()).containsExactly("m2ts-extract",
+					"audio-convert", "m2ts-create");
+		}
+	}
+
+	@Test
+	void minimumConfigurationDefaultsParsesAndRejectsOutOfRangeValues() {
+		try (var config = mockStatic(BrtsFileConfig.class, CALLS_REAL_METHODS)) {
+			var properties = mock(BrtsFileConfig.class);
+			config.when(BrtsFileConfig::getInstance).thenReturn(properties);
+			when(properties.parseIntProperty(anyString(), anyInt())).thenCallRealMethod();
+			for (String value : List.of("", "not-a-number")) {
+				when(properties.getProperty(ShrinkBitrateBudget.MINIMUM_BITRATE_PROPERTY)).thenReturn(value);
+				assertThat(ShrinkBitrateBudget.minimumBitrateKbps()).isEqualTo(1000);
+			}
+			when(properties.getProperty(ShrinkBitrateBudget.MINIMUM_BITRATE_PROPERTY)).thenReturn(null);
+			assertThat(ShrinkBitrateBudget.minimumBitrateKbps()).isEqualTo(1000);
+			for (int value : List.of(1, 750, 40_000)) {
+				when(properties.getProperty(ShrinkBitrateBudget.MINIMUM_BITRATE_PROPERTY))
+						.thenReturn(Integer.toString(value));
+				assertThat(ShrinkBitrateBudget.minimumBitrateKbps()).isEqualTo(value);
+			}
+			for (int value : List.of(-1, 0, 40_001)) {
+				when(properties.getProperty(ShrinkBitrateBudget.MINIMUM_BITRATE_PROPERTY))
+						.thenReturn(Integer.toString(value));
+				assertThatThrownBy(ShrinkBitrateBudget::minimumBitrateKbps).isInstanceOf(IllegalArgumentException.class)
+						.hasMessageContaining(ShrinkBitrateBudget.MINIMUM_BITRATE_PROPERTY)
+						.hasMessageContaining("40000");
+			}
+		}
 	}
 
 	@ParameterizedTest
@@ -419,7 +774,7 @@ class BatchWholeM2tsConverterTest {
 		Files.delete(prepared.muxDescriptor());
 		Files.delete(prepared.workspace().resolve("cache-reference.json"));
 		assertThat(converter.prepare(request).workspace()).isEqualTo(prepared.workspace());
-		var otherPlan = new M2tsShrinkPlanner().plan(request.inventory(), "00001", request.config(), 90_000,
+		var otherPlan = new M2tsShrinkPlanner().plan(request.inventory(), "00001", request.config(), 170_000,
 				Engine.FFMPEG);
 		var otherTarget = new M2tsConversionRequest(request.inventory(), otherPlan, request.config(),
 				request.destinationRoot(), null, "00001", false, request.extractionCache());
@@ -440,6 +795,14 @@ class BatchWholeM2tsConverterTest {
 		var configured = new M2tsConversionRequest(request.inventory(), request.shrinkPlan(), explicitSelection,
 				request.destinationRoot(), null, "00001", false, request.extractionCache());
 		assertThat(converter.prepare(configured).workspace()).isNotEqualTo(prepared.workspace());
+		var convertedConfig = new M2tsShrinkConfig();
+		convertedConfig
+				.setAudioDownconversions(Map.of(0x1102, M2tsShrinkConfig.AudioDownconversion.AC3_192_KBPS_STEREO));
+		var convertedPlan = new M2tsShrinkPlanner().plan(request.inventory(), "00001", convertedConfig, 1_000_000,
+				Engine.FFMPEG);
+		var convertedRequest = new M2tsConversionRequest(request.inventory(), convertedPlan, convertedConfig,
+				request.destinationRoot(), null, "00001", false, request.extractionCache());
+		assertThat(converter.prepare(convertedRequest).workspace()).isNotEqualTo(prepared.workspace());
 	}
 
 	@Test
@@ -560,7 +923,7 @@ class BatchWholeM2tsConverterTest {
 		var request = cachedRequest(false);
 		var config = new M2tsShrinkConfig();
 		config.setAudioPids(List.of());
-		var plan = new M2tsShrinkPlanner().plan(request.inventory(), "00001", config, 100_000, Engine.FFMPEG);
+		var plan = new M2tsShrinkPlanner().plan(request.inventory(), "00001", config, 150_000, Engine.FFMPEG);
 		var extraCoverage = new M2tsConversionRequest(request.inventory(), plan, config, request.destinationRoot(),
 				null, "00001", false, request.extractionCache());
 		var stalePlan = new M2tsConversionRequest(request.inventory(), request.shrinkPlan(), config,
@@ -587,7 +950,7 @@ class BatchWholeM2tsConverterTest {
 		var config = new M2tsShrinkConfig();
 		config.setAudioPids(List.of());
 		config.setSubtitlePids(List.of());
-		var plan = new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 100_000, Engine.FFMPEG);
+		var plan = new M2tsShrinkPlanner().plan(original.inventory(), "00001", config, 150_000, Engine.FFMPEG);
 		var request = new M2tsConversionRequest(original.inventory(), plan, config, original.destinationRoot(), null,
 				"00001", false, original.extractionCache());
 		var prepared = cachedConverter(Engine.FFMPEG, new AtomicInteger()).prepare(request);
@@ -674,18 +1037,39 @@ class BatchWholeM2tsConverterTest {
 				request.extractionCache());
 	}
 
+	private M2tsConversionRequest withPlan(M2tsConversionRequest request, M2tsShrinkPlan plan) {
+		return new M2tsConversionRequest(request.inventory(), plan, request.config(), request.destinationRoot(),
+				request.workspace(), request.clipId(), request.computeSha256(), request.extractionCache());
+	}
+
 	/** Deliberately invalid transport bytes: preparation must use the persisted metadata, never a transport probe. */
 	private M2tsConversionRequest cachedRequest(boolean hashes) throws IOException {
 		return cachedRequest(hashes, List.of(0x1011, 0x1102, 0x1200));
 	}
 
 	private M2tsConversionRequest cachedRequest(boolean hashes, List<Integer> selected) throws IOException {
+		return cachedRequest(hashes, selected, false, false);
+	}
+
+	private M2tsConversionRequest cachedRequest(boolean hashes, List<Integer> selected, boolean lpcm, boolean malformed)
+			throws IOException {
+		return cachedRequest(hashes, selected, lpcm, malformed, "valid");
+	}
+
+	private M2tsConversionRequest cachedRequest(boolean hashes, List<Integer> selected, boolean lpcm, boolean malformed,
+			String hashScenario) throws IOException {
 		var original = request();
 		Files.write(original.inventory().m2tsPath(), new byte[1112 * 192]);
+		var tracks = new ArrayList<>(original.inventory().tracks());
+		if (lpcm)
+			tracks.set(1, new M2tsShrinkInventory.Track(0x1102, StreamCodingType.LPCM, "eng", null, 100, 2, 48_000));
 		var inventory = new M2tsShrinkInventory(original.inventory().m2tsPath().toRealPath(),
-				original.inventory().clpiPath().toRealPath(), 1112 * 192L, original.inventory().duration90k(),
-				original.inventory().tracks());
+				original.inventory().clpiPath().toRealPath(), 1112 * 192L, original.inventory().duration90k(), tracks);
 		var info = metadata();
+		if (lpcm) {
+			info.getStreams().get(1).setCodingType(StreamCodingType.LPCM);
+			info.getStreams().get(1).setStreamTypeByte(0x80);
+		}
 		info.setSourcePath(inventory.m2tsPath().toString());
 		info.setTotalPackets(1112);
 		for (var stream : info.getStreams()) {
@@ -703,26 +1087,38 @@ class BatchWholeM2tsConverterTest {
 			String extension = stream.getCodingType().isVideo() ? "264"
 					: stream.getCodingType().isAudio() ? "dts" : "pgs";
 			String name = String.format("cached_%04x.%s", stream.getPid(), extension);
-			Files.write(directory.resolve(name), new byte[] { 1, 2, 3 });
+			byte[] data = new byte[] { 1, 2, 3 };
+			if (lpcm && stream.getPid() == 0x1102) {
+				data = new byte[964];
+				data[0] = 3;
+				data[1] = (byte) (malformed ? 0xbf : 0xc0);
+				data[2] = 0x31;
+				data[3] = 0x40;
+			}
+			Files.write(directory.resolve(name), data);
 			streams.add(new M2tsTimingManifest.StreamTiming(stream.getPid(), name, stream.getCodingType(), 90_000L,
 					null, List.of(new M2tsTimingManifest.PesTiming(0, 0, 90_000L, null)), List.of()));
 			var identity = ExtractionCache.identity(directory.resolve(name));
 			artifacts.put(name,
 					new ExtractionCache.Identity(name, identity.size(), identity.modified(), identity.fileKey()));
 		}
+		String sourceHash = !lpcm || hashScenario.equals("missing") ? null
+				: hashScenario.equals("invalid") ? "invalid"
+						: hashScenario.equals("different") ? "f".repeat(64)
+								: SourceFingerprint.sha256(inventory.m2tsPath());
 		var timing = new M2tsTimingManifest(2, inventory.m2tsPath().toString(), inventory.sourceBytes(), 90_000L,
-				streams, null, Map.of(0x1011, 1000L, 0x1102, 100L, 0x1200, 10L, 0, 2L));
+				streams, sourceHash, Map.of(0x1011, 1000L, 0x1102, 100L, 0x1200, 10L, 0, 2L));
 		M2tsTiming.write(directory.resolve("timing.json"), timing);
 		var timingIdentity = ExtractionCache.identity(directory.resolve("timing.json"));
 		artifacts.put("timing.json", new ExtractionCache.Identity("timing.json", timingIdentity.size(),
 				timingIdentity.modified(), timingIdentity.fileKey()));
 		var manifest = new ExtractionCache.Manifest(ExtractionCache.VERSION, root.toRealPath().toString(),
 				ExtractionCache.identity(inventory.m2tsPath()), ExtractionCache.identity(inventory.clpiPath()), info,
-				selected, artifacts, inventory.duration90k());
+				selected, artifacts, inventory.duration90k(), sourceHash);
 		ExtractionCache.write(directory.resolve(ExtractionCache.FILE_NAME), manifest);
 		var reference = ExtractionCache.reference(directory.resolve(ExtractionCache.FILE_NAME));
 		ExtractionCache.validate(reference);
-		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", original.config(), 100_000, Engine.FFMPEG);
+		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", original.config(), 180_000, Engine.FFMPEG);
 		return new M2tsConversionRequest(inventory, plan, original.config(), root, null, "00001", hashes, reference);
 	}
 
@@ -733,9 +1129,9 @@ class BatchWholeM2tsConverterTest {
 		Files.createDirectories(clpi.getParent());
 		Files.write(source, new byte[192]);
 		Files.write(clpi, new byte[1]);
-		var inventory = new M2tsShrinkInventory(source, clpi, 2_000_000, 900_000, List.of(
+		var inventory = new M2tsShrinkInventory(source, clpi, 2_000_000, 90_000, List.of(
 				new M2tsShrinkInventory.Track(0x1011, StreamCodingType.H264_AVC, null, null, 1000),
-				new M2tsShrinkInventory.Track(0x1102, StreamCodingType.DTS, "eng", null, 100),
+				new M2tsShrinkInventory.Track(0x1102, StreamCodingType.DTS, "eng", null, 100, 2, 48_000),
 				new M2tsShrinkInventory.Track(0x1200, StreamCodingType.PRESENTATION_GRAPHICS, "fra", null, 10)));
 		var config = new M2tsShrinkConfig();
 		var plan = new M2tsShrinkPlanner().plan(inventory, "00001", config, 1_000_000, Engine.FFMPEG);
@@ -749,7 +1145,10 @@ class BatchWholeM2tsConverterTest {
 
 	private M2tsInfo metadata() {
 		var info = new M2tsInfo();
-		info.setStreams(List.of(stream(0x1011, StreamCodingType.H264_AVC), stream(0x1102, StreamCodingType.DTS),
+		var audio = stream(0x1102, StreamCodingType.DTS);
+		audio.setChannels(2);
+		audio.setSampleRateHz(48_000);
+		info.setStreams(List.of(stream(0x1011, StreamCodingType.H264_AVC), audio,
 				stream(0x1200, StreamCodingType.PRESENTATION_GRAPHICS)));
 		return info;
 	}
@@ -773,6 +1172,11 @@ class BatchWholeM2tsConverterTest {
 	}
 
 	private M2tsShrinkPlan budgetPlan(M2tsShrinkInventory inventory, long target) {
-		return new M2tsShrinkPlanner().plan(inventory, "00001", new M2tsShrinkConfig(), target, Engine.FFMPEG);
+		long reserve = target / 50 + (target % 50 == 0 ? 0 : 1);
+		return new M2tsShrinkPlan("PLANNED",
+				new M2tsShrinkPlan.M2tsShrinkInput("source.m2ts", "source.clpi", "00001", inventory.duration90k()),
+				target, reserve, inventory.sourceBytes(), 0, inventory.sourceBytes(), inventory.sourceBytes(),
+				M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED, List.of(0x1102), List.of(), List.of(), Map.of(),
+				Map.of(), Engine.FFMPEG, List.of());
 	}
 }

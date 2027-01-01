@@ -42,6 +42,7 @@ import org.brts.lowlevel.model.mpls.MoviePlaylist;
 import org.brts.lowlevel.model.mpls.PlayItem;
 import org.brts.lowlevel.model.mpls.PlayMark;
 import org.brts.lowlevel.popupmenu.PopupMenuConfig;
+import org.brts.lowlevel.popupmenu.PopupMenuGenerator;
 import org.brts.lowlevel.popupmenu.PopupMenuConfig.BackgroundLayer;
 import org.brts.lowlevel.popupmenu.PopupMenuConfig.PageBackgrounds;
 import org.junit.jupiter.api.Test;
@@ -155,7 +156,7 @@ class MkvToPlaylistConverterBuildPlaylistTest {
 
 	private MoviePlaylist invokeBuildPlaylist(String clipName, ClipInfo clipInfo, long durationMs) throws Exception {
 		Method method = MkvToPlaylistConverter.class.getDeclaredMethod("buildPlaylist", String.class, ClipInfo.class,
-				long.class, org.brts.lowlevel.popupmenu.PopupMenuGenerator.Result.class, String.class);
+				long.class, PopupMenuGenerator.Result.class, String.class);
 		method.setAccessible(true);
 		try {
 			return (MoviePlaylist) method.invoke(converter, clipName, clipInfo, durationMs, null, null);

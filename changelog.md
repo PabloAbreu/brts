@@ -22,3 +22,14 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Improved parsing and handling of PMT, playlist, BDJO, and MovieObject data.
 - Fixed issues involving frame rates, paths, streams, and generated files.
 - Consolidated formatting and license-plugin fixes, preview refactoring, and shrink workflow follow-ups.
+
+## [0.0.4] - 2027-01-01
+
+### Added
+- Audio conversion utilities for TrueHD, AC-3, DTS, and LPCM, plus LPCM and audio downgrade support in shrinking workflows.
+- ATC/STC parsing and writing for CLPI, including experimental ATC delta and seamless branching support.
+- Persistent logs under `~/.brts/logs`, conversion progress reporting, and two-step `disc-shrink` runs.
+
+### Fixed
+- Fixed subtitle demultiplexing with tsMuxeR 4+ and several M2TS shrink and audio downgrade issues.
+- Fixed DTS downgrade/detection, audio and video conversion constraints, and reduction-budget calculations.

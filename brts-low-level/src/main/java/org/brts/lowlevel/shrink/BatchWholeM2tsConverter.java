@@ -34,29 +34,31 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 import org.brts.common.json.JsonMapperFactory;
+import org.brts.common.m2ts.BlurayLpcmInspector;
 import org.brts.common.m2ts.ExtractionCache;
 import org.brts.common.m2ts.M2tsParser;
 import org.brts.common.m2ts.SourceFingerprint;
 import org.brts.common.m2ts.TargetRootWorkspace;
-import org.brts.lowlevel.m2ts.M2tsStreamSupport;
 import org.brts.common.m2ts.model.M2tsDescriptor;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.utils.Extensions;
+import org.brts.common.video.FrameRate;
 import org.brts.lowlevel.batch.BatchArgument;
 import org.brts.lowlevel.batch.BatchRunDescriptor;
 import org.brts.lowlevel.batch.BatchStep;
+import org.brts.lowlevel.m2ts.M2tsStreamSupport;
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 
 import lombok.extern.slf4j.Slf4j;
-
-import org.brts.common.video.FrameRate;
 
 /** Engine-independent, metadata-only batch preparation. Execution belongs to the calling layer. */
 @Slf4j
@@ -97,8 +99,10 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		var inventory = Objects.requireNonNull(request.inventory());
 		var plan = Objects.requireNonNull(request.shrinkPlan());
 		var config = Objects.requireNonNull(request.config());
-		if (plan.decision() != M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED) {
-			throw new IllegalArgumentException("Only VIDEO_CONVERSION_REQUIRED can execute");
+		boolean videoConversion = plan.decision() == M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED;
+		boolean audioOnlyConversion = plan.decision() == M2tsShrinkPlan.Decision.AUDIO_CONVERSION_FITS_ESTIMATE;
+		if (!videoConversion && !audioOnlyConversion) {
+			throw new IllegalArgumentException("Only audio-conversion or video-conversion plans can execute");
 		}
 		if (request.clipId() == null || !request.clipId().matches("[0-9]{5}")) {
 			throw new IllegalArgumentException("clipId must contain exactly five digits");
@@ -106,9 +110,12 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		log.debug("Validating request for clip ID {}", request.clipId());
 		config.validate(inventory);
 		log.debug("Preparing conversion for clip ID {}", request.clipId());
-		if (nonempty(config.getAudioDowngrades()) || nonempty(config.getMinimumAudioBitrateKbps())
-				|| nonempty(config.getFixedAudioBitrateKbps()) || !plan.plannedAudioDowngrades().isEmpty()) {
-			throw new IllegalArgumentException("Audio transformations and bitrate hints are unsupported for execution");
+		if (!plan.plannedAudioDownconversions()
+				.equals(config.getAudioDownconversions() == null ? Map.of() : config.getAudioDownconversions())) {
+			throw new IllegalArgumentException("Shrink plan audio downconversions do not match request config");
+		}
+		if (audioOnlyConversion && plan.plannedAudioDownconversions().isEmpty()) {
+			throw new IllegalArgumentException("Audio-only conversion plan has no configured audio conversions");
 		}
 		Path source = inventory.m2tsPath().toRealPath();
 		Path sourceClpi = inventory.clpiPath().toRealPath();
@@ -154,7 +161,7 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 			if (track.codingType() == null || track.codingType().isMenu()) {
 				throw new IllegalArgumentException("Unknown/interactive streams are unsupported");
 			}
-			if (retained.contains(track.pid())
+			if (retained.contains(track.pid()) && track.codingType() != StreamCodingType.LPCM
 					&& !M2tsStreamSupport.SUPPORTED_SHRINK_TYPES.contains(track.codingType())) {
 				throw new IllegalArgumentException("Unsupported retained codec: " + track.codingType());
 			}
@@ -165,7 +172,48 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		if (cache != null) {
 			validateCacheRequest(cache, request, source, sourceClpi, outputRoot, retained);
 		}
-		int bitrate = ShrinkBitrateBudget.calculate(inventory, plan, retained);
+		boolean retainsLpcm = retained.stream()
+				.anyMatch(pid -> inventory.track(pid).codingType() == StreamCodingType.LPCM);
+		boolean convertsLpcm = retained.stream()
+				.anyMatch(pid -> inventory.track(pid).codingType() == StreamCodingType.LPCM
+						&& config.getAudioDownconversions() != null
+						&& config.getAudioDownconversions().containsKey(pid));
+		if (convertsLpcm && cache == null)
+			throw new IOException("LPCM conversion requires a validated extraction cache for full timeline inspection");
+		if (convertsLpcm) {
+			for (int pid : retained) {
+				if (inventory.track(pid).codingType() != StreamCodingType.LPCM
+						|| !config.getAudioDownconversions().containsKey(pid))
+					continue;
+				var timing = cache.timing().streams().stream().filter(s -> s.pid() == pid).findFirst()
+						.orElseThrow(() -> new IOException("Missing LPCM timing for PID " + pid));
+				var inspected = BlurayLpcmInspector.inspect(cache.directory().resolve(timing.fileName()), timing);
+				var format = inspected.format();
+				var track = inventory.track(pid);
+				var cachedStream = cache.manifest().info().getStreams().stream().filter(s -> s.getPid() == pid)
+						.findFirst().orElseThrow(() -> new IOException("Missing cached LPCM metadata for PID " + pid));
+				if (format.bitsPerSample() == 20
+						|| !Set.of(BlurayLpcmInspector.Layout.STEREO, BlurayLpcmInspector.Layout.FIVE_ONE,
+								BlurayLpcmInspector.Layout.SEVEN_ONE).contains(format.layout())
+						|| !Objects.equals(track.channels(), format.channels())
+						|| !Objects.equals(track.sampleRateHz(), format.sampleRateHz())
+						|| !Objects.equals(cachedStream.getChannels(), format.channels())
+						|| !Objects.equals(cachedStream.getSampleRateHz(), format.sampleRateHz())
+						|| format.channels() < config.getAudioDownconversions().get(pid).getChannels())
+					throw new IOException(
+							"Unsupported or inconsistent LPCM conversion format for PID " + pid + ": " + format);
+			}
+			ExtractionCache.validate(request.extractionCache());
+		}
+		int bitrate = videoConversion ? ShrinkBitrateBudget.availableBitrateKbps(inventory, plan, retained) : 0;
+		if (videoConversion) {
+			int minimum = ShrinkBitrateBudget.minimumBitrateKbps();
+			if (bitrate < minimum && plan.plannedAudioDownconversions().isEmpty()) {
+				throw new IllegalArgumentException(
+						"Calculated video bitrate " + bitrate + " kbps is below the configured minimum " + minimum
+								+ " kbps; keep the original M2TS/CLPI pair unchanged");
+			}
+		}
 		log.debug("Calculated bitrate for clip ID {}: {}", request.clipId(), bitrate);
 		M2tsInfo info = cache == null ? metadataReader.read(source) : cache.manifest().info();
 		if (info.getStreams() == null || info.getStreams().size() != inventory.tracks().size()) {
@@ -201,8 +249,10 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 		descriptor.setSourceClpiSha256(sourceClpiSha256);
 		descriptor.setTimingManifest(extracted.resolve(M2tsTimingManifest.FILE_NAME).toString());
 		descriptor.setExtractionCacheReference(request.extractionCache());
-		descriptor.setMaximumOutputBytes(plan.targetBytes());
+		descriptor.setMaximumOutputBytes(request.effectiveMaximumOutputBytes());
 		List<M2tsDescriptor.StreamEntry> streams = new ArrayList<>();
+		List<BatchStep> audioConversionSteps = new ArrayList<>();
+		Map<Integer, String> convertedAudioFiles = new TreeMap<>();
 		Path videoInput = null;
 		Path videoOutput = null;
 		String sourceFrameRate = null;
@@ -227,8 +277,10 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 				}
 				videoInput = file;
 				sourceFrameRate = FrameRate.parse(metadata.getFrameRateFps().toString()).toString();
-				videoOutput = converted.resolve(name);
-				file = videoOutput;
+				if (videoConversion) {
+					videoOutput = converted.resolve(name);
+					file = videoOutput;
+				}
 			}
 			var entry = new M2tsDescriptor.StreamEntry();
 			entry.setFile(file.toString());
@@ -240,15 +292,49 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 			entry.setChannels(metadata.getChannels());
 			entry.setSampleRateHz(metadata.getSampleRateHz());
 			entry.setBitrateKbps(metadata.getBitrateKbps());
+			var downconversion = config.getAudioDownconversions() == null ? null
+					: config.getAudioDownconversions().get(pid);
+			if (downconversion != null) {
+				String extension = downconversion == M2tsShrinkConfig.AudioDownconversion.DTS ? "dts" : "ac3";
+				Path outputAudio = converted.resolve(String.format("audio_pid_%04x.%s", pid, extension));
+				convertedAudioFiles.put(pid, outputAudio.toString());
+				Path audioMetadata = converted.resolve(String.format("audio_pid_%04x.json", pid));
+				entry.setFile(outputAudio.toString());
+				entry.setSourceStreamTypeByte(metadata.getStreamTypeByte());
+				entry.setAudioConversionMode(downconversion.name());
+				entry.setStreamTypeByte(downconversion.getStreamTypeByte());
+				entry.setAudioMetadataFile(audioMetadata.toString());
+				if (downconversion.getChannels() != null) {
+					entry.setChannels(downconversion.getChannels());
+					entry.setSampleRateHz(48_000);
+				}
+				entry.setBitrateKbps(downconversion.getBitrateKbps());
+				if (downconversion == M2tsShrinkConfig.AudioDownconversion.TRUEHD_AC3_CORE) {
+					entry.setChannels(null);
+					entry.setSampleRateHz(null);
+					entry.setBitrateKbps(null);
+				}
+				if (track.codingType() == StreamCodingType.LPCM) {
+					audioConversionSteps.add(step("audio-convert", "--input", source, "--input-pid", pid, "--output",
+							outputAudio, "--mode", downconversion.name(), "--metadata-output", audioMetadata,
+							"--resume-generated-output", null));
+				} else {
+					audioConversionSteps.add(step("audio-convert", "--input", extracted.resolve(name), "--output",
+							outputAudio, "--mode", downconversion.name(), "--metadata-output", audioMetadata,
+							"--resume-generated-output", null));
+				}
+			}
 			streams.add(entry);
 		}
 		descriptor.setStreams(streams);
 		Path mux = work.resolve("m2ts-descriptor.json");
 		Path batch = work.resolve("batch-run.json");
 		Path referenceFile = work.resolve("cache-reference.json");
+		Path videoBudgetFile = work.resolve("video-budget.json");
 		// Do not follow a pre-existing metadata symlink/hardlink into source media or another workspace.
 		if (Files.exists(mux, LinkOption.NOFOLLOW_LINKS) || Files.exists(batch, LinkOption.NOFOLLOW_LINKS)
-				|| cache != null && Files.exists(referenceFile, LinkOption.NOFOLLOW_LINKS)) {
+				|| cache != null && Files.exists(referenceFile, LinkOption.NOFOLLOW_LINKS)
+				|| Files.exists(videoBudgetFile, LinkOption.NOFOLLOW_LINKS)) {
 			throw new IOException(
 					"Preparation descriptors already exist; execute/resume the existing batch or use a new workspace");
 		}
@@ -267,9 +353,19 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 							String.join(",", retained.stream().map(String::valueOf).toList()), "--preserve-timing",
 							null));
 		}
-		steps.add(step("video-convert", "--input", videoInput, "--output", videoOutput, "--codec",
-				primaryVideo.codingType().name(), "--engine", engine.name(), "--bitrate-kbps", bitrate,
-				"--source-frame-rate", sourceFrameRate, "--overwrite", null));
+		steps.addAll(audioConversionSteps);
+		if (videoConversion) {
+			BatchStep videoStep = step("video-convert", "--input", videoInput, "--output", videoOutput, "--codec",
+					primaryVideo.codingType().name(), "--engine", engine.name(), "--bitrate-kbps", bitrate,
+					"--source-frame-rate", sourceFrameRate, "--overwrite", null);
+			if (!convertedAudioFiles.isEmpty()) {
+				videoStep = step("video-convert", "--input", videoInput, "--output", videoOutput, "--codec",
+						primaryVideo.codingType().name(), "--engine", engine.name(), "--bitrate-kbps", bitrate,
+						"--source-frame-rate", sourceFrameRate, "--overwrite", null, "--shrink-budget",
+						videoBudgetFile);
+			}
+			steps.add(videoStep);
+		}
 		steps.add(step("m2ts-create", "--descriptor", mux, "--output", output.getParent(), "--clpi", clpi.getParent()));
 		job.setSteps(steps);
 		// All request/cache/path validation above is read-only, including for nonexistent legacy output roots.
@@ -289,10 +385,16 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 			writeNew(outputRoot, referenceFile, request.extractionCache());
 		}
 		writeNew(outputRoot, mux, descriptor);
+		if (videoConversion && !convertedAudioFiles.isEmpty()) {
+			writeNew(outputRoot, videoBudgetFile,
+					ShrinkVideoBudget.create(inventory, plan, retained, convertedAudioFiles));
+		}
 		writeNew(outputRoot, batch, job);
 		return new M2tsConversionPlan(engine, plan.targetBytes(), bitrate, batch, mux, output, clpi, work, List.of(
-				"Budget reserves planner safety, retained nonvideo packet bytes, 2% fresh mux overhead and 192/184 video expansion.",
-				"Final size is authoritative; no automatic retry. tsMuxeR is required at execution; workspace is retained."));
+				"Budget reserves planner safety, copied nonvideo source packet bytes, 2% fresh mux overhead and 192/184 video expansion; converted audio frames include PES headers and per-frame packet rounding before video encoding.",
+				"Planning target=" + plan.targetBytes() + " bytes; hard output ceiling="
+						+ request.effectiveMaximumOutputBytes()
+						+ " bytes. No automatic retry. tsMuxeR is required at execution; workspace is retained."));
 	}
 
 	@Override
@@ -303,14 +405,11 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 			throw new IOException("Batch did not publish the M2TS/CLPI pair");
 		}
 		long size = Files.size(plan.outputPath());
-		if (size <= 0 || size > plan.targetBytes()) {
-			throw new IOException("Published output violates target byte limit");
+		if (size <= 0 || size > request.effectiveMaximumOutputBytes()) {
+			throw new IOException("Published output violates maximum output byte limit: " + size + " bytes, limit="
+					+ request.effectiveMaximumOutputBytes());
 		}
 		return new M2tsConversionResult(plan.outputPath(), plan.outputClpi(), size, plan);
-	}
-
-	private static boolean nonempty(java.util.Map<?, ?> map) {
-		return map != null && !map.isEmpty();
 	}
 
 	private static void validateCacheRequest(ExtractionCache.Validated cache, M2tsConversionRequest request,
@@ -356,15 +455,18 @@ public final class BatchWholeM2tsConverter implements WholeM2tsConverter {
 	}
 
 	private record JobKey(ExtractionCache.Reference reference, long targetBytes, Engine engine, int bitrateKbps,
-			boolean computeSha256, List<Integer> audioPids, List<Integer> subtitlePids) {
+			boolean videoConversion, boolean computeSha256, long maximumOutputBytes, List<Integer> audioPids,
+			List<Integer> subtitlePids, Map<Integer, M2tsShrinkConfig.AudioDownconversion> audioDownconversions) {
 	}
 
 	private String jobKey(M2tsConversionRequest request, int bitrate) throws IOException {
 		var config = request.config();
 		var key = new JobKey(request.extractionCache(), request.shrinkPlan().targetBytes(), engine, bitrate,
-				request.computeSha256(),
+				request.shrinkPlan().decision() == M2tsShrinkPlan.Decision.VIDEO_CONVERSION_REQUIRED,
+				request.computeSha256(), request.effectiveMaximumOutputBytes(),
 				config.getAudioPids() == null ? null : config.getAudioPids().stream().sorted().toList(),
-				config.getSubtitlePids() == null ? null : config.getSubtitlePids().stream().sorted().toList());
+				config.getSubtitlePids() == null ? null : config.getSubtitlePids().stream().sorted().toList(),
+				config.getAudioDownconversions() == null ? Map.of() : new TreeMap<>(config.getAudioDownconversions()));
 		try {
 			// Hash only the small pinned job metadata, never media bytes unless explicitly requested above.
 			return HexFormat.of().formatHex(

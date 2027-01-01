@@ -30,9 +30,10 @@ import org.brts.common.model.StreamCodingType;
 /** Shared codec support policy for M2TS shrink and preservation workflows. */
 public final class M2tsStreamSupport {
 	public static final Set<StreamCodingType> SUPPORTED_SHRINK_TYPES = Set.of(StreamCodingType.H264_AVC,
-			StreamCodingType.H265_HEVC, StreamCodingType.DOLBY_AC3, StreamCodingType.DOLBY_AC3_PLUS,
-			StreamCodingType.DOLBY_TRUEHD, StreamCodingType.DTS, StreamCodingType.DTS_HD,
-			StreamCodingType.DTS_HD_MASTER_AUDIO, StreamCodingType.DTS_EXPRESS, StreamCodingType.PRESENTATION_GRAPHICS);
+			StreamCodingType.H265_HEVC, StreamCodingType.LPCM, StreamCodingType.DOLBY_AC3,
+			StreamCodingType.DOLBY_AC3_PLUS, StreamCodingType.DOLBY_TRUEHD, StreamCodingType.DTS,
+			StreamCodingType.DTS_HD, StreamCodingType.DTS_HD_MASTER_AUDIO, StreamCodingType.DTS_EXPRESS,
+			StreamCodingType.PRESENTATION_GRAPHICS);
 
 	private M2tsStreamSupport() {
 	}

@@ -25,6 +25,7 @@ package org.brts.lowlevel.parser;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +35,9 @@ import org.brts.common.io.BinaryReader;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.model.Timestamp;
 import org.brts.lowlevel.model.clpi.ClipInfo;
+import org.brts.lowlevel.model.clpi.ClipInfo.AtcDelta;
+import org.brts.lowlevel.model.clpi.ClipInfo.AtcSequence;
+import org.brts.lowlevel.model.clpi.ClipInfo.StcSequence;
 import org.brts.lowlevel.model.clpi.ClipStream;
 import org.brts.lowlevel.model.clpi.EpMap;
 
@@ -60,7 +64,6 @@ public class ClipInfoParser implements BinaryParser<ClipInfo> {
 	 * Absolute byte offset where the ClipInfo section always starts (8 bytes magic/version + 20 bytes offsets + 12
 	 * bytes reserved).
 	 */
-	@SuppressWarnings("unused")
 	private static final int CLIP_INFO_START = 40;
 
 	@Override
@@ -107,6 +110,11 @@ public class ClipInfoParser implements BinaryParser<ClipInfo> {
 		long clipInfoSectionLength = r.readUnsignedInt();
 		log.debug("sequenceInfoOffset={}, programInfoOffset={}, cpiOffset={}, clipInfoSectionLength={}",
 				hex(sequenceInfoOffset), hex(programInfoOffset), hex(cpiOffset), hex(clipInfoSectionLength));
+		long clipInfoEnd = r.getPosition() + clipInfoSectionLength;
+		if (clipInfoSectionLength < 146 || clipInfoEnd > sequenceInfoOffset) {
+			throw new ParseException(
+					"Invalid CLPI ClipInfo length " + clipInfoSectionLength + " at offset " + hex(CLIP_INFO_START));
+		}
 		r.skip(2); // reserved
 
 		int clipStreamType = r.readUnsignedByte();
@@ -116,6 +124,7 @@ public class ClipInfoParser implements BinaryParser<ClipInfo> {
 
 		// 31 reserved bits + 1 is_atc_delta bit
 		long flags = r.readUnsignedInt();
+		// is_atc_delta a.k.a. IsCC5 (continuation condition with value 5)
 		clipInfo.setAtcDelta((flags & 1) != 0);
 
 		long tsRecordingRate = r.readUnsignedInt();
@@ -123,15 +132,36 @@ public class ClipInfoParser implements BinaryParser<ClipInfo> {
 		long numSourcePackets = r.readUnsignedInt();
 		clipInfo.setNumSourcePackets(numSourcePackets);
 
-		// Skip the rest of ClipInfo section (128 reserved bytes, ts_type_info, etc.)
-		long clipInfoContentRead = 2 + 1 + 1 + 4 + 4 + 4; // 16 bytes read after section
-															// length
-		r.skip(clipInfoSectionLength - clipInfoContentRead);
+		r.skip(128); // reserved
+		int tsTypeLength = r.readUnsignedShort();
+		requireClipInfoBytes(r, clipInfoEnd, tsTypeLength, "TS type info");
+		if (tsTypeLength != 0 && tsTypeLength < 5) {
+			throw new ParseException(
+					"Invalid CLPI TS type info length " + tsTypeLength + " at offset " + hex(r.getPosition() - 2));
+		}
+		r.skip(tsTypeLength);
+		if (clipInfo.isAtcDelta()) {
+			requireClipInfoBytes(r, clipInfoEnd, 2, "ATC delta count");
+			r.skip(1); // reserved
+			int count = r.readUnsignedByte();
+			List<AtcDelta> deltas = new ArrayList<>(count);
+			for (int i = 0; i < count; i++) {
+				requireClipInfoBytes(r, clipInfoEnd, 14, "ATC delta record " + i);
+				AtcDelta delta = new AtcDelta();
+				delta.setDelta(r.readUnsignedInt());
+				delta.setFileId(readDeltaAscii(r, 5, "file ID", i));
+				delta.setFileCode(readDeltaAscii(r, 4, "file code", i));
+				r.skip(1); // reserved
+				deltas.add(delta);
+			}
+			clipInfo.setAtcDeltas(deltas);
+		}
+		r.skip(clipInfoEnd - r.getPosition()); // includes optional font info
 
 		// --- SequenceInfo section ---
 		long currentPos = r.getPosition();
 		r.skip(sequenceInfoOffset - currentPos);
-		readSequenceInfo(r, clipInfo);
+		readSequenceInfo(r, clipInfo, programInfoOffset);
 
 		// --- ProgramInfo section ---
 		currentPos = r.getPosition();
@@ -152,39 +182,84 @@ public class ClipInfoParser implements BinaryParser<ClipInfo> {
 		return "0x" + Long.toHexString(value);
 	}
 
+	private void requireClipInfoBytes(BinaryReader r, long end, int bytes, String field) throws ParseException {
+		if (end - r.getPosition() < bytes) {
+			throw new ParseException("Truncated CLPI ClipInfo " + field + " at offset " + hex(r.getPosition()));
+		}
+	}
+
+	private String readDeltaAscii(BinaryReader r, int length, String field, int index) throws IOException {
+		byte[] bytes = r.readBytes(length);
+		for (byte b : bytes) {
+			if ((b & 0x80) != 0) {
+				throw new ParseException("Non-ASCII CLPI ATC delta " + index + " " + field + " at offset "
+						+ hex(r.getPosition() - length));
+			}
+		}
+		return new String(bytes, StandardCharsets.US_ASCII);
+	}
+
 	// -------------------------------------------------------------------------
 	// SequenceInfo
 	// -------------------------------------------------------------------------
 
-	@SuppressWarnings("unused")
-	private void readSequenceInfo(BinaryReader r, ClipInfo clipInfo) throws IOException {
+	private void readSequenceInfo(BinaryReader r, ClipInfo clipInfo, long programInfoOffset) throws IOException {
 		long sectionLength = r.readUnsignedInt();
+		long sectionEnd = r.getPosition() + sectionLength;
+		if (sectionEnd > programInfoOffset || sectionLength < 2) {
+			throw new ParseException(
+					"Invalid CLPI SequenceInfo length " + sectionLength + " at offset " + hex(r.getPosition() - 4));
+		}
 		r.skip(1); // reserved
 		int numAtcSeq = r.readUnsignedByte();
 		log.debug("readSequenceInfo: numAtcSeq={}", numAtcSeq);
 
+		List<AtcSequence> atcSequences = new ArrayList<>();
 		long firstStart = 0;
 		long lastEnd = 0;
+		long summedDuration = 0;
+		boolean foundStc = false;
 		for (int a = 0; a < numAtcSeq; a++) {
-			long spnAtcStart = r.readUnsignedInt();
+			requireSequenceBytes(r, sectionEnd, 6, "ATC sequence " + a);
+			AtcSequence atc = new AtcSequence();
+			atc.setSpnAtcStart(r.readUnsignedInt());
 			int numStcSeq = r.readUnsignedByte();
-			int offsetStcId = r.readUnsignedByte();
+			atc.setOffsetStcId(r.readUnsignedByte());
+			List<StcSequence> stcSequences = new ArrayList<>();
 			for (int s = 0; s < numStcSeq; s++) {
-				int pcrPid = r.readUnsignedShort();
-				long spnStcStart = r.readUnsignedInt();
+				requireSequenceBytes(r, sectionEnd, 14, "STC sequence " + a + "." + s);
+				StcSequence stc = new StcSequence();
+				stc.setPcrPid(r.readUnsignedShort());
+				stc.setSpnStcStart(r.readUnsignedInt());
 				long presentationStartTime = r.readUnsignedInt(); // 45 kHz
 				long presentationEndTime = r.readUnsignedInt(); // 45 kHz
+				stc.setPresentationStartTime45kHz(presentationStartTime);
+				stc.setPresentationEndTime45kHz(presentationEndTime);
+				stcSequences.add(stc);
 				log.debug("  stc_seq[{}.{}]: start={}({}s), end={}({}s)", a, s, presentationStartTime,
 						presentationStartTime / 45000.0, presentationEndTime, presentationEndTime / 45000.0);
-				if (a == 0 && s == 0) {
+				if (!foundStc) {
 					firstStart = presentationStartTime;
+					foundStc = true;
 				}
 				lastEnd = presentationEndTime;
+				summedDuration += (presentationEndTime - presentationStartTime) & 0xFFFF_FFFFL;
 			}
+			atc.setStcSequences(stcSequences);
+			atcSequences.add(atc);
 		}
+		r.skip(sectionEnd - r.getPosition());
+		clipInfo.setAtcSequences(atcSequences);
 		clipInfo.setTsRecordingStartPts(Timestamp.ofTicks(firstStart * 2)); // 45 kHz → 90 kHz
 		clipInfo.setTsRecordingEndPts(Timestamp.ofTicks(lastEnd * 2));
-		clipInfo.setDuration(Timestamp.ofTicks((lastEnd - firstStart) * 2));
+		// Keep the legacy span where possible; clock resets or wraparound can make it negative.
+		clipInfo.setDuration(Timestamp.ofTicks((lastEnd >= firstStart ? lastEnd - firstStart : summedDuration) * 2));
+	}
+
+	private void requireSequenceBytes(BinaryReader r, long sectionEnd, int bytes, String field) throws ParseException {
+		if (sectionEnd - r.getPosition() < bytes) {
+			throw new ParseException("Truncated CLPI SequenceInfo " + field + " at offset " + hex(r.getPosition()));
+		}
 	}
 
 	// -------------------------------------------------------------------------

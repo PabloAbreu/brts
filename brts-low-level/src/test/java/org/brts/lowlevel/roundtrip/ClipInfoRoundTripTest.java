@@ -33,6 +33,7 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.List;
 
+import org.assertj.core.data.Offset;
 import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.model.Timestamp;
@@ -71,8 +72,7 @@ class ClipInfoRoundTripTest {
 		assertThat(reparsed.getApplicationType()).isEqualTo(original.getApplicationType());
 
 		// Verify duration (within 1 tick rounding due to 45↔90 kHz conversion)
-		assertThat(reparsed.getDuration().getTicks()).isCloseTo(original.getDuration().getTicks(),
-				org.assertj.core.data.Offset.offset(2L));
+		assertThat(reparsed.getDuration().getTicks()).isCloseTo(original.getDuration().getTicks(), Offset.offset(2L));
 
 		// Verify streams
 		assertThat(reparsed.getStreams()).hasSize(original.getStreams().size());

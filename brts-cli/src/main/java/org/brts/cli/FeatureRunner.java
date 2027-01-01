@@ -27,6 +27,7 @@ import java.io.File;
 import java.io.PrintStream;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.util.Arrays;
 
 import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.validation.DescriptorValidationException;
@@ -145,7 +146,7 @@ public abstract class FeatureRunner<O extends BaseOptions> {
 	public void run(String[] args) throws Exception {
 
 		boolean noExitOnFailure = isExitOnFailureSuppressed(args);
-		if (hasArgument(args, "--help") && java.util.Arrays.stream(args).allMatch(arg -> "--help".equals(arg)
+		if (hasArgument(args, "--help") && Arrays.stream(args).allMatch(arg -> "--help".equals(arg)
 				|| BaseOptions.OPTION_NO_BANNER.equals(arg) || BaseOptions.OPTION_NO_EXIT_ON_FAILURE.equals(arg))) {
 			printUsage(System.err);
 			return;
@@ -157,6 +158,7 @@ public abstract class FeatureRunner<O extends BaseOptions> {
 			CmdLineParser parser = new FeatureRunnerCmdLineParser(opts);
 			parser.parseArgument(args);
 		} catch (CmdLineException e) {
+			log.debug("Argument parsing failed for {}", getCommandName(), e);
 			System.err.println(getCommandName() + ": " + e.getMessage());
 			printUsage(System.err);
 			if (opts.isErrorDetails()) {
@@ -172,6 +174,7 @@ public abstract class FeatureRunner<O extends BaseOptions> {
 		try {
 			validateOptions(opts);
 		} catch (DescriptorValidationException e) {
+			log.debug("Argument validation failed for {}", getCommandName(), e);
 			System.err.println(getCommandName() + ": " + e.getMessage());
 			if (opts.isErrorDetails()) {
 				e.printStackTrace();

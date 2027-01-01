@@ -25,6 +25,7 @@ package org.brts.cli.high;
 
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -34,6 +35,7 @@ import org.brts.cli.BaseOptions;
 import org.brts.cli.FeatureRunner;
 import org.brts.cli.JsonInputOption;
 import org.brts.cli.LevelDispatcher;
+import org.brts.cli.low.BatchRunCli;
 import org.brts.cli.OrchestratorOptions;
 import org.brts.common.mkv.MkvSourceMediaParser;
 import org.brts.common.utils.BrtsFileConfig;
@@ -158,7 +160,7 @@ public class HighLevelCli {
 		@Option(name = "--output", required = true, usage = "Separate target disc root")
 		Path output;
 
-		@JsonInputOption(name = "--descriptor", usage = "Optional stream-language preference JSON descriptor")
+		@JsonInputOption(name = "--descriptor", usage = "Optional JSON descriptor for stream-language preferences and ordered audio downgrade rules")
 		DiscShrinkDescriptor descriptor;
 
 		@Positive(message = "--target-bytes must be positive")
@@ -167,6 +169,12 @@ public class HighLevelCli {
 
 		@Option(name = "--engine", usage = "Video conversion engine (FFMPEG, NVENCC, VCEENCC, QSVENCC)")
 		Engine engine;
+
+		@Option(name = "--dry-run", usage = "Inventory and validate the shrink plan, then save it without copying or reducing files")
+		boolean dryRun;
+
+		@Option(name = "--resume", usage = "Load the saved --dry-run plan and execute it without inventory or disc-level replanning")
+		boolean resume;
 	}
 
 	public static class DiscShrink extends FeatureRunner<DiscShrinkOptions> {
@@ -188,16 +196,21 @@ public class HighLevelCli {
 							BrtsFileConfig.getInstance().propertyOrDefault("brts.video.converter.engine", "ffmpeg"));
 			DiscShrinkOrchestrator orchestrator = new DiscShrinkOrchestrator(descriptor -> {
 				try {
-					new org.brts.cli.low.BatchRunCli.Run().runDescriptor(descriptor, false);
-				} catch (java.io.IOException e) {
+					new BatchRunCli.Run().runDescriptor(descriptor, false);
+				} catch (IOException e) {
 					throw e;
 				} catch (Exception e) {
-					throw new java.io.IOException("Disc-shrink conversion batch failed: " + descriptor, e);
+					throw new IOException("Disc-shrink conversion batch failed: " + descriptor, e);
 				}
 			});
 			var result = orchestrator.shrink(opts.input, opts.output,
-					opts.descriptor == null ? new DiscShrinkDescriptor() : opts.descriptor, opts.targetBytes, engine);
-			System.out.println("Disc shrink complete: " + result.actualBytes() + " bytes at " + result.output());
+					opts.descriptor == null ? new DiscShrinkDescriptor() : opts.descriptor, opts.targetBytes, engine,
+					opts.dryRun, opts.resume);
+			if (result.dryRun()) {
+				System.out.println("Disc shrink plan saved to " + result.planFile());
+			} else {
+				System.out.println("Disc shrink complete: " + result.actualBytes() + " bytes at " + result.output());
+			}
 			for (String diagnostic : result.diagnostics()) {
 				System.err.println("Warning: " + diagnostic);
 			}

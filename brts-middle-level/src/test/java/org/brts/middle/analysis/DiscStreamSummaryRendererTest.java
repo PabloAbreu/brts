@@ -31,6 +31,8 @@ import java.util.Map;
 import org.brts.common.json.JsonMapperFactory;
 import org.junit.jupiter.api.Test;
 
+import com.fasterxml.jackson.databind.JsonNode;
+
 class DiscStreamSummaryRendererTest {
 
 	@Test
@@ -97,7 +99,7 @@ class DiscStreamSummaryRendererTest {
 		var originalClip = clip.deepCopy();
 		var originalM2ts = m2ts.deepCopy();
 		for (boolean reverse : new boolean[] { false, true }) {
-			Map<String, com.fasterxml.jackson.databind.JsonNode> companions = new LinkedHashMap<>();
+			Map<String, JsonNode> companions = new LinkedHashMap<>();
 			if (reverse) {
 				companions.put("00005 (m2ts)", m2ts);
 				companions.put("00005 (clipinfo)", clip);
@@ -157,7 +159,7 @@ class DiscStreamSummaryRendererTest {
 		var originalClip = clip.deepCopy();
 		var originalM2ts = m2ts.deepCopy();
 		for (boolean reverse : new boolean[] { false, true }) {
-			Map<String, com.fasterxml.jackson.databind.JsonNode> companions = new LinkedHashMap<>();
+			Map<String, JsonNode> companions = new LinkedHashMap<>();
 			companions.put(reverse ? "00005 (m2ts)" : "00005 (clipinfo)", reverse ? m2ts : clip);
 			companions.put(reverse ? "00005 (clipinfo)" : "00005 (m2ts)", reverse ? clip : m2ts);
 			StringBuilder html = new StringBuilder();

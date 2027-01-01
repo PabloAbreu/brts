@@ -208,7 +208,7 @@ public class MoviePlaylistParser implements BinaryParser<MoviePlaylist> {
 			log.warn("Found unknown codecId: {}", codecId);
 		r.skip(1); // reserved + is_multi_angle nibble
 		int connectionCondition = r.readUnsignedByte() & 0x0F;
-		r.skip(1); // stc_id
+		int refToStcId = r.readUnsignedByte();
 
 		long inTimeTicks = r.readUnsignedInt() & 0xFFFFFFFFL;
 		long outTimeTicks = r.readUnsignedInt() & 0xFFFFFFFFL;
@@ -222,6 +222,7 @@ public class MoviePlaylistParser implements BinaryParser<MoviePlaylist> {
 		PlayItem item = new PlayItem();
 		item.setClipName(clipName);
 		item.setConnectionCondition(connectionCondition);
+		item.setRefToStcId(refToStcId);
 		item.setInTimeTicks(inTimeTicks);
 		item.setOutTimeTicks(outTimeTicks);
 		item.setStreams(streams);
@@ -324,7 +325,7 @@ public class MoviePlaylistParser implements BinaryParser<MoviePlaylist> {
 			// We only care about ConnectionCondition for now, and we need to skip the rest to align properly
 			r.skip(3);
 			spi.setConnectionCondition((r.readUnsignedByte() >> 1) & 0x0F);
-			r.skip(1); // RefToSTCID
+			spi.setRefToStcId(r.readUnsignedByte());
 			spi.setInTimeTicks(r.readUnsignedInt());
 			spi.setOutTimeTicks(r.readUnsignedInt());
 			spi.setSyncPlayItemId(r.readUnsignedShort());

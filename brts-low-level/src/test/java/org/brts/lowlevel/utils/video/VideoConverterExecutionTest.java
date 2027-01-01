@@ -46,6 +46,7 @@ import java.util.stream.Stream;
 
 import org.brts.common.model.StreamCodingType;
 import org.brts.lowlevel.utils.video.VideoConversionResult.Compliance;
+import org.slf4j.LoggerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -55,6 +56,11 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class VideoConverterExecutionTest {
 
@@ -92,6 +98,65 @@ class VideoConverterExecutionTest {
 		assertTrue(failure.getCause() instanceof IOException);
 		assertEquals("not real video", Files.readString(params.getInputPath()));
 		return retained;
+	}
+
+	@Test
+	void conversionLogsProgressOnlyAtDebugAndUsesConfiguredInterval() throws Exception {
+		var params = request(directory);
+		executable(params);
+		Logger logger = (Logger) LoggerFactory.getLogger(VideoConverter.class);
+		Level originalLevel = logger.getLevel();
+		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		appender.start();
+		logger.addAppender(appender);
+		AtomicInteger intervalLookups = new AtomicInteger();
+		var converter = new VideoConverter((key, fallback) -> {
+			if (key.equals(VideoConverter.PROGRESS_INTERVAL_PROPERTY)) {
+				intervalLookups.incrementAndGet();
+				return "1";
+			}
+			return fallback;
+		}, path -> sdr(1920, 1080, FrameRate.FPS_24), new EncoderProcessRunner(command -> {
+			Files.writeString(Path.of(command.getLast()), "encoded");
+			try {
+				return completed(0, "", "[1.0%] 120 frames: 24.00 fps, 2000 kb/s\r");
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new IOException(e);
+			}
+		}));
+		try {
+			logger.setLevel(Level.DEBUG);
+			converter.convert(params);
+			assertEquals(1, intervalLookups.get());
+			assertTrue(appender.list.stream()
+					.anyMatch(event -> event.getLevel() == Level.DEBUG
+							&& event.getFormattedMessage().contains("120 frames:")
+							&& event.getFormattedMessage().contains(params.getInputPath().toString())));
+			Files.delete(params.getOutputPath());
+			appender.list.clear();
+			logger.setLevel(Level.INFO);
+			converter.convert(params);
+			assertEquals(1, intervalLookups.get());
+			assertTrue(appender.list.stream().noneMatch(event -> event.getFormattedMessage().contains("120 frames:")));
+		} finally {
+			logger.detachAppender(appender);
+			logger.setLevel(originalLevel);
+			appender.stop();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "1, 1", "30, 30", "0, 10", "-1, 10", "invalid, 10", "999999999999, 10" })
+	void progressIntervalUsesConfiguredPositiveSecondsOrDefault(String value, int expected) {
+		var converter = new VideoConverter((key, fallback) -> value, path -> null, new EncoderProcessRunner());
+		assertEquals(Duration.ofSeconds(expected), converter.progressInterval());
+	}
+
+	@Test
+	void progressIntervalDefaultsToTenSeconds() {
+		var converter = new VideoConverter((key, fallback) -> fallback, path -> null, new EncoderProcessRunner());
+		assertEquals(Duration.ofSeconds(10), converter.progressInterval());
 	}
 
 	@Test

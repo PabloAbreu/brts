@@ -31,6 +31,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import org.brts.common.json.JsonMapperFactory;
+import org.brts.common.menu.TextStyle;
 import org.brts.common.utils.composition.ImageReference;
 import org.brts.common.utils.composition.ImagesComposition;
 import org.brts.common.utils.paths.BrtsAssetPaths;
@@ -124,7 +125,7 @@ public class StyleTemplateLoader {
 	}
 
 	private record PathFixer(Path directory, Path manifestPath) {
-		void fixStyle(org.brts.common.menu.TextStyle style) {
+		void fixStyle(TextStyle style) {
 			if (style != null && style.getStateOverlays() != null) {
 				var overlays = style.getStateOverlays();
 				fixRef(overlays.getNormal());

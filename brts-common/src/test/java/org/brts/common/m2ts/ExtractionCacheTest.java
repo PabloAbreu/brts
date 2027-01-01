@@ -33,6 +33,7 @@ import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import org.brts.common.m2ts.ExtractionCache.Identity;
@@ -65,6 +66,105 @@ class ExtractionCacheTest {
 		assertThat(cache.timing().sourceSha256()).isNull();
 		assertThat(cache.manifest().artifacts().values()).allMatch(id -> !Path.of(id.path()).isAbsolute());
 		assertThat(cache.manifest().info().getStreams().getFirst().getLanguage()).isEqualTo("eng");
+	}
+
+	@Test
+	void verifiesPinnedDigestOnEveryValidationEvenForNonLpcm() throws Exception {
+		Fixture fixture = fixture();
+		Path source = Path.of(fixture.manifest.source().path());
+		fixture = withSourceHash(fixture, SourceFingerprint.sha256(source).toUpperCase(Locale.ROOT));
+		var reference = publish(fixture);
+		assertThat(ExtractionCache.validate(reference).timing().sourceSha256())
+				.isEqualTo(SourceFingerprint.sha256(source).toUpperCase(Locale.ROOT));
+		Identity original = ExtractionCache.identity(source);
+		byte[] bytes = Files.readAllBytes(source);
+		bytes[0] ^= 1;
+		Files.write(source, bytes);
+		Files.setLastModifiedTime(source, FileTime.from(Instant.parse(original.modified())));
+		assertThat(ExtractionCache.identity(source)).isEqualTo(original);
+		assertThatThrownBy(() -> ExtractionCache.validate(reference)).isInstanceOf(IOException.class)
+				.hasMessageContaining("SHA-256 mismatch");
+	}
+
+	@Test
+	void rejectsMalformedAndIncorrectPresentDigests() throws Exception {
+		Fixture malformed = withSourceHash(fixture(), "invalid");
+		var malformedReference = publish(malformed);
+		assertThatThrownBy(() -> ExtractionCache.validate(malformedReference)).isInstanceOf(IOException.class)
+				.hasMessageContaining("Expected SHA-256");
+		Fixture incorrect = withSourceHash(fixture(), "0".repeat(64));
+		var incorrectReference = publish(incorrect);
+		assertThatThrownBy(() -> ExtractionCache.validate(incorrectReference)).isInstanceOf(IOException.class)
+				.hasMessageContaining("SHA-256 mismatch");
+	}
+
+	@Test
+	void rejectsChangedTimingDigestEvenWhenArtifactAttributesAreRestored() throws Exception {
+		Fixture fixture = fixture();
+		Path source = Path.of(fixture.manifest.source().path());
+		fixture = withSourceHash(fixture, SourceFingerprint.sha256(source));
+		var reference = publish(fixture);
+		Path timingPath = fixture.directory.resolve(M2tsTimingManifest.FILE_NAME);
+		Identity original = ExtractionCache.identity(timingPath);
+		var timing = M2tsTiming.read(timingPath);
+		M2tsTiming.write(timingPath,
+				new M2tsTimingManifest(timing.version(), timing.sourcePath(), timing.sourceSize(), timing.firstPcr90k(),
+						timing.streams(), "0".repeat(64), timing.sourcePacketCounts(), timing.atcSequences()));
+		Files.setLastModifiedTime(timingPath, FileTime.from(Instant.parse(original.modified())));
+		assertThat(ExtractionCache.identity(timingPath)).isEqualTo(original);
+		assertThatThrownBy(() -> ExtractionCache.validate(reference)).isInstanceOf(IOException.class)
+				.hasMessageContaining("disagrees with pinned cache digest");
+	}
+
+	@Test
+	void legacyMarkerStillVerifiesPresentTimingDigest() throws Exception {
+		Fixture fixture = fixture();
+		Path source = Path.of(fixture.manifest.source().path());
+		fixture = withSourceHash(fixture, SourceFingerprint.sha256(source), false);
+		var reference = publish(fixture);
+		assertThat(ExtractionCache.validate(reference).manifest().sourceSha256()).isNull();
+		Identity original = ExtractionCache.identity(source);
+		byte[] bytes = Files.readAllBytes(source);
+		bytes[0] ^= 1;
+		Files.write(source, bytes);
+		Files.setLastModifiedTime(source, FileTime.from(Instant.parse(original.modified())));
+		assertThatThrownBy(() -> ExtractionCache.validate(reference)).isInstanceOf(IOException.class)
+				.hasMessageContaining("SHA-256 mismatch");
+	}
+
+	@Test
+	void legacyCacheWithoutDigestRetainsAttributeOnlyBehavior() throws Exception {
+		Fixture fixture = fixture();
+		var reference = publish(fixture);
+		Path source = Path.of(fixture.manifest.source().path());
+		Identity original = ExtractionCache.identity(source);
+		byte[] bytes = Files.readAllBytes(source);
+		bytes[0] ^= 1;
+		Files.write(source, bytes);
+		Files.setLastModifiedTime(source, FileTime.from(Instant.parse(original.modified())));
+		assertThat(ExtractionCache.identity(source)).isEqualTo(original);
+		assertThat(ExtractionCache.validate(reference).timing().sourceSha256()).isNull();
+	}
+
+	@Test
+	void selectedLpcmAcceptsPinnedDigestButArtifactIdentityDoesNotProveContents() throws Exception {
+		Fixture fixture = lpcmFixture();
+		fixture = withSourceHash(fixture, SourceFingerprint.sha256(Path.of(fixture.manifest.source().path())));
+		var reference = publish(fixture);
+		assertThat(ExtractionCache.validate(reference)).isNotNull();
+		Path payload = fixture.directory.resolve("pid_1011.h264");
+		mutatePreservingIdentity(payload);
+		assertThat(ExtractionCache.validate(reference)).isNotNull();
+	}
+
+	@Test
+	void unselectedLpcmMetadataDoesNotDisableNonLpcmCache() throws Exception {
+		Fixture fixture = fixture();
+		M2tsStreamInfo unselected = new M2tsStreamInfo();
+		unselected.setPid(0x1100);
+		unselected.setCodingType(StreamCodingType.LPCM);
+		fixture.manifest.info().setStreams(List.of(fixture.manifest.info().getStreams().getFirst(), unselected));
+		assertThat(ExtractionCache.validate(publish(fixture))).isNotNull();
 	}
 
 	@Test
@@ -192,6 +292,49 @@ class ExtractionCacheTest {
 		Path marker = fixture.directory.resolve(ExtractionCache.FILE_NAME);
 		ExtractionCache.write(marker, fixture.manifest);
 		return ExtractionCache.reference(marker);
+	}
+
+	private Fixture lpcmFixture() throws IOException {
+		Fixture fixture = fixture();
+		fixture.manifest.info().getStreams().getFirst().setCodingType(StreamCodingType.LPCM);
+		Path timingPath = fixture.directory.resolve(M2tsTimingManifest.FILE_NAME);
+		var timing = M2tsTiming.read(timingPath);
+		var stream = timing.streams().getFirst();
+		M2tsTiming.write(timingPath,
+				new M2tsTimingManifest(timing.version(), timing.sourcePath(), timing.sourceSize(), timing.firstPcr90k(),
+						List.of(new StreamTiming(stream.pid(), stream.fileName(), StreamCodingType.LPCM,
+								stream.firstPts90k(), stream.firstDts90k(), stream.pesTimings(), stream.segments())),
+						timing.sourceSha256(), timing.sourcePacketCounts(), timing.atcSequences()));
+		var artifacts = new LinkedHashMap<>(fixture.manifest.artifacts());
+		artifacts.put(M2tsTimingManifest.FILE_NAME, relative(timingPath));
+		return new Fixture(fixture.directory, withArtifacts(fixture.manifest, artifacts));
+	}
+
+	private static void mutatePreservingIdentity(Path path) throws IOException {
+		Identity original = ExtractionCache.identity(path);
+		byte[] bytes = Files.readAllBytes(path);
+		bytes[bytes.length - 1] ^= 1;
+		Files.write(path, bytes);
+		Files.setLastModifiedTime(path, FileTime.from(Instant.parse(original.modified())));
+		assertThat(ExtractionCache.identity(path)).isEqualTo(original);
+	}
+
+	private Fixture withSourceHash(Fixture fixture, String hash) throws IOException {
+		return withSourceHash(fixture, hash, true);
+	}
+
+	private Fixture withSourceHash(Fixture fixture, String hash, boolean pinInMarker) throws IOException {
+		Path timingPath = fixture.directory.resolve(M2tsTimingManifest.FILE_NAME);
+		var timing = M2tsTiming.read(timingPath);
+		M2tsTiming.write(timingPath, new M2tsTimingManifest(timing.version(), timing.sourcePath(), timing.sourceSize(),
+				timing.firstPcr90k(), timing.streams(), hash, timing.sourcePacketCounts(), timing.atcSequences()));
+		var artifacts = new LinkedHashMap<>(fixture.manifest.artifacts());
+		artifacts.put(M2tsTimingManifest.FILE_NAME, relative(timingPath));
+		Manifest manifest = fixture.manifest;
+		return new Fixture(fixture.directory,
+				new Manifest(manifest.version(), manifest.targetRoot(), manifest.source(), manifest.clpi(),
+						manifest.info(), manifest.pids(), artifacts, manifest.duration90k(),
+						pinInMarker ? hash : null));
 	}
 
 	private Fixture fixture() throws IOException {

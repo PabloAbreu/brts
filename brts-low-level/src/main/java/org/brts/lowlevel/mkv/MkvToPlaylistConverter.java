@@ -65,6 +65,8 @@ import org.brts.lowlevel.popupmenu.TrackDisplayNameResolver;
 import org.brts.lowlevel.writer.ClipInfoWriter;
 import org.brts.lowlevel.writer.MoviePlaylistWriter;
 
+import lombok.AllArgsConstructor;
+import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -98,8 +100,8 @@ public class MkvToPlaylistConverter {
 	/**
 	 * Configuration for the conversion.
 	 */
-	@lombok.Data
-	@lombok.AllArgsConstructor
+	@Data
+	@AllArgsConstructor
 	public static class Config {
 
 		private final Path mkvFile;

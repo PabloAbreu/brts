@@ -31,6 +31,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -75,6 +76,8 @@ public final class VideoConverter {
 	private static final int MAX_BFRAMES = 3;
 	public static final String CONFIG_PREFIX = "brts.video.converter.";
 	public static final String ENGINE_PROPERTY = CONFIG_PREFIX + "engine";
+	public static final String PROGRESS_INTERVAL_PROPERTY = CONFIG_PREFIX + "progress.interval.seconds";
+	private static final int DEFAULT_PROGRESS_INTERVAL_SECONDS = 10;
 
 	@FunctionalInterface
 	interface Probe {
@@ -183,7 +186,11 @@ public final class VideoConverter {
 					plan.width(), plan.height(), plan.frameRate());
 			log.debug("Command: {}", String.join(" ", command));
 			List<String> warnings = new ArrayList<>(plan.warnings());
-			warnings.addAll(runner.run(command, plan.timeout()));
+			EncoderProcessRunner.ProgressReporter progress = log.isDebugEnabled()
+					? new EncoderProcessRunner.ProgressReporter(progressInterval(),
+							line -> log.debug("Encoder progress [{}; {}]: {}", plan.engine(), plan.inputPath(), line))
+					: null;
+			warnings.addAll(runner.run(command, plan.timeout(), progress));
 			if (!Files.isRegularFile(temporary, LinkOption.NOFOLLOW_LINKS) || Files.size(temporary) == 0)
 				throw new IOException("Encoder produced no nonempty regular output: " + temporary);
 			try {
@@ -213,6 +220,22 @@ public final class VideoConverter {
 			if (!retainTemporary)
 				Files.deleteIfExists(temporary);
 		}
+	}
+
+	Duration progressInterval() {
+		String value = configuration.apply(PROGRESS_INTERVAL_PROPERTY,
+				Integer.toString(DEFAULT_PROGRESS_INTERVAL_SECONDS));
+		try {
+			int seconds = Integer.parseInt(value.trim());
+			if (seconds > 0) {
+				return Duration.ofSeconds(seconds);
+			}
+		} catch (NumberFormatException | NullPointerException ignored) {
+			// Use the documented default for invalid configuration values.
+		}
+		log.warn("Invalid positive integer '{}' for {}, using default {} seconds", value, PROGRESS_INTERVAL_PROPERTY,
+				DEFAULT_PROGRESS_INTERVAL_SECONDS);
+		return Duration.ofSeconds(DEFAULT_PROGRESS_INTERVAL_SECONDS);
 	}
 
 	private static Path retainRejectedOutput(Path temporary, Path output, IOException failure) {

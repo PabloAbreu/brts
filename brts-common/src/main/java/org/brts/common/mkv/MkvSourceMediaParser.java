@@ -189,7 +189,7 @@ public class MkvSourceMediaParser implements SourceMediaParser {
 		case "A_DTS/HD/HRA" -> StreamCodingType.DTS_HD;
 		case "A_PCM/INT/BIG" -> StreamCodingType.LPCM;
 		case "S_HDMV/PGS" -> StreamCodingType.PRESENTATION_GRAPHICS;
-		case "S_TEXT/UTF8", "S_TEXT/ASS" -> StreamCodingType.TEXT_SUBTITLE;
+		case "S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA" -> StreamCodingType.TEXT_SUBTITLE;
 		default -> throw new ParseException("Unsupported MKV codec ID: " + codecId);
 		};
 	}

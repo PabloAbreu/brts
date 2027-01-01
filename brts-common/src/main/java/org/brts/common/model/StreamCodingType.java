@@ -65,6 +65,10 @@ public enum StreamCodingType {
 		return codingTypeByte;
 	}
 
+	public boolean matches(int b) {
+		return codingTypeByte == b;
+	}
+
 	public static StreamCodingType fromByte(int b) {
 		return fromByte(b, true);
 	}

@@ -32,6 +32,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 
 import org.brts.common.m2ts.M2tsExtractor;
 import org.brts.common.m2ts.M2tsParser;
@@ -148,8 +149,8 @@ class M2tsClpiRegenBuilderEpScanTest {
 		ClipInfo standalone = build(input);
 		Path path = directory.resolve("00001.m2ts");
 		var info = new M2tsParser().parse(path);
-		var timing = new M2tsExtractor().extractTiming(path, info, directory.resolve("extracted"),
-				java.util.Set.of(VIDEO_PID), null);
+		var timing = new M2tsExtractor().extractTiming(path, info, directory.resolve("extracted"), Set.of(VIDEO_PID),
+				null);
 		ClpiRegenOptions options = new ClpiRegenOptions();
 		options.setProbeMode(ClpiRegenOptions.ProbeMode.DISABLED);
 		ClpiRegenOptions.VideoOverrides video = new ClpiRegenOptions.VideoOverrides();

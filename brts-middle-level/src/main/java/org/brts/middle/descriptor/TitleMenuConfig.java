@@ -31,6 +31,7 @@ import org.brts.lowlevel.titlemenu.descriptor.BackgroundSource;
 import org.brts.lowlevel.titlemenu.descriptor.BoundingBox;
 import org.brts.lowlevel.titlemenu.descriptor.LayoutType;
 import org.brts.middle.menu.descriptor.AudioMenuItem;
+import org.brts.middle.menu.descriptor.StreamMenuItem;
 import org.brts.middle.menu.descriptor.SubtitleMenuItem;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
@@ -121,9 +122,8 @@ public class TitleMenuConfig {
 		return countDefaults(subtitleItems) <= 1;
 	}
 
-	private static long countDefaults(List<? extends org.brts.middle.menu.descriptor.StreamMenuItem> items) {
-		return items == null ? 0
-				: items.stream().filter(org.brts.middle.menu.descriptor.StreamMenuItem::isDefaultStream).count();
+	private static long countDefaults(List<? extends StreamMenuItem> items) {
+		return items == null ? 0 : items.stream().filter(StreamMenuItem::isDefaultStream).count();
 	}
 
 }

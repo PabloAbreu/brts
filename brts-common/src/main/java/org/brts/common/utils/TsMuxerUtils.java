@@ -24,6 +24,13 @@
 package org.brts.common.utils;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.brts.common.mkv.SourceMediaInfo;
 import org.brts.common.model.StreamCodingType;
@@ -33,6 +40,60 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class TsMuxerUtils {
 	public static final String TSMUXER_BINARY = "tsmuxer.binary";
+	private static final Pattern VERSION_BANNER = Pattern
+			.compile("(?im)^tsMuxeR\\s+version\\s+(\\d+)\\.(\\d+)\\.(\\d+)(?=\\s|[-+.(]|$)");
+	private static final long VERSION_TIMEOUT_MS = 5_000L;
+	private static final Set<Path> VERIFIED_DEMUX_BINARIES = new HashSet<>();
+
+	/** Verify the configured executable supports text-preserving MKV demux. */
+	public static synchronized void requireVersion4OrLater(String binary) throws IOException {
+		Path path = Path.of(binary).toAbsolutePath().normalize();
+		if (VERIFIED_DEMUX_BINARIES.contains(path)) {
+			return;
+		}
+		String requirement = "tsMuxeR 4.0.0 or later is required for MKV demux; check tsmuxer.binary (" + path + ")";
+		Process process;
+		try {
+			process = new ProcessBuilder(path.toString(), "--help").start();
+		} catch (IOException e) {
+			throw new IOException(requirement + ": cannot start version check", e);
+		}
+		ProcessUtils.StringStreamGobbler stdout = new ProcessUtils.StringStreamGobbler(process.getInputStream());
+		ProcessUtils.StringStreamGobbler stderr = new ProcessUtils.StringStreamGobbler(process.getErrorStream());
+		stdout.setDaemon(true);
+		stderr.setDaemon(true);
+		stdout.start();
+		stderr.start();
+		try {
+			if (!process.waitFor(VERSION_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+				process.destroyForcibly();
+				throw new IOException(requirement + ": version check timed out");
+			}
+			stdout.join(VERSION_TIMEOUT_MS);
+			stderr.join(VERSION_TIMEOUT_MS);
+			if (stdout.isAlive() || stderr.isAlive()) {
+				throw new IOException(requirement + ": version output could not be read");
+			}
+			if (process.exitValue() != 0) {
+				throw new IOException(requirement + ": version check exited " + process.exitValue() + "; stderr: "
+						+ stderr.getOutput());
+			}
+			Matcher matcher = VERSION_BANNER.matcher(stdout.getOutput());
+			if (!matcher.find()) {
+				throw new IOException(requirement + ": no valid version banner in stdout");
+			}
+			String major = matcher.group(1).replaceFirst("^0+(?!$)", "");
+			if (major.length() == 1 && major.charAt(0) < '4') {
+				throw new IOException(requirement + ": detected version " + matcher.group(1) + "." + matcher.group(2)
+						+ "." + matcher.group(3));
+			}
+			VERIFIED_DEMUX_BINARIES.add(path);
+		} catch (InterruptedException e) {
+			process.destroyForcibly();
+			Thread.currentThread().interrupt();
+			throw new IOException(requirement + ": version check interrupted", e);
+		}
+	}
 
 	public static String resolveTsMuxeRBinary() {
 		String error = "";
@@ -64,16 +125,25 @@ public class TsMuxerUtils {
 	}
 
 	public static String translateCodecToTsMuxer(int streamTypeByte) {
-		return switch (streamTypeByte) {
-		case 0x1B -> "V_MPEG4/ISO/AVC"; // H.264
-		case 0x24 -> "V_MPEG4/ISO/HEVC"; // H.265
-		case 0x06 -> "A_AC3"; // AC-3
-		case 0x81 -> "A_AC3"; // E-AC-3
-		case 0x84 -> "A_AC3"; // E-AC-3
-		case 0x90 -> "S_HDMV/PGS"; // subs
-		default ->
-			throw new IllegalArgumentException(String.format("Unsupported stream type byte: 0x%02X", streamTypeByte));
-		};
+		StreamCodingType type = StreamCodingType.fromByte(streamTypeByte, false);
+		if (type != null) {
+			switch (type) {
+			case H264_AVC:
+				return "V_MPEG4/ISO/AVC";
+			case H265_HEVC:
+				return "V_MPEG4/ISO/HEVC";
+			case DOLBY_AC3, DOLBY_AC3_PLUS:
+				return "A_AC3";
+			case PRESENTATION_GRAPHICS:
+				return "S_HDMV/PGS";
+			default:
+				break;
+			}
+		}
+		if (streamTypeByte == 0x06) { // AC-3 in plain MPEG-TS
+			return "A_AC3";
+		}
+		throw new IllegalArgumentException(String.format("Unsupported stream type byte: 0x%02X", streamTypeByte));
 	}
 
 	public static String tsmuxerCodecFor(SourceMediaInfo.SourceTrack track) {

@@ -39,8 +39,9 @@ import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
+import org.brts.common.model.StreamCodingType;
 
-/** Portable, attribute-pinned immutable extraction cache contract. No media hashing or source probing is performed. */
+/** Portable, attribute-pinned immutable extraction cache contract, with optional source digest verification. */
 public final class ExtractionCache {
 	public static final int VERSION = 1;
 	public static final String FILE_NAME = "cache.json";
@@ -52,10 +53,16 @@ public final class ExtractionCache {
 	}
 
 	public record Manifest(int version, String targetRoot, Identity source, Identity clpi, M2tsInfo info,
-			List<Integer> pids, Map<String, Identity> artifacts, long duration90k) {
+			List<Integer> pids, Map<String, Identity> artifacts, long duration90k, String sourceSha256) {
 		public Manifest {
 			pids = pids == null ? null : List.copyOf(pids);
 			artifacts = artifacts == null ? null : Map.copyOf(artifacts);
+		}
+
+		/** Compatibility constructor for legacy caches with no digest in the completion marker. */
+		public Manifest(int version, String targetRoot, Identity source, Identity clpi, M2tsInfo info,
+				List<Integer> pids, Map<String, Identity> artifacts, long duration90k) {
+			this(version, targetRoot, source, clpi, info, pids, artifacts, duration90k, null);
 		}
 	}
 
@@ -87,7 +94,7 @@ public final class ExtractionCache {
 		}
 	}
 
-	/** Validates the pinned marker, source pair, selected coverage and every saved extraction artifact. */
+	/** Validates the pinned marker, source pair, selected coverage and artifacts. */
 	public static Validated validate(Reference reference) throws IOException {
 		try {
 			return validateEntry(reference);
@@ -183,7 +190,12 @@ public final class ExtractionCache {
 		}
 		require(timingPids.equals(selected) && names.equals(manifest.artifacts().keySet()),
 				"Artifacts and selected timing PIDs must match exactly");
-		// Detect ordinary concurrent replacements during metadata reads, without rereading media bytes.
+		if (manifest.sourceSha256() != null)
+			require(manifest.sourceSha256().equalsIgnoreCase(timing.sourceSha256()),
+					"Timing source SHA-256 disagrees with pinned cache digest");
+		// Verify every timing digest, including those from legacy markers and non-LPCM caches.
+		SourceFingerprint.verify(Path.of(manifest.source().path()), timing.sourceSha256());
+		// Detect ordinary concurrent replacements during metadata reads and optional source hashing.
 		checkIdentity(marker, reference.identity(), false);
 		checkIdentity(Path.of(manifest.source().path()), manifest.source(), false);
 		checkIdentity(Path.of(manifest.clpi().path()), manifest.clpi(), false);

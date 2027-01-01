@@ -30,31 +30,97 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import org.brts.cli.LowLevelDispatcher;
 import org.brts.cli.low.VideoConvertCli.Convert;
 import org.brts.cli.low.VideoConvertCli.ConvertOptions;
+import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.video.FrameRate;
+import org.brts.lowlevel.shrink.ShrinkVideoBudget;
 import org.brts.lowlevel.utils.video.VideoConversionParams;
 import org.brts.lowlevel.utils.video.VideoConversionParams.Engine;
 import org.brts.lowlevel.utils.video.VideoConversionParams.RateControl;
 import org.brts.lowlevel.utils.video.VideoConversionResult;
 import org.brts.lowlevel.utils.video.VideoConversionResult.Compliance;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.kohsuke.args4j.CmdLineException;
 import org.kohsuke.args4j.CmdLineParser;
 
-/** Argument/dispatch tests only: no media files, native probes or encoder processes. */
+/** Argument/dispatch and measured shrink-budget tests; no native probes or encoder processes. */
 class VideoConvertCliTest {
+	@TempDir
+	Path temp;
+
+	@Test
+	void executionUsesMeasuredAudioAndRemeasuresOnResume() throws Exception {
+		Path audio = temp.resolve("audio.dts");
+		Path descriptor = temp.resolve("video-budget.json");
+		var budget = new ShrinkVideoBudget(1_000_000, 20_000, 90_000, 0, Map.of(0x1100, audio.toString()));
+		JsonMapperFactory.get().writeValue(descriptor.toFile(), budget);
+		List<VideoConversionParams> calls = new ArrayList<>();
+		Convert runner = new Convert(params -> {
+			calls.add(params);
+			return new VideoConversionResult(params.getOutputPath(), null, List.of(), Compliance.BEST_EFFORT);
+		});
+		String[] args = arguments("--bitrate-kbps", "1000", "--shrink-budget", descriptor.toString());
+		assertThatThrownBy(() -> runner.run(args)).isInstanceOf(IOException.class);
+		assertThat(calls).isEmpty();
+		writeAc3Frames(audio, 100);
+		runner.run(args);
+		assertThat(calls.getFirst().getBitrateKbps()).isEqualTo(budget.calculate()).isGreaterThan(1000);
+		writeAc3Frames(audio, 50);
+		runner.run(args);
+		assertThat(calls.get(1).getBitrateKbps()).isGreaterThan(calls.getFirst().getBitrateKbps());
+	}
+
+	private static void writeAc3Frames(Path audio, int count) throws IOException {
+		byte[] bytes = new byte[768 * count];
+		for (int offset = 0; offset < bytes.length; offset += 768) {
+			bytes[offset] = 0x0b;
+			bytes[offset + 1] = 0x77;
+			bytes[offset + 4] = 20; // 192 kbps at 48 kHz
+			bytes[offset + 5] = 8 << 3;
+		}
+		Files.write(audio, bytes);
+	}
+
+	@Test
+	void measuredBudgetRejectsQualityOptionsBeforeEncoding() throws Exception {
+		Path descriptor = temp.resolve("video-budget.json");
+		JsonMapperFactory.get().writeValue(descriptor.toFile(), new ShrinkVideoBudget(1_000_000, 20_000, 90_000, 0,
+				Map.of(0x1100, temp.resolve("audio.dts").toString())));
+		Convert runner = new Convert(params -> {
+			throw new AssertionError("Invalid budget options must not encode");
+		});
+		assertThatThrownBy(() -> runner.run(arguments("--bitrate-kbps", "1000", "--shrink-budget",
+				descriptor.toString(), "--engine-option", "crf=20"))).isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("--shrink-budget");
+	}
+
+	@Test
+	void invalidShrinkBudgetFailsDuringArgumentParsing() throws Exception {
+		Path descriptor = temp.resolve("invalid-budget.json");
+		Files.writeString(descriptor, "not json");
+		Convert runner = new Convert(params -> {
+			throw new AssertionError("Invalid budget must not encode");
+		});
+		assertThatThrownBy(() -> runner.run(
+				arguments("--no-exit-on-failure", "--bitrate-kbps", "1000", "--shrink-budget", descriptor.toString())))
+				.isInstanceOf(CmdLineException.class).hasMessageContaining("Failed to parse JSON input")
+				.hasMessageContaining(descriptor.toString());
+	}
 
 	private static String[] arguments(String... extra) {
 		List<String> args = new ArrayList<>(List.of("--input", "source.264", "--output", "converted.264"));
@@ -133,14 +199,14 @@ class VideoConvertCliTest {
 	@ParameterizedTest
 	@EnumSource(Engine.class)
 	void acceptsEveryEngineCaseInsensitively(Engine engine) throws Exception {
-		assertThat(params("--engine", engine.name().toLowerCase(java.util.Locale.ROOT)).getEngine()).isEqualTo(engine);
+		assertThat(params("--engine", engine.name().toLowerCase(Locale.ROOT)).getEngine()).isEqualTo(engine);
 	}
 
 	@ParameterizedTest
 	@EnumSource(RateControl.class)
 	void acceptsEveryRateControlIncludingHyphenatedNames(RateControl mode) throws Exception {
-		assertThat(params("--rate-control", mode.name().toLowerCase(java.util.Locale.ROOT).replace('_', '-'))
-				.getRateControl()).isEqualTo(mode);
+		assertThat(params("--rate-control", mode.name().toLowerCase(Locale.ROOT).replace('_', '-')).getRateControl())
+				.isEqualTo(mode);
 	}
 
 	@Test
@@ -228,7 +294,8 @@ class VideoConvertCliTest {
 		}
 		assertThat(output.toString(StandardCharsets.UTF_8)).contains("video-convert", "--input", "--output", "--codec",
 				"--engine", "--executable", "--width", "--height", "--frame-rate", "--source-frame-rate",
-				"--bitrate-kbps", "--rate-control", "--engine-option", "--overwrite", "--timeout-seconds");
+				"--bitrate-kbps", "--shrink-budget", "--rate-control", "--engine-option", "--overwrite",
+				"--timeout-seconds");
 		assertThat(output.toString(StandardCharsets.UTF_8)).doesNotContain("--no-banner", "--error-details");
 	}
 

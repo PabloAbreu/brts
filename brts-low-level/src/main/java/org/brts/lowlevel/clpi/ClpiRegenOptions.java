@@ -38,6 +38,11 @@ import lombok.Setter;
 @Setter
 public class ClpiRegenOptions {
 
+	/**
+	 * Controls video metadata probing during CLPI regeneration. BEST_EFFORT probes when possible and uses available PMT
+	 * metadata and overrides as fallbacks. STRICT also requires HEVC dynamic range and color space to be resolved.
+	 * DISABLED skips probing and relies on PMT metadata and overrides.
+	 */
 	public enum ProbeMode {
 		BEST_EFFORT, STRICT, DISABLED
 	}

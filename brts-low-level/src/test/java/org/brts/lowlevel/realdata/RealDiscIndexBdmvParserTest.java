@@ -26,6 +26,8 @@ package org.brts.lowlevel.realdata;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -255,7 +257,7 @@ class RealDiscIndexBdmvParserTest {
 		IndexBdmv index = parser.parse(INDEX_FILE);
 
 		// Collect all BD-J names from the index
-		List<String> referencedNames = new java.util.ArrayList<>();
+		List<String> referencedNames = new ArrayList<>();
 		if (index.getFirstPlayTitle() != null && index.getFirstPlayTitle().isBdj()) {
 			referencedNames.add(index.getFirstPlayTitle().getBdjObjectName());
 		}
@@ -289,7 +291,7 @@ class RealDiscIndexBdmvParserTest {
 
 		IndexBdmv index = parser.parse(INDEX_FILE);
 
-		Set<String> referencedBdjos = new java.util.HashSet<>();
+		Set<String> referencedBdjos = new HashSet<>();
 		if (index.getFirstPlayTitle() != null && index.getFirstPlayTitle().isBdj()) {
 			referencedBdjos.add(index.getFirstPlayTitle().getBdjObjectName());
 		}

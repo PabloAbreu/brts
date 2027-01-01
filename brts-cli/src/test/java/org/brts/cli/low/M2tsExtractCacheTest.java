@@ -99,7 +99,8 @@ class M2tsExtractCacheTest {
 	void rejectsEveryExtractionAndFingerprintOverrideBeforeLoadingReference() {
 		List<Consumer<M2tsCli.ExtractOptions>> incompatible = List.of(o -> o.pids = "", o -> o.igsDemux = true,
 				o -> o.sourceSha256 = "a".repeat(64), o -> o.sourceClpi = temp.resolve("source.clpi").toFile(),
-				o -> o.sourceClpiSha256 = "b".repeat(64));
+				o -> o.sourceClpiSha256 = "b".repeat(64), o -> o.lpcmWavPid = "0x1100",
+				o -> o.lpcmWavOutput = temp.resolve("out.wav").toFile());
 		for (var option : incompatible) {
 			var opts = new M2tsCli.ExtractOptions();
 			opts.input = temp.resolve("missing.m2ts").toFile();

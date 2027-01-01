@@ -32,6 +32,9 @@ import org.brts.common.io.ByteArrayBinaryWriter;
 import org.brts.common.io.BinaryWriter;
 import org.brts.common.model.StreamCodingType;
 import org.brts.lowlevel.model.clpi.ClipInfo;
+import org.brts.lowlevel.model.clpi.ClipInfo.AtcDelta;
+import org.brts.lowlevel.model.clpi.ClipInfo.AtcSequence;
+import org.brts.lowlevel.model.clpi.ClipInfo.StcSequence;
 import org.brts.lowlevel.model.clpi.ClipStream;
 import org.brts.lowlevel.model.clpi.EpMap;
 
@@ -120,6 +123,11 @@ public class ClipInfoWriter implements BlurayFileWriter<ClipInfo> {
 	// -------------------------------------------------------------------------
 
 	private byte[] buildClipInfoSection(ClipInfo m) throws IOException {
+		List<AtcDelta> deltas = m.getAtcDeltas() != null ? m.getAtcDeltas() : List.of();
+		if (!m.isAtcDelta() && !deltas.isEmpty()) {
+			throw new IllegalArgumentException("CLPI ATC delta records require the isAtcDelta flag");
+		}
+		unsignedSequenceValue(deltas.size(), 0xFF, "ATC delta count");
 		ByteArrayBinaryWriter wi = new ByteArrayBinaryWriter();
 		wi.writePadding(2); // reserved (2 bytes per spec)
 		wi.writeByte(m.getClipStreamType());
@@ -134,8 +142,31 @@ public class ClipInfoWriter implements BlurayFileWriter<ClipInfo> {
 		wi.writeByte(0x80);// no clue what that is
 		wi.writeAscii("HDMV");// always seems to be there
 		wi.writePadding(25);// up to 32 bytes total for ts_type_info_block with length
+		if (m.isAtcDelta()) {
+			wi.writeByte(0); // reserved
+			wi.writeByte(deltas.size());
+			for (int i = 0; i < deltas.size(); i++) {
+				AtcDelta delta = deltas.get(i);
+				if (delta == null) {
+					throw new IllegalArgumentException("CLPI ATC delta record " + i + " is null");
+				}
+				wi.writeInt(unsignedSequenceValue(delta.getDelta(), 0xFFFF_FFFFL, "ATC delta " + i));
+				writeDeltaAscii(wi, delta.getFileId(), 5, "file ID", i);
+				writeDeltaAscii(wi, delta.getFileCode(), 4, "file code", i);
+				wi.writeByte(0); // reserved
+			}
+		}
 
 		return wi.toSizePrefixedByteArray();
+	}
+
+	private void writeDeltaAscii(ByteArrayBinaryWriter w, String value, int length, String field, int index)
+			throws IOException {
+		if (value == null || value.length() != length || value.chars().anyMatch(c -> c > 0x7F)) {
+			throw new IllegalArgumentException(
+					"CLPI ATC delta " + index + " " + field + " must be exactly " + length + " ASCII characters");
+		}
+		w.writeAscii(value);
 	}
 
 	private byte[] buildSequenceInfoSection(ClipInfo m) throws IOException {
@@ -143,22 +174,54 @@ public class ClipInfoWriter implements BlurayFileWriter<ClipInfo> {
 
 		ByteArrayBinaryWriter wi = new ByteArrayBinaryWriter();
 		wi.writePadding(1); // reserved
-		wi.writeByte(1); // num_atc_sequence
-		// ATC sequence
-		wi.writeInt(0); // spn_atc_start
-		wi.writeByte(1); // num_stc_sequence
-		wi.writeByte(0); // offset_stc_id
-		// STC sequence
-		long startPts45 = m.getTsRecordingStartPts() != null ? m.getTsRecordingStartPts().getTicks() / 2 : 0;
-		long endPts45 = m.getTsRecordingEndPts() != null ? m.getTsRecordingEndPts().getTicks() / 2 : 0;
-		wi.writeShort(0x1001); // pcr_pid (standard default)
-		wi.writeInt(0); // spn_stc_start
-		wi.writeInt(startPts45); // presentation_start_time (45 kHz)
-		wi.writeInt(endPts45); // presentation_end_time (45 kHz)
+		List<AtcSequence> sequences = m.getAtcSequences();
+		if (sequences == null) {
+			StcSequence stc = new StcSequence();
+			stc.setPcrPid(0x1001);
+			stc.setPresentationStartTime45kHz(
+					m.getTsRecordingStartPts() != null ? m.getTsRecordingStartPts().getTicks() / 2 : 0);
+			stc.setPresentationEndTime45kHz(
+					m.getTsRecordingEndPts() != null ? m.getTsRecordingEndPts().getTicks() / 2 : 0);
+			AtcSequence atc = new AtcSequence();
+			atc.setStcSequences(List.of(stc));
+			sequences = List.of(atc);
+		}
+		wi.writeByte((int) unsignedSequenceValue(sequences.size(), 0xFF, "ATC sequence count"));
+		for (int a = 0; a < sequences.size(); a++) {
+			AtcSequence atc = sequences.get(a);
+			if (atc == null) {
+				throw new IllegalArgumentException("CLPI ATC sequence " + a + " is null");
+			}
+			String context = "ATC sequence " + a;
+			wi.writeInt(unsignedSequenceValue(atc.getSpnAtcStart(), 0xFFFF_FFFFL, context + " spnAtcStart"));
+			List<StcSequence> stcs = atc.getStcSequences() != null ? atc.getStcSequences() : List.of();
+			wi.writeByte((int) unsignedSequenceValue(stcs.size(), 0xFF, context + " STC sequence count"));
+			wi.writeByte((int) unsignedSequenceValue(atc.getOffsetStcId(), 0xFF, context + " offsetStcId"));
+			for (int s = 0; s < stcs.size(); s++) {
+				StcSequence stc = stcs.get(s);
+				if (stc == null) {
+					throw new IllegalArgumentException("CLPI STC sequence " + a + "." + s + " is null");
+				}
+				String stcContext = "STC sequence " + a + "." + s;
+				wi.writeShort((int) unsignedSequenceValue(stc.getPcrPid(), 0xFFFF, stcContext + " pcrPid"));
+				wi.writeInt(unsignedSequenceValue(stc.getSpnStcStart(), 0xFFFF_FFFFL, stcContext + " spnStcStart"));
+				wi.writeInt(unsignedSequenceValue(stc.getPresentationStartTime45kHz(), 0xFFFF_FFFFL,
+						stcContext + " presentationStartTime45kHz"));
+				wi.writeInt(unsignedSequenceValue(stc.getPresentationEndTime45kHz(), 0xFFFF_FFFFL,
+						stcContext + " presentationEndTime45kHz"));
+			}
+		}
 
 		w.writeBytes(wi.toSizePrefixedByteArray());
 		w.padToFour();
 		return w.toByteArray();
+	}
+
+	private long unsignedSequenceValue(long value, long max, String field) {
+		if (value < 0 || value > max) {
+			throw new IllegalArgumentException("CLPI " + field + " must be between 0 and " + max + ", got " + value);
+		}
+		return value;
 	}
 
 	private byte[] buildProgramInfoSection(ClipInfo m, String version) throws IOException {

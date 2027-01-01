@@ -43,6 +43,7 @@ import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.m2ts.model.M2tsTimingManifest;
 import org.brts.common.model.StreamCodingType;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -63,7 +64,8 @@ class M2tsExtractorTimingTest {
 				List.of(new M2tsTimingManifest.SegmentTiming(0, 0x80, 0, pts, null)));
 		var manifest = new M2tsTimingManifest(M2tsTimingManifest.CURRENT_VERSION,
 				temp.resolve("source.m2ts").toString(), 576, null, List.of(video, pgs), null,
-				Map.of(0x1011, 2L, 0x1200, 1L));
+				Map.of(0x1011, 2L, 0x1200, 1L),
+				List.of(new M2tsTimingManifest.AtcSequenceTiming(0, 10, 10, 2, 30, 30)));
 		String prettyBefore = JsonMapperFactory.get().writeValueAsString(manifest);
 		Path path = temp.resolve(M2tsTimingManifest.FILE_NAME);
 		M2tsTiming.write(path, manifest);
@@ -73,7 +75,9 @@ class M2tsExtractorTimingTest {
 		assertThat(compact.length()).isLessThan(prettyBefore.length());
 		assertThat(M2tsTiming.read(path)).isEqualTo(manifest);
 		var json = JsonMapperFactory.get().readTree(compact);
-		assertThat(json.path("version").asInt()).isEqualTo(4);
+		assertThat(json.path("version").asInt()).isEqualTo(5);
+		assertThat(json.path("atcSequences").get(0).properties()).extracting(Map.Entry::getKey)
+				.containsExactlyInAnyOrder("s", "a", "u", "e", "b", "v");
 		var videoJson = json.path("streams").get(0);
 		assertThat(videoJson.path("pesTimings").get(0).properties()).extracting(Map.Entry::getKey)
 				.containsExactlyInAnyOrder("i", "o", "p", "d");
@@ -126,8 +130,11 @@ class M2tsExtractorTimingTest {
 		assertThat(manifest.sourceSha256()).isEqualTo(SourceFingerprint.sha256(temp.resolve("source.m2ts")));
 		assertThat(manifest.sourceSize()).isEqualTo(Files.size(temp.resolve("source.m2ts")));
 		var legacyJson = JsonMapperFactory.get().valueToTree(manifest);
-		((com.fasterxml.jackson.databind.node.ObjectNode) legacyJson).remove("sourceSha256");
-		assertThat(JsonMapperFactory.get().treeToValue(legacyJson, M2tsTimingManifest.class).sourceSha256()).isNull();
+		((ObjectNode) legacyJson).remove("sourceSha256");
+		((ObjectNode) legacyJson).remove("atcSequences");
+		var legacyManifest = JsonMapperFactory.get().treeToValue(legacyJson, M2tsTimingManifest.class);
+		assertThat(legacyManifest.sourceSha256()).isNull();
+		assertThat(legacyManifest.atcSequences()).isEmpty();
 	}
 
 	@Test
@@ -158,6 +165,121 @@ class M2tsExtractorTimingTest {
 				.isInstanceOf(IOException.class).hasMessageContaining("SHA-256 mismatch");
 		assertThat(Files.readString(es)).isEqualTo("old media");
 		assertThat(Files.readString(manifest)).isEqualTo("old manifest");
+	}
+
+	@Test
+	void rejectsEverySelectedSourceAliasBeforeOpeningAnyOutput() throws Exception {
+		Fixture fixture = new Fixture(stream(0x1100, StreamCodingType.DOLBY_AC3),
+				stream(0x1102, StreamCodingType.DOLBY_AC3));
+		fixture.pes(0x1100, pes(new byte[] { 1 }, 123L, null, false), 184);
+		fixture.pes(0x1102, pes(new byte[] { 2 }, 123L, null, false), 184);
+		byte[] original = fixture.bytes.toByteArray();
+		for (String kind : List.of("same", "hardlink", "symlink", "source-symlink")) {
+			Path out = Files.createDirectory(temp.resolve("aliases-" + kind));
+			Path first = Files.writeString(out.resolve("pid_1100.ac3"), "old first output");
+			Path manifest = Files.writeString(out.resolve("timing.json"), "old manifest");
+			Path second = out.resolve("pid_1102.ac3");
+			Path realSource = kind.equals("same") ? second : temp.resolve("source-" + kind);
+			Files.write(realSource, original);
+			Path source = realSource;
+			if (kind.equals("hardlink"))
+				Files.createLink(second, realSource);
+			else if (kind.equals("symlink"))
+				Files.createSymbolicLink(second, realSource);
+			else if (kind.equals("source-symlink")) {
+				Files.createLink(second, realSource);
+				source = Files.createSymbolicLink(temp.resolve("source-link"), realSource);
+			}
+			Path input = source;
+			assertThatThrownBy(() -> new M2tsExtractor().extractTiming(input, fixture.info, out, null, null))
+					.isInstanceOf(IOException.class).hasMessageContaining("Extraction output aliases the source");
+			assertThat(Files.readAllBytes(realSource)).isEqualTo(original);
+			assertThat(Files.readString(first)).isEqualTo("old first output");
+			assertThat(Files.readString(manifest)).isEqualTo("old manifest");
+		}
+	}
+
+	@Test
+	void replacesExistingOutputsWithoutModifyingHardlinkOrSymlinkTargets() throws Exception {
+		Fixture fixture = new Fixture(stream(0x1100, StreamCodingType.DOLBY_AC3));
+		fixture.pes(0x1100, pes(new byte[] { 1, 2 }, 123L, null, false), 184);
+		Path source = Files.write(temp.resolve("overwrite-source.m2ts"), fixture.bytes.toByteArray());
+		for (String kind : List.of("regular", "hardlink", "symlink", "dangling")) {
+			Path out = Files.createDirectory(temp.resolve("overwrite-" + kind));
+			Path output = out.resolve("pid_1100.ac3");
+			Path target = temp.resolve("target-" + kind);
+			if (!kind.equals("dangling"))
+				Files.writeString(target, "untouched");
+			switch (kind) {
+			case "regular" -> Files.writeString(output, "old output");
+			case "hardlink" -> Files.createLink(output, target);
+			case "symlink", "dangling" -> Files.createSymbolicLink(output, target);
+			default -> throw new AssertionError(kind);
+			}
+			Files.writeString(out.resolve("timing.json"), "old manifest");
+			new M2tsExtractor().extractTiming(source, fixture.info, out, null, null);
+			assertThat(Files.readAllBytes(output)).containsExactly((byte) 1, (byte) 2);
+			assertThat(Files.isSymbolicLink(output)).isFalse();
+			if (kind.equals("dangling"))
+				assertThat(target).doesNotExist();
+			else
+				assertThat(Files.readString(target)).isEqualTo("untouched");
+			assertThat(M2tsTiming.read(out.resolve("timing.json")).streams()).hasSize(1);
+		}
+	}
+
+	@Test
+	void unselectedOutputAliasDoesNotBlockExtraction() throws Exception {
+		Fixture fixture = new Fixture(stream(0x1100, StreamCodingType.DOLBY_AC3),
+				stream(0x1102, StreamCodingType.DOLBY_AC3));
+		fixture.pes(0x1100, pes(new byte[] { 1 }, 123L, null, false), 184);
+		Path out = Files.createDirectory(temp.resolve("unselected-alias"));
+		Path source = Files.write(out.resolve("pid_1102.ac3"), fixture.bytes.toByteArray());
+		byte[] original = Files.readAllBytes(source);
+		new M2tsExtractor().extractTiming(source, fixture.info, out, Set.of(0x1100), null);
+		assertThat(Files.readAllBytes(source)).isEqualTo(original);
+		assertThat(Files.readAllBytes(out.resolve("pid_1100.ac3"))).containsExactly((byte) 1);
+	}
+
+	@Test
+	void rejectsManifestSourceAliasesWithoutDeletingSourceOrOutputs() throws Exception {
+		Fixture fixture = new Fixture(stream(0x1100, StreamCodingType.DOLBY_AC3));
+		fixture.pes(0x1100, pes(new byte[] { 1 }, 123L, null, false), 184);
+		byte[] original = fixture.bytes.toByteArray();
+		for (String kind : List.of("same", "hardlink", "symlink")) {
+			Path out = Files.createDirectory(temp.resolve("manifest-alias-" + kind));
+			Path manifest = out.resolve("timing.json");
+			Path source = kind.equals("same") ? manifest : temp.resolve("manifest-source-" + kind);
+			Files.write(source, original);
+			if (kind.equals("hardlink"))
+				Files.createLink(manifest, source);
+			else if (kind.equals("symlink"))
+				Files.createSymbolicLink(manifest, source);
+			Path output = Files.writeString(out.resolve("pid_1100.ac3"), "old output");
+			assertThatThrownBy(() -> new M2tsExtractor().extractTiming(source, fixture.info, out, null, null))
+					.isInstanceOf(IOException.class).hasMessageContaining("Timing manifest aliases the source");
+			assertThat(Files.readAllBytes(source)).isEqualTo(original);
+			assertThat(Files.readString(output)).isEqualTo("old output");
+		}
+	}
+
+	@Test
+	void failedExtractionRemovesStagingFilesAndInvalidatesOldManifest() throws Exception {
+		Fixture fixture = new Fixture(stream(0x1100, StreamCodingType.DOLBY_AC3));
+		byte[] bad = pes(new byte[] { 1 }, 123L, null, false);
+		bad[9] &= (byte) 0xFE;
+		fixture.pes(0x1100, bad, 184);
+		Path source = Files.write(temp.resolve("failed-source.m2ts"), fixture.bytes.toByteArray());
+		Path out = Files.createDirectory(temp.resolve("failed-staging"));
+		Path output = Files.writeString(out.resolve("pid_1100.ac3"), "old output");
+		Files.writeString(out.resolve("timing.json"), "old manifest");
+		assertThatThrownBy(() -> new M2tsExtractor().extractTiming(source, fixture.info, out, null, null))
+				.isInstanceOf(IOException.class);
+		assertThat(Files.readString(output)).isEqualTo("old output");
+		assertThat(out.resolve("timing.json")).doesNotExist();
+		try (var files = Files.list(out)) {
+			assertThat(files.map(path -> path.getFileName().toString())).containsExactly("pid_1100.ac3");
+		}
 	}
 
 	@Test
@@ -220,6 +342,52 @@ class M2tsExtractorTimingTest {
 		assertThat(all.firstPcr90k()).isEqualTo(selected.firstPcr90k()).isEqualTo(90L);
 		assertThat(all.streams().getFirst()).isEqualTo(selected.streams().getFirst());
 		assertThat(selected.streams().getFirst().pesTimings().getFirst().packetIndex()).isEqualTo(6L);
+		assertThat(selected.atcSequences())
+				.containsExactly(new M2tsTimingManifest.AtcSequenceTiming(0, 0, 0, 12, 12_000, 12_000));
+	}
+
+	@Test
+	void splitsAtcForOutOfRangeAtsDeltasAndKeepsPlausibleWrap() throws Exception {
+		Fixture fixture = new Fixture(stream(0x1100, StreamCodingType.DOLBY_AC3));
+		fixture.pes(0x1100, pes(new byte[] { 1 }, 123L, null, false), 184);
+		for (int i = 0; i < 13; i++)
+			fixture.packet(0x1FFF, new byte[184], false, true);
+		long atsWrap = 1L << 30;
+		fixture.setAts(0, 249, 499, 30_499, 60_749, 60_749, 60_998, 61_248, 91_248, 121_249, atsWrap - 100, 150, 30_150,
+				60_151);
+		Path source = Files.write(temp.resolve("ats-boundaries.m2ts"), fixture.bytes.toByteArray());
+		Path out = temp.resolve("ats-boundaries");
+		var manifest = new M2tsExtractor().extractTiming(source, fixture.info, out, Set.of(0x1100), null);
+		assertThat(manifest.atcSequences()).containsExactly(new M2tsTimingManifest.AtcSequenceTiming(0, 0, 0, 0, 0, 0),
+				new M2tsTimingManifest.AtcSequenceTiming(1, 249, 249, 3, 30_499, 30_499),
+				new M2tsTimingManifest.AtcSequenceTiming(4, 60_749, 60_749, 4, 60_749, 60_749),
+				new M2tsTimingManifest.AtcSequenceTiming(5, 60_749, 60_749, 5, 60_749, 60_749),
+				new M2tsTimingManifest.AtcSequenceTiming(6, 60_998, 60_998, 8, 91_248, 91_248),
+				new M2tsTimingManifest.AtcSequenceTiming(9, 121_249, 121_249, 9, 121_249, 121_249),
+				new M2tsTimingManifest.AtcSequenceTiming(10, atsWrap - 100, atsWrap - 100, 12, 30_150,
+						atsWrap + 30_150),
+				new M2tsTimingManifest.AtcSequenceTiming(13, 60_151, 60_151, 13, 60_151, 60_151));
+		assertThat(M2tsTiming.read(out.resolve(M2tsTimingManifest.FILE_NAME))).isEqualTo(manifest);
+	}
+
+	@Test
+	void rejectsAmbiguousAtsEpochAndInvalidAtcManifestRanges() throws Exception {
+		Fixture ambiguous = new Fixture(stream(0x1100, StreamCodingType.DOLBY_AC3));
+		ambiguous.pes(0x1100, pes(new byte[] { 1 }, 123L, null, false), 184);
+		ambiguous.packet(0x1FFF, new byte[184], false, true);
+		ambiguous.setAts(0, 1L << 29);
+		assertThatThrownBy(() -> extract(ambiguous, "ambiguous-ats", true)).isInstanceOf(IOException.class)
+				.hasMessageContaining("Ambiguous ATS epoch");
+
+		Fixture valid = new Fixture(stream(0x1100, StreamCodingType.DOLBY_AC3));
+		valid.pes(0x1100, pes(new byte[] { 1 }, 123L, null, false), 184);
+		Path out = extract(valid, "invalid-atc", true);
+		M2tsTimingManifest current = M2tsTiming.read(out.resolve(M2tsTimingManifest.FILE_NAME));
+		var invalid = new M2tsTimingManifest(5, current.sourcePath(), current.sourceSize(), current.firstPcr90k(),
+				current.streams(), current.sourceSha256(), current.sourcePacketCounts(),
+				List.of(new M2tsTimingManifest.AtcSequenceTiming(1, 0, 0, 0, 0, 0)));
+		assertThatThrownBy(() -> M2tsTiming.write(temp.resolve("invalid-atc.json"), invalid))
+				.isInstanceOf(IOException.class).hasMessageContaining("Invalid ATC sequence");
 	}
 
 	@Test
@@ -237,9 +405,9 @@ class M2tsExtractorTimingTest {
 		assertThat(six.sourcePacketCounts()).isEmpty();
 		for (M2tsTimingManifest legacy : List.of(five, six)) {
 			var json = JsonMapperFactory.get().valueToTree(legacy);
-			((com.fasterxml.jackson.databind.node.ObjectNode) json).remove("sourcePacketCounts");
+			((ObjectNode) json).remove("sourcePacketCounts");
 			if (legacy.sourceSha256() == null)
-				((com.fasterxml.jackson.databind.node.ObjectNode) json).remove("sourceSha256");
+				((ObjectNode) json).remove("sourceSha256");
 			Path path = temp.resolve("v1-" + (legacy.sourceSha256() == null) + ".json");
 			JsonMapperFactory.get().writeValue(path.toFile(), json);
 			assertThat(M2tsTiming.read(path)).isEqualTo(legacy);
@@ -271,7 +439,7 @@ class M2tsExtractorTimingTest {
 			assertThat(temp.resolve("not-written.json")).doesNotExist();
 		}
 		var missing = JsonMapperFactory.get().valueToTree(current);
-		((com.fasterxml.jackson.databind.node.ObjectNode) missing).remove("sourcePacketCounts");
+		((ObjectNode) missing).remove("sourcePacketCounts");
 		Path path = temp.resolve("missing-counts.json");
 		JsonMapperFactory.get().writeValue(path.toFile(), missing);
 		assertThatThrownBy(() -> M2tsTiming.read(path)).isInstanceOf(IOException.class);
@@ -634,7 +802,7 @@ class M2tsExtractorTimingTest {
 		void packet(int pid, byte[] payload, boolean start, boolean stuffing) {
 			byte[] packet = new byte[192];
 			Arrays.fill(packet, (byte) 0xFF);
-			Arrays.fill(packet, 0, 4, (byte) 0);
+			writeDefaultAts(packet);
 			packet[4] = 0x47;
 			packet[5] = (byte) ((start ? 0x40 : 0) | (pid >> 8));
 			packet[6] = (byte) pid;
@@ -655,10 +823,28 @@ class M2tsExtractorTimingTest {
 			bytes.writeBytes(packet);
 		}
 
+		void setAts(long... values) {
+			byte[] source = bytes.toByteArray();
+			if (values.length != source.length / 192)
+				throw new IllegalArgumentException("One ATS value is required per source packet");
+			for (int i = 0; i < values.length; i++) {
+				long ats = values[i];
+				if (ats < 0 || ats >= (1L << 30))
+					throw new IllegalArgumentException("ATS is outside the 30-bit range");
+				int offset = i * 192;
+				source[offset] = (byte) (ats >> 24);
+				source[offset + 1] = (byte) (ats >> 16);
+				source[offset + 2] = (byte) (ats >> 8);
+				source[offset + 3] = (byte) ats;
+			}
+			bytes.reset();
+			bytes.writeBytes(source);
+		}
+
 		void pcr(long base) {
 			byte[] packet = new byte[192];
 			Arrays.fill(packet, (byte) 0xFF);
-			Arrays.fill(packet, 0, 4, (byte) 0);
+			writeDefaultAts(packet);
 			int pid = info.getPcrPid();
 			packet[4] = 0x47;
 			packet[5] = (byte) (pid >> 8);
@@ -678,7 +864,7 @@ class M2tsExtractorTimingTest {
 		void adaptationOnly(int pid) {
 			byte[] packet = new byte[192];
 			Arrays.fill(packet, (byte) 0xFF);
-			Arrays.fill(packet, 0, 4, (byte) 0);
+			writeDefaultAts(packet);
 			packet[4] = 0x47;
 			packet[5] = (byte) (pid >> 8);
 			packet[6] = (byte) pid;
@@ -686,6 +872,14 @@ class M2tsExtractorTimingTest {
 			packet[8] = (byte) 183;
 			packet[9] = 0;
 			bytes.writeBytes(packet);
+		}
+
+		private void writeDefaultAts(byte[] packet) {
+			long ats = (bytes.size() / 192L * 1_000) & ((1L << 30) - 1);
+			packet[0] = (byte) (ats >> 24);
+			packet[1] = (byte) (ats >> 16);
+			packet[2] = (byte) (ats >> 8);
+			packet[3] = (byte) ats;
 		}
 	}
 }

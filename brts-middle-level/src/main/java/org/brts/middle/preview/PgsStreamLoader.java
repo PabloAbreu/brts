@@ -31,6 +31,7 @@ import org.brts.lowlevel.igs.RleConverter;
 import org.brts.lowlevel.igs.model.CompositionObject;
 import org.brts.lowlevel.igs.model.IgsObject;
 import org.brts.lowlevel.igs.model.IgsPalette;
+import org.brts.lowlevel.igs.model.IgsRawSegment;
 import org.brts.lowlevel.pgs.PgsM2tsExtractor;
 import org.brts.lowlevel.pgs.PgsM2tsExtractor.EsData;
 import org.brts.lowlevel.pgs.PgsParser;
@@ -43,9 +44,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -120,8 +123,7 @@ public class PgsStreamLoader {
 		log.info("Using PGS stream at PID 0x{}", Integer.toHexString(selected.getPid()));
 
 		EsData esData = PgsM2tsExtractor.demuxToMemory(m2tsFile, info, selected.getPid());
-		List<org.brts.lowlevel.igs.model.IgsRawSegment> segments = PgsM2tsExtractor.parseSegments(esData.esBytes(),
-				esData.boundaries());
+		List<IgsRawSegment> segments = PgsM2tsExtractor.parseSegments(esData.esBytes(), esData.boundaries());
 		List<PgsDisplaySet> displaySets = PgsParser.parseGroupAndReassemble(segments);
 		if (displaySets.isEmpty()) {
 			throw new IOException("No PGS display sets found in " + m2tsFile);
@@ -157,8 +159,7 @@ public class PgsStreamLoader {
 	}
 
 	private String pidList(List<M2tsStreamInfo> streams) {
-		return streams.stream().map(s -> "0x" + Integer.toHexString(s.getPid()))
-				.collect(java.util.stream.Collectors.joining(", "));
+		return streams.stream().map(s -> "0x" + Integer.toHexString(s.getPid())).collect(Collectors.joining(", "));
 	}
 
 	private boolean isVideo(StreamCodingType codingType) {
@@ -224,7 +225,7 @@ public class PgsStreamLoader {
 			objectsById.put(o.getId(), o);
 		}
 
-		List<PgsSubtitleItem.RenderedObject> rendered = new java.util.ArrayList<>();
+		List<PgsSubtitleItem.RenderedObject> rendered = new ArrayList<>();
 		for (CompositionObject co : pcs.getCompositionObjects()) {
 			IgsObject obj = objectsById.get(co.getObjectIdRef());
 			if (obj == null || palette == null) {

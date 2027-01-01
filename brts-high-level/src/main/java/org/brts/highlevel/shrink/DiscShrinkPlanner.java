@@ -31,8 +31,13 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+
+import org.brts.common.model.StreamCodingType;
+import org.brts.lowlevel.shrink.M2tsShrinkConfig.AudioDownconversion;
+import org.brts.lowlevel.shrink.M2tsShrinkInventory.Track;
 
 /** Resolves playlist language preferences and allocates deterministic per-clip byte budgets. */
 public final class DiscShrinkPlanner {
@@ -49,6 +54,7 @@ public final class DiscShrinkPlanner {
 			throw new IllegalArgumentException("fixedBytes must be non-negative and targetBytes must be positive");
 		}
 		validatePreferences(descriptor);
+		AudioDowngradeRuleResolver audioRules = new AudioDowngradeRuleResolver(descriptor.getAudioDowngradeRules());
 
 		Map<String, Clip> clipsById = new LinkedHashMap<>();
 		for (Clip clip : clips) {
@@ -93,24 +99,40 @@ public final class DiscShrinkPlanner {
 			refs.sort(String::compareTo);
 			Selection selection = selectionForClip(descriptor, clip, refs);
 			boolean canShrink = clip.reducible() && !clip.hasEmbeddedIgs();
+			Map<Integer, AudioDownconversion> conversions = new LinkedHashMap<>();
 			if (canShrink) {
+				for (Stream stream : clip.streams()) {
+					if (stream.kind() == StreamKind.AUDIO && selection.audioPids().contains(stream.pid())) {
+						AudioDownconversion target = audioRules.resolve(clip.id(), stream);
+						if (target != null) {
+							conversions.put(stream.pid(), target);
+						}
+					}
+				}
+			}
+			// Interlaced clips may still be filtered, but no savings are assumed in the disc budget.
+			if (canShrink && !clip.interlaced()) {
 				reducible.add(clip);
 			} else {
 				committedFixedBytes = Math.addExact(committedFixedBytes, clip.sourceBytes());
 			}
-			result.put(clip.id(),
-					new ClipPlan(clip.id(), clip.sourceBytes(), clip.sourceBytes(), selection.audioPids(),
-							selection.subtitlePids(), refs, canShrink,
-							clip.hasEmbeddedIgs() ? "embedded IGS; copied without reduction"
-									: clip.reducible() ? null : "unsupported clip topology; copied without reduction"));
+			result.put(clip.id(), new ClipPlan(clip.id(), clip.sourceBytes(), clip.sourceBytes(), selection.audioPids(),
+					selection.subtitlePids(), refs, canShrink,
+					clip.hasEmbeddedIgs() ? "embedded IGS; copied without reduction"
+							: !clip.reducible() ? "unsupported clip topology; copied without reduction"
+									: clip.interlaced()
+											? "interlaced video; full source size reserved; no estimated savings"
+											: null,
+					conversions));
 		}
 
 		long availableForReducible = Math.max(0, targetBytes - committedFixedBytes);
 		Map<String, Long> budgets = allocate(reducible, availableForReducible);
 		for (Clip clip : reducible) {
 			ClipPlan old = result.get(clip.id());
-			result.put(clip.id(), new ClipPlan(old.clipId(), old.sourceBytes(), budgets.get(clip.id()),
-					old.retainedAudioPids(), old.retainedSubtitlePids(), old.playlistIds(), true, null));
+			result.put(clip.id(),
+					new ClipPlan(old.clipId(), old.sourceBytes(), budgets.get(clip.id()), old.retainedAudioPids(),
+							old.retainedSubtitlePids(), old.playlistIds(), true, null, old.audioDownconversions()));
 		}
 		long reducibleBudget = 0;
 		for (long budget : budgets.values()) {
@@ -181,7 +203,7 @@ public final class DiscShrinkPlanner {
 		if (preferences == null) {
 			return true;
 		}
-		String normalized = language == null ? "" : language.trim().toLowerCase(java.util.Locale.ROOT);
+		String normalized = language == null ? "" : language.trim().toLowerCase(Locale.ROOT);
 		if (normalized.isEmpty() || "und".equals(normalized)) {
 			return true;
 		}
@@ -194,7 +216,7 @@ public final class DiscShrinkPlanner {
 		}
 		Set<String> result = new HashSet<>();
 		for (String value : values) {
-			result.add(value.toLowerCase(java.util.Locale.ROOT));
+			result.add(value.toLowerCase(Locale.ROOT));
 		}
 		return result;
 	}
@@ -275,18 +297,37 @@ public final class DiscShrinkPlanner {
 		AUDIO, SUBTITLE, OTHER
 	}
 
-	public record Stream(int pid, StreamKind kind, String language) {
+	public record Stream(int pid, StreamKind kind, String language, StreamCodingType codingType, Integer channels,
+			Integer declaredBitrateKbps) {
 		public Stream {
 			if (pid < 0x20 || pid > 0x1FFE || kind == null) {
 				throw new IllegalArgumentException("Invalid stream PID or kind");
 			}
 		}
+
+		public Stream(int pid, StreamKind kind, String language) {
+			this(pid, kind, language, null, null, null);
+		}
+
+		/** Preserve all source audio metadata from the joined M2TS/CLPI inventory. */
+		public Stream(Track track) {
+			this(track.pid(),
+					track.codingType() != null && track.codingType().isAudio() ? StreamKind.AUDIO
+							: track.codingType() != null && track.codingType().isSubtitle() ? StreamKind.SUBTITLE
+									: StreamKind.OTHER,
+					track.language(), track.codingType(), track.channels(), track.declaredBitrateKbps());
+		}
 	}
 
 	/** Inventory entry; playlist references contain main PlayItem clips only, not type-3 SubPath assets. */
-	public record Clip(String id, long sourceBytes, List<Stream> streams, boolean hasEmbeddedIgs, boolean reducible) {
+	public record Clip(String id, long sourceBytes, List<Stream> streams, boolean hasEmbeddedIgs, boolean reducible,
+			boolean interlaced) {
 		public Clip {
 			streams = streams == null ? List.of() : List.copyOf(streams);
+		}
+
+		public Clip(String id, long sourceBytes, List<Stream> streams, boolean hasEmbeddedIgs, boolean reducible) {
+			this(id, sourceBytes, streams, hasEmbeddedIgs, reducible, false);
 		}
 	}
 
@@ -297,17 +338,25 @@ public final class DiscShrinkPlanner {
 	}
 
 	public record ClipPlan(String clipId, long sourceBytes, long targetBytes, List<Integer> retainedAudioPids,
-			List<Integer> retainedSubtitlePids, List<String> playlistIds, boolean reducible, String note) {
+			List<Integer> retainedSubtitlePids, List<String> playlistIds, boolean reducible, String note,
+			Map<Integer, AudioDownconversion> audioDownconversions) {
 		public ClipPlan {
 			retainedAudioPids = List.copyOf(retainedAudioPids);
 			retainedSubtitlePids = List.copyOf(retainedSubtitlePids);
 			playlistIds = List.copyOf(playlistIds);
+			audioDownconversions = Map.copyOf(audioDownconversions);
+		}
+
+		public ClipPlan(String clipId, long sourceBytes, long targetBytes, List<Integer> retainedAudioPids,
+				List<Integer> retainedSubtitlePids, List<String> playlistIds, boolean reducible, String note) {
+			this(clipId, sourceBytes, targetBytes, retainedAudioPids, retainedSubtitlePids, playlistIds, reducible,
+					note, Map.of());
 		}
 	}
 
 	public record Plan(long targetBytes, long fixedBytes, long allocatedClipBytes, Map<String, ClipPlan> clips) {
 		public Plan {
-			clips = Map.copyOf(clips);
+			clips = Map.copyOf(java.util.Objects.requireNonNull(clips, "missing plan.clips"));
 		}
 	}
 }

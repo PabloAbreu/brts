@@ -31,6 +31,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -257,7 +258,7 @@ class M2tsVideoMetadataProbeTest {
 			for (int plane = 0; plane < 3; plane++) {
 				int size = frame.linesize(plane) * (plane == 0 ? 480 : 240);
 				byte[] pixels = new byte[size];
-				java.util.Arrays.fill(pixels, (byte) (plane == 0 ? 16 : 128));
+				Arrays.fill(pixels, (byte) (plane == 0 ? 16 : 128));
 				frame.data(plane).put(pixels);
 			}
 			for (int i = 0; i < 4; i++) {

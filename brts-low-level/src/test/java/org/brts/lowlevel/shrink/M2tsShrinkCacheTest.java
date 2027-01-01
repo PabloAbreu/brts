@@ -42,6 +42,9 @@ import org.brts.common.m2ts.M2tsExtractor;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
 import org.brts.common.model.StreamCodingType;
+import org.brts.common.model.Timestamp;
+import org.brts.lowlevel.model.clpi.ClipInfo;
+import org.brts.lowlevel.model.clpi.ClipStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -81,7 +84,40 @@ class M2tsShrinkCacheTest {
 	}
 
 	@Test
-	void sortsSelectionButDistinguishesNullAndEmptyAndIgnoresBitrateHints() throws Exception {
+	void cachedInventoryRetainsConservativeClpiChannelDiscovery() throws Exception {
+		Fixture fixture = fixture();
+		fixture.info.getStreams().get(1).setChannels(5);
+		fixture.info.getStreams().get(2).setCodingType(StreamCodingType.DTS_HD_MASTER_AUDIO);
+		ClipInfo clip = new ClipInfo();
+		clip.setDuration(Timestamp.ofTicks(180_000));
+		clip.setStreams(fixture.info.getStreams().stream().map(stream -> {
+			ClipStream entry = new ClipStream();
+			entry.setPid(stream.getPid());
+			entry.setCodingType(stream.getCodingType());
+			if (stream.getPid() == 0x1100)
+				entry.setAudioChannelLayout(0x06);
+			else if (stream.getPid() == 0x1102)
+				entry.setAudioChannelLayout(0x03);
+			return entry;
+		}).toList());
+		var resolver = new M2tsShrinkInputResolver(path -> fixture.info, path -> clip, new M2tsPidPacketCounter());
+		AtomicInteger discoveries = new AtomicInteger();
+		var cache = new M2tsShrinkCache((root, id) -> {
+			discoveries.incrementAndGet();
+			return resolver.discover(root, id);
+		}, (source, info, directory, pids) -> new M2tsExtractor().extractTiming(source, info, directory, pids, null));
+
+		var first = cache.prepare(fixture.root, "00001", new M2tsShrinkConfig(), fixture.output, null);
+		var second = cache.prepare(fixture.root, "00001", new M2tsShrinkConfig(), fixture.output, null);
+
+		assertThat(discoveries).hasValue(1);
+		assertThat(first.inventory().track(0x1100).channels()).isNull();
+		assertThat(first.inventory().track(0x1102).channels()).isEqualTo(2);
+		assertThat(second.inventory()).isEqualTo(first.inventory());
+	}
+
+	@Test
+	void sortsSelectionButDistinguishesNullAndEmpty() throws Exception {
 		Fixture fixture = fixture();
 		AtomicInteger discoveries = new AtomicInteger();
 		AtomicInteger extractions = new AtomicInteger();
@@ -90,7 +126,6 @@ class M2tsShrinkCacheTest {
 		config.setAudioPids(List.of(0x1102, 0x1100));
 		var first = cache.prepare(fixture.root, "00001", config, fixture.output, null);
 		config.setAudioPids(List.of(0x1100, 0x1102));
-		config.getMinimumAudioBitrateKbps().put(0x1100, 192);
 		assertThat(cache.prepare(fixture.root, "00001", config, fixture.output, null).cache().reference())
 				.isEqualTo(first.cache().reference());
 		assertThat(extractions).hasValue(1);
@@ -213,9 +248,9 @@ class M2tsShrinkCacheTest {
 		return new M2tsShrinkCache((root, id) -> {
 			discoveries.incrementAndGet();
 			return metadata(fixture);
-		}, (source, info, directory, pids) -> {
+		}, (source, info, directory, pids, hash) -> {
 			extractions.incrementAndGet();
-			return new M2tsExtractor().extractTiming(source, info, directory, pids, null);
+			return new M2tsExtractor().extractTiming(source, info, directory, pids, hash);
 		});
 	}
 

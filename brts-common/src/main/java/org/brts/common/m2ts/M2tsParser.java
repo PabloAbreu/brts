@@ -562,7 +562,7 @@ public class M2tsParser {
 				case descriptor_tag_ISO_639_LANGUAGE -> {
 					// ISO 639 language descriptor
 					if (descLen >= 3) {
-						String lang = new String(sp, descPos + 2, 3, java.nio.charset.StandardCharsets.US_ASCII).trim();
+						String lang = new String(sp, descPos + 2, 3, StandardCharsets.US_ASCII).trim();
 						log.debug("  Language descriptor: {}", lang);
 						if (!lang.isBlank())
 							streamInfo.setLanguage(lang);

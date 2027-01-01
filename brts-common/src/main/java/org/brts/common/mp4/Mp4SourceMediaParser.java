@@ -38,6 +38,7 @@ import org.brts.common.mkv.SourceMediaParser;
 import org.brts.common.model.StreamCodingType;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
 import org.bytedeco.ffmpeg.avformat.AVStream;
+import org.bytedeco.ffmpeg.avutil.AVDictionary;
 import org.bytedeco.ffmpeg.avutil.AVDictionaryEntry;
 import org.bytedeco.javacpp.BytePointer;
 
@@ -85,7 +86,7 @@ public class Mp4SourceMediaParser implements SourceMediaParser {
 		}
 
 		try {
-			ret = avformat_find_stream_info(fmtCtx, (org.bytedeco.ffmpeg.avutil.AVDictionary) null);
+			ret = avformat_find_stream_info(fmtCtx, (AVDictionary) null);
 			if (ret < 0) {
 				throw new IOException("avformat_find_stream_info failed for '" + path + "': " + ret);
 			}

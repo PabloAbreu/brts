@@ -39,7 +39,7 @@ public class PlayItem {
 	/** Clip name without extension (5-digit, e.g. "00001"). */
 	private String clipName;
 
-	/** Clip codec identifier (usually "M2TS"). */
+	/** Connection condition for this PlayItem. */
 	private int connectionCondition = 1;
 
 	/** Is seamless angle change allowed? (always false for single-angle). */
@@ -55,4 +55,6 @@ public class PlayItem {
 	/** Stream-table — PIDs and attributes of streams to present from this clip. */
 	private List<PlayItemStream> streams;
 
+	/** STC sequence referenced by this PlayItem. */
+	private int refToStcId = 0;
 }

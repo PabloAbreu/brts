@@ -50,7 +50,25 @@ public interface WholeM2tsConverter {
 
 	record M2tsConversionRequest(M2tsShrinkInventory inventory, M2tsShrinkPlan shrinkPlan, M2tsShrinkConfig config,
 			Path destinationRoot, Path workspace, String clipId, boolean computeSha256,
-			ExtractionCache.Reference extractionCache) {
+			ExtractionCache.Reference extractionCache, Long maximumOutputBytes) {
+		public M2tsConversionRequest {
+			if (maximumOutputBytes != null && maximumOutputBytes <= 0) {
+				throw new IllegalArgumentException("maximumOutputBytes must be positive");
+			}
+		}
+
+		/** Standalone jobs enforce their planning target unless a caller supplies a separate ceiling. */
+		public M2tsConversionRequest(M2tsShrinkInventory inventory, M2tsShrinkPlan shrinkPlan, M2tsShrinkConfig config,
+				Path destinationRoot, Path workspace, String clipId, boolean computeSha256,
+				ExtractionCache.Reference extractionCache) {
+			this(inventory, shrinkPlan, config, destinationRoot, workspace, clipId, computeSha256, extractionCache,
+					null);
+		}
+
+		public long effectiveMaximumOutputBytes() {
+			return maximumOutputBytes == null ? shrinkPlan.targetBytes() : maximumOutputBytes;
+		}
+
 		/** Legacy standalone callers retain extraction as the first ordinary batch step. */
 		public M2tsConversionRequest(M2tsShrinkInventory inventory, M2tsShrinkPlan shrinkPlan, M2tsShrinkConfig config,
 				Path destinationRoot, Path workspace, String clipId, boolean computeSha256) {

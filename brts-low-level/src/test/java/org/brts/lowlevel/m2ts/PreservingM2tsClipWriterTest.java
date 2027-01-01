@@ -31,12 +31,15 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 import org.brts.common.json.JsonMapperFactory;
 import org.brts.common.m2ts.ExtractionCache;
+import org.brts.common.m2ts.BlurayLpcmInspector;
 import org.brts.common.m2ts.M2tsTiming;
+import org.brts.common.m2ts.SourceFingerprint;
 import org.brts.common.m2ts.model.M2tsDescriptor;
 import org.brts.common.m2ts.model.M2tsInfo;
 import org.brts.common.m2ts.model.M2tsStreamInfo;
@@ -45,16 +48,71 @@ import org.brts.common.m2ts.model.M2tsTimingManifest.SegmentTiming;
 import org.brts.common.m2ts.model.M2tsTimingManifest.StreamTiming;
 import org.brts.common.model.StreamCodingType;
 import org.brts.common.model.Timestamp;
+import org.brts.common.utils.AudioUtils.AudioInfo;
 import org.brts.lowlevel.clpi.ClpiRegenOptions;
 import org.brts.lowlevel.model.clpi.ClipInfo;
 import org.brts.lowlevel.model.clpi.ClipStream;
 import org.brts.lowlevel.model.clpi.EpMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class PreservingM2tsClipWriterTest {
 	@TempDir
 	Path temp;
+
+	@Test
+	void transformedTrueHdCoreUsesActualMetadataAndEncodesRemainStrict() throws Exception {
+		Path audio = Files.writeString(temp.resolve("audio.ac3"), "audio");
+		Path metadata = temp.resolve("audio.json");
+		var entry = new M2tsDescriptor.StreamEntry();
+		entry.setPid(0x1100);
+		entry.setFile(audio.toString());
+		entry.setAudioMetadataFile(metadata.toString());
+		entry.setSourceStreamTypeByte(0x83);
+		entry.setStreamTypeByte(0x81);
+		entry.setAudioConversionMode("TRUEHD_AC3_CORE");
+		var descriptor = new M2tsDescriptor();
+		descriptor.setStreams(List.of(entry));
+		for (int channels : List.of(1, 2, 6)) {
+			writeAudioMetadata(metadata, new AudioInfo(10, 0x81, channels, 48_000, 448), "TRUEHD_AC3_CORE");
+			PreservingM2tsClipWriter.resolveAudioTransformationMetadata(descriptor);
+			assertThat(entry.getChannels()).isEqualTo(channels);
+			assertThat(entry.getBitrateKbps()).isEqualTo(448);
+			assertThat(entry.getSampleRateHz()).isEqualTo(48_000);
+		}
+		entry.setSourceStreamTypeByte(0x86);
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.resolveAudioTransformationMetadata(descriptor))
+				.isInstanceOf(IOException.class).hasMessageContaining("requires a TrueHD source");
+		entry.setSourceStreamTypeByte(0x83);
+		entry.setAudioConversionMode("AC3_640_KBPS_5_1");
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.resolveAudioTransformationMetadata(descriptor))
+				.isInstanceOf(IOException.class).hasMessageContaining("metadata mode");
+		writeAudioMetadata(metadata, new AudioInfo(10, 0x81, 6, 48_000, 448), "AC3_640_KBPS_5_1");
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.resolveAudioTransformationMetadata(descriptor))
+				.isInstanceOf(IOException.class).hasMessageContaining("requested profile");
+		writeAudioMetadata(metadata, new AudioInfo(10, 0x81, 6, 48_000, 640), "AC3_640_KBPS_5_1");
+		PreservingM2tsClipWriter.resolveAudioTransformationMetadata(descriptor);
+		entry.setAudioConversionMode("TRUEHD_AC3_CORE");
+		for (AudioInfo invalid : List.of(new AudioInfo(10, 0x82, 2, 48_000, 448),
+				new AudioInfo(10, 0x81, 2, 44_100, 448), new AudioInfo(10, 0x81, 0, 48_000, 448),
+				new AudioInfo(10, 0x81, 2, 48_000, 0))) {
+			writeAudioMetadata(metadata, invalid, "TRUEHD_AC3_CORE");
+			assertThatThrownBy(() -> PreservingM2tsClipWriter.resolveAudioTransformationMetadata(descriptor))
+					.isInstanceOf(IOException.class);
+		}
+	}
+
+	private static void writeAudioMetadata(Path path, AudioInfo info, String mode) throws IOException {
+		com.fasterxml.jackson.databind.node.ObjectNode metadata = JsonMapperFactory.get().valueToTree(info);
+		metadata.put("conversionMode", mode);
+		JsonMapperFactory.get().writeValue(path.toFile(), metadata);
+	}
 
 	@Test
 	void acceptsSingleAvcOrHevcSourceVideo() throws Exception {
@@ -147,6 +205,26 @@ class PreservingM2tsClipWriterTest {
 	}
 
 	@Test
+	void rejectsTransformedLpcmBeforeBackendOrPublication() {
+		var descriptor = new M2tsDescriptor();
+		descriptor.setOutputName("00001");
+		descriptor.setSourceM2ts("/source/00001.m2ts");
+		descriptor.setSourceClpi("/source/00001.clpi");
+		descriptor.setTimingManifest("/work/timing.json");
+		descriptor.setMaximumOutputBytes(123_456L);
+		var entry = new M2tsDescriptor.StreamEntry();
+		entry.setPid(0x1100);
+		entry.setSourceStreamTypeByte(0x80);
+		entry.setStreamTypeByte(0x81);
+		descriptor.setStreams(List.of(entry));
+		assertThatThrownBy(() -> new PreservingM2tsClipWriter().write(descriptor, temp.resolve("00001.m2ts"),
+				temp.resolve("00001.clpi"))).isInstanceOf(IOException.class)
+				.hasMessageContaining("Transformed audio requires a probed output metadata sidecar");
+		assertThat(temp.resolve("00001.m2ts")).doesNotExist();
+		assertThat(temp.resolve("00001.clpi")).doesNotExist();
+	}
+
+	@Test
 	void normalizesAbsoluteWrappedSupAndKeepsLateClear() throws Exception {
 		long origin = (1L << 33) + 1_000;
 		long pts = origin + 90_000;
@@ -213,6 +291,119 @@ class PreservingM2tsClipWriterTest {
 	}
 
 	@Test
+	void convertedAudioPreservesFirstPtsAndAllowsOnlyOneOutputFrameOfDurationDrift() throws Exception {
+		var descriptor = new M2tsDescriptor.StreamEntry();
+		descriptor.setPid(0x1100);
+		descriptor.setSourceStreamTypeByte(StreamCodingType.DTS_HD.getCodingTypeByte());
+		descriptor.setStreamTypeByte(StreamCodingType.DOLBY_AC3.getCodingTypeByte());
+		descriptor.setSampleRateHz(48_000);
+		var source = timing(StreamCodingType.DTS_HD, List.of(90_000L, 180_000L, 270_000L));
+		var converted = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 90_000L, 180_000L));
+		PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, converted, 90_000, descriptor);
+
+		var shiftedStart = timing(StreamCodingType.DOLBY_AC3, List.of(1L, 90_001L, 180_001L));
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, shiftedStart,
+				90_000, descriptor)).isInstanceOf(IOException.class).hasMessageContaining("first PTS")
+				.hasMessageContaining("sourceFirst=90000, alignedOutputFirst=90001, shift=90000 ticks");
+		var tooShort = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 80_000L, 160_000L));
+		assertThatThrownBy(
+				() -> PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, tooShort, 90_000, descriptor))
+				.isInstanceOf(IOException.class).hasMessageContaining("one codec frame");
+	}
+
+	@Test
+	void trueHdToAc3ReportsSignedDurationDiscrepancyWithoutRelaxingOneFrameLimit() throws Exception {
+		var descriptor = new M2tsDescriptor.StreamEntry();
+		descriptor.setPid(0x1100);
+		descriptor.setSourceStreamTypeByte(StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte());
+		descriptor.setStreamTypeByte(StreamCodingType.DOLBY_AC3.getCodingTypeByte());
+		descriptor.setSampleRateHz(48_000);
+		var source = timing(StreamCodingType.DOLBY_TRUEHD, List.of(90_000L, 180_000L, 270_000L));
+		for (long delta : List.of(0L, -2880L, 2880L)) {
+			var output = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 90_000L, 180_000L + delta));
+			PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, output, 90_000, descriptor);
+		}
+		for (long delta : List.of(-2881L, 2881L, -5760L, 5760L)) {
+			var output = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 90_000L, 180_000L + delta));
+			assertThatThrownBy(() -> PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, output, 90_000,
+					descriptor)).isInstanceOf(IOException.class)
+					.hasMessageContaining("Converted audio duration differs from source by more than one codec frame")
+					.hasMessageContaining("PID=4352, codec=DOLBY_TRUEHD->DOLBY_AC3, sampleRate=48000 Hz")
+					.hasMessageContaining("PES PTS spans: source=180000 ticks (2000.000 ms)")
+					.hasMessageContaining(String.format(Locale.ROOT, "output=%d ticks (%.3f ms)", 180_000 + delta,
+							(180_000 + delta) / 90.0))
+					.hasMessageContaining(String.format(Locale.ROOT, "delta(output-source)=%+d ticks (%+.3f ms)", delta,
+							delta / 90.0))
+					.hasMessageContaining(String.format(Locale.ROOT, "discrepancy=%.3f output codec frames",
+							Math.abs(delta) / 2880.0))
+					.hasMessageContaining("tolerance=2880 ticks (32.000 ms, one codec frame)");
+		}
+	}
+
+	@Test
+	void convertedAudioLogsDurationsAndAlignedPtsEndpointsAtDebug() throws Exception {
+		var descriptor = new M2tsDescriptor.StreamEntry();
+		descriptor.setPid(0x1100);
+		descriptor.setSourceStreamTypeByte(StreamCodingType.DOLBY_TRUEHD.getCodingTypeByte());
+		descriptor.setStreamTypeByte(StreamCodingType.DOLBY_AC3.getCodingTypeByte());
+		descriptor.setSampleRateHz(48_000);
+		var source = timing(StreamCodingType.DOLBY_TRUEHD, List.of(90_000L, 180_000L, 270_000L));
+		var output = timing(StreamCodingType.DOLBY_AC3, List.of(0L, 90_000L, 177_120L));
+		Logger logger = (Logger) LoggerFactory.getLogger(PreservingM2tsClipWriter.class);
+		Level originalLevel = logger.getLevel();
+		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		appender.start();
+		logger.addAppender(appender);
+		try {
+			logger.setLevel(Level.DEBUG);
+			PreservingM2tsClipWriter.validateConvertedAudioPresentation(source, output, 90_000, descriptor);
+			assertThat(appender.list).allMatch(event -> event.getLevel() == Level.DEBUG);
+			assertThat(appender.list).extracting(ILoggingEvent::getFormattedMessage).anySatisfy(message -> {
+				assertThat(message).contains("Converted audio duration validation:", "PID=4352",
+						"source=180000 ticks (2000.000 ms)", "output=177120 ticks (1968.000 ms)",
+						"delta(output-source)=-2880 ticks (-32.000 ms)", "discrepancy=1.000 output codec frames",
+						"tolerance=2880 ticks (32.000 ms, one codec frame)");
+			}).anySatisfy(message -> {
+				assertThat(message).contains("sourceFirst=90000, sourceLast=270000, outputFirst=90000",
+						"outputLast=267120, shift=90000 ticks, sourcePesCount=3, outputPesCount=3",
+						"output PTS aligned");
+			});
+		} finally {
+			logger.detachAppender(appender);
+			logger.setLevel(originalLevel);
+			appender.stop();
+		}
+	}
+
+	@Test
+	void convertedAudioClipUsesDeclaredOutputCodecAndLayout() throws Exception {
+		var source = clip(StreamCodingType.H264_AVC);
+		var sourceAudio = new ClipStream();
+		sourceAudio.setPid(0x1100);
+		sourceAudio.setCodingType(StreamCodingType.DTS_HD);
+		sourceAudio.setLanguage("eng");
+		sourceAudio.setAudioChannelLayout(0x0C);
+		sourceAudio.setSampleRate(0x04);
+		source.setStreams(List.of(source.getStreams().getFirst(), sourceAudio));
+		var output = clip(StreamCodingType.H264_AVC);
+		var outputAudio = new ClipStream();
+		outputAudio.setPid(0x1100);
+		outputAudio.setCodingType(StreamCodingType.DOLBY_AC3);
+		outputAudio.setLanguage("eng");
+		outputAudio.setAudioChannelLayout(0x03);
+		outputAudio.setSampleRate(0x01);
+		output.setStreams(List.of(output.getStreams().getFirst(), outputAudio));
+		var converted = new M2tsDescriptor.StreamEntry();
+		converted.setPid(0x1100);
+		converted.setSourceStreamTypeByte(StreamCodingType.DTS_HD.getCodingTypeByte());
+		converted.setStreamTypeByte(StreamCodingType.DOLBY_AC3.getCodingTypeByte());
+		converted.setChannels(2);
+		converted.setSampleRateHz(48_000);
+		PreservingM2tsClipWriter.validateClip(source, output, Set.of(0x1011, 0x1100),
+				List.of(video(0x1011, StreamCodingType.H264_AVC), converted));
+	}
+
+	@Test
 	void metaSchedulesSignedAudioDelayAndSourceVideoClock() throws Exception {
 		var descriptor = new M2tsDescriptor();
 		var video = new M2tsDescriptor.StreamEntry();
@@ -255,10 +446,112 @@ class PreservingM2tsClipWriterTest {
 
 	@Test
 	void writerStillRejectsAudioCodecsOutsidePreservationSupport() {
-		for (var type : List.of(StreamCodingType.LPCM, StreamCodingType.TEXT_SUBTITLE,
-				StreamCodingType.INTERACTIVE_GRAPHICS)) {
+		for (var type : List.of(StreamCodingType.TEXT_SUBTITLE, StreamCodingType.INTERACTIVE_GRAPHICS)) {
 			assertThat(PreservingM2tsClipWriter.isSupportedPreservationCodec(type)).isFalse();
 		}
+	}
+
+	@Test
+	void lpcmRetentionProvesRawBytesSampleClockAndMuxFrameSize() throws Exception {
+		assertThat(PreservingM2tsClipWriter.isSupportedPreservationCodec(StreamCodingType.LPCM)).isTrue();
+		byte[] packet = new byte[964];
+		packet[0] = 3;
+		packet[1] = (byte) 0xc0;
+		packet[2] = 0x31;
+		packet[3] = 0x40;
+		byte[] bytes = new byte[packet.length * 2];
+		System.arraycopy(packet, 0, bytes, 0, packet.length);
+		System.arraycopy(packet, 0, bytes, packet.length, packet.length);
+		Path source = Files.write(temp.resolve("source.lpcm"), bytes);
+		Path generated = Files.write(temp.resolve("generated.lpcm"), bytes);
+		var original = lpcmTiming(90_000, 450, packet.length);
+		var output = lpcmTiming(0, 450, packet.length);
+		var clpi = new ClipStream();
+		clpi.setAudioChannelLayout(3);
+		clpi.setSampleRate(1);
+		var inspection = BlurayLpcmInspector.inspect(source, original);
+		PreservingM2tsClipWriter.validateLpcmClpi(inspection, clpi);
+		clpi.setSampleRate(4);
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.validateLpcmClpi(inspection, clpi))
+				.isInstanceOf(IOException.class).hasMessageContaining("CLPI sample rate");
+		PreservingM2tsClipWriter.validatePresentation(original, output, 90_000, source, generated);
+		var entry = new M2tsDescriptor.StreamEntry();
+		entry.setPid(0x1100);
+		entry.setStreamTypeByte(0x80);
+		var descriptor = new M2tsDescriptor();
+		descriptor.setStreams(List.of(entry));
+		assertThat(PreservingM2tsClipWriter.meta(descriptor, List.of(source), Map.of(0x1100, original), 90_000, false))
+				.contains("A_LPCM", "timeshift=0ms");
+		var badClock = lpcmTiming(0, 451, packet.length);
+		assertThatThrownBy(
+				() -> PreservingM2tsClipWriter.validatePresentation(original, badClock, 90_000, source, generated))
+				.isInstanceOf(IOException.class).hasMessageContaining("sample clock");
+		bytes[20] = 1;
+		Files.write(generated, bytes);
+		assertThatThrownBy(
+				() -> PreservingM2tsClipWriter.validatePresentation(original, output, 90_000, source, generated))
+				.isInstanceOf(IOException.class).hasMessageContaining("Copied LPCM bytes");
+		byte[] shortPacket = new byte[] { 0, 4, 0x31, 0x40, 0, 0, 0, 0 };
+		Path shortEs = Files.write(temp.resolve("short.lpcm"), shortPacket);
+		var shortTiming = new StreamTiming(0x1100, "short.lpcm", StreamCodingType.LPCM, 0L, null,
+				List.of(new PesTiming(0, 0, 0L, null)), List.of());
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.validateLpcmMuxFrames(shortEs, shortTiming,
+				BlurayLpcmInspector.inspect(shortEs, shortTiming))).isInstanceOf(IOException.class)
+				.hasMessageContaining("5 ms");
+	}
+
+	@Test
+	void lpcmConversionChecksCompleteSourceAndAc3DurationAndIdentity() throws Exception {
+		byte[] lpcm = new byte[6148];
+		lpcm[0] = 0x18;
+		lpcm[2] = 0x31;
+		lpcm[3] = 0x40;
+		Path sourceEs = Files.write(temp.resolve("source.lpcm"), lpcm);
+		var sourceTiming = new StreamTiming(0x1100, "source.lpcm", StreamCodingType.LPCM, 90_000L, null,
+				List.of(new PesTiming(0, 0, 90_000L, null)), List.of());
+		byte[] ac3 = new byte[768];
+		ac3[0] = 0x0b;
+		ac3[1] = 0x77;
+		ac3[4] = 20;
+		ac3[5] = 0x40;
+		Path output = Files.write(temp.resolve("audio.ac3"), ac3);
+		var outputTiming = new StreamTiming(0x1100, "audio.ac3", StreamCodingType.DOLBY_AC3, 0L, null,
+				List.of(new PesTiming(0, 0, 0L, null)), List.of());
+		var entry = new M2tsDescriptor.StreamEntry();
+		entry.setPid(0x1100);
+		entry.setFile(output.toString());
+		entry.setStreamTypeByte(0x81);
+		entry.setSampleRateHz(48_000);
+		entry.setBitrateKbps(192);
+		PreservingM2tsClipWriter.validateLpcmConvertedPresentation(sourceEs, sourceTiming, output, outputTiming, 90_000,
+				entry);
+		Path transport = Files.writeString(temp.resolve("source.m2ts"), "source");
+		Path metadata = temp.resolve("audio.json");
+		entry.setAudioMetadataFile(metadata.toString());
+		var json = JsonMapperFactory.get().createObjectNode();
+		json.put("identityVersion", 1).put("inputRoute", "m2ts-ffmpeg-pid-inspected-v2").put("inputPid", 0x1100)
+				.put("sourcePath", transport.toRealPath().toString())
+				.put("sourceSha256", SourceFingerprint.sha256(transport))
+				.put("outputSha256", SourceFingerprint.sha256(output));
+		json.putObject("sourceAudio").put("streamTypeByte", 0x80).put("channels", 2).put("sampleRateHz", 48_000);
+		JsonMapperFactory.get().writeValue(metadata.toFile(), json);
+		var inspection = BlurayLpcmInspector.inspect(sourceEs, sourceTiming);
+		PreservingM2tsClipWriter.validateLpcmConversionIdentity(entry, transport, inspection);
+		json.put("inputRoute", "m2ts-ffmpeg-pid-v1");
+		JsonMapperFactory.get().writeValue(metadata.toFile(), json);
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.validateLpcmConversionIdentity(entry, transport, inspection))
+				.isInstanceOf(IOException.class).hasMessageContaining("identity or format mismatch");
+		json.put("inputRoute", "m2ts-ffmpeg-pid-inspected-v2");
+		json.put("inputPid", 0x1101);
+		JsonMapperFactory.get().writeValue(metadata.toFile(), json);
+		assertThatThrownBy(() -> PreservingM2tsClipWriter.validateLpcmConversionIdentity(entry, transport, inspection))
+				.isInstanceOf(IOException.class).hasMessageContaining("identity or format mismatch");
+	}
+
+	private static StreamTiming lpcmTiming(long start, long delta, int packetLength) {
+		return new StreamTiming(0x1100, "audio.lpcm", StreamCodingType.LPCM, start, null,
+				List.of(new PesTiming(0, 0, start, null), new PesTiming(1, packetLength, start + delta, null)),
+				List.of());
 	}
 
 	@Test

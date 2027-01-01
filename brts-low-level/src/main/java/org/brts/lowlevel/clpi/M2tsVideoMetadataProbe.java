@@ -44,6 +44,7 @@ import org.bytedeco.ffmpeg.avformat.Read_packet_Pointer_BytePointer_int;
 import org.bytedeco.ffmpeg.avutil.AVDictionary;
 import org.bytedeco.ffmpeg.avutil.AVFrame;
 import org.bytedeco.javacpp.BytePointer;
+import org.bytedeco.javacpp.Loader;
 import org.bytedeco.javacpp.Pointer;
 
 /**
@@ -320,7 +321,7 @@ public class M2tsVideoMetadataProbe {
 					done = true;
 				}
 			} else {
-				int again = org.bytedeco.javacpp.Loader.getPlatform().startsWith("macosx") ? -35 : -11;
+				int again = Loader.getPlatform().startsWith("macosx") ? -35 : -11;
 				done = received != again;
 			}
 		}

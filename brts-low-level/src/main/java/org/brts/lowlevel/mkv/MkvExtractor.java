@@ -40,12 +40,14 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import lombok.Data;
+
 /**
  * Extracts elementary streams from an MKV file with optional track selectors.
  */
 public class MkvExtractor {
 
-	@lombok.Data
+	@Data
 	public static class Config {
 
 		private final Path inputFile;

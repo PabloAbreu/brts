@@ -23,8 +23,16 @@
 
 package org.brts.highlevel.shrink;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.databind.DeserializationContext;
+import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -45,11 +53,76 @@ public class DiscShrinkDescriptor {
 	/** Optional preferences keyed by five-digit playlist ID; null fields inherit the global preference. */
 	private Map<String, PlaylistPreferences> playlists;
 
+	/** Ordered global audio downgrade rules; null or empty leaves audio unchanged. */
+	private List<AudioDowngradeRule> audioDowngradeRules;
+
+	/** Predicates are optional wildcards; target names a high-level audio intent. */
+	@Getter
+	@Setter
+	@NoArgsConstructor
+	public static class AudioDowngradeRule {
+		/**
+		 * Audio codec predicate. Case-insensitive accepted values are {@code DTS-HD}, {@code DTS}, {@code TRUEHD},
+		 * {@code E-AC-3}, {@code AC-3}, and {@code LPCM}. Use {@code all}, {@code *}, or omit this field to match all
+		 * audio codecs without an explicit codec predicate.
+		 */
+		private String audioType;
+
+		/**
+		 * Language(s) predicate; may be a wildcard.
+		 *
+		 * Language codes follow the ISO 639-2 standard.
+		 */
+		@JsonDeserialize(using = LanguagesDeserializer.class)
+		private List<String> languages;
+
+		/** Target intent: AC3, CORE, AC3_STEREO, or AC3_5_1. */
+		private String target;
+	}
+
+	/** High-level outcomes resolved to an operation for each retained audio stream. */
+	public enum AudioDowngradeIntent {
+		AC3, CORE, AC3_STEREO, AC3_5_1
+	}
+
+	/** Accept one string or an array of strings, without coercing other JSON values. */
+	public static class LanguagesDeserializer extends JsonDeserializer<List<String>> {
+		@Override
+		public List<String> deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+			if (parser.hasToken(JsonToken.VALUE_STRING)) {
+				return List.of(parser.getText());
+			}
+			if (!parser.hasToken(JsonToken.START_ARRAY)) {
+				return context.reportInputMismatch(List.class, "languages must be a string or an array of strings");
+			}
+			List<String> values = new ArrayList<>();
+			while (parser.nextToken() != JsonToken.END_ARRAY) {
+				if (!parser.hasToken(JsonToken.VALUE_STRING)) {
+					return context.reportInputMismatch(List.class, "languages array must contain only strings");
+				}
+				values.add(parser.getText());
+			}
+			return values;
+		}
+	}
+
+	/**
+	 * Language preferences for one playlist. Null fields inherit the corresponding global preference.
+	 */
 	@Getter
 	@Setter
 	@NoArgsConstructor
 	public static class PlaylistPreferences {
+		/**
+		 * ISO 639-2 audio language codes to retain, or null to inherit the global preference. An empty list retains
+		 * only tracks with unknown or undetermined language; those tracks are always retained.
+		 */
 		private List<String> audioLanguages;
+
+		/**
+		 * ISO 639-2 subtitle language codes to retain, or null to inherit the global preference. An empty list retains
+		 * only tracks with unknown or undetermined language; those tracks are always retained.
+		 */
 		private List<String> subtitleLanguages;
 	}
 }
