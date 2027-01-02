@@ -382,6 +382,23 @@ whether a particular source and toolchain work.
 | `title-menu-simulate` | Render a single JPEG preview frame of a high-level title menu |
 | `disc-shrink` | Reduce a disc-root to fit a hard whole-output size limit |
 
+`high build` requires `--descriptor` and `--output`. Its `--output-type` defaults to `BASH`,
+which writes an `orchestrate.sh` wrapper and a middle-level script. Select `JSON` to write a
+flat batch descriptor at `OUTPUT/orchestrate.json`; the same generated batch is retained at
+`OUTPUT/middle-level/orchestrate.json`. The root batch contains the middle-level steps directly,
+not a nested `batch-run` invocation. Generated invocation path arguments are absolute.
+`IMMEDIATE` is not supported for high-level builds.
+
+Run the root JSON batch with `low batch-run --descriptor OUTPUT/orchestrate.json`. After a
+failed ordinary step, fix the problem and use the same descriptor path with `--resume` to
+continue. Batch progress is associated with the descriptor path, so the two copies do not share
+resume state. See the [batch descriptor](descriptors.md#batch-run-descriptor) for details.
+
+If the high-level descriptor sets `"dryRun": true`, JSON output writes the expanded
+`OUTPUT/middle-level/disc.json` but skips middle-level orchestration and JSON batch generation.
+It does not delete existing batches or other files in the output directory; an existing batch
+may therefore be stale.
+
 `title-menu-simulate` requires `--descriptor` and `--output`. It previews the background at
 `--time-seconds` (default `0`), with `--selected-title` (default `1`) shown in
 `--button-state` (`normal`, `selected`, or `activated`; default `selected`). Relative media paths
@@ -404,6 +421,11 @@ brts low convert-video --input source.264 --output converted.264 --engine ffmpeg
 
 # Build a full disc from a high-level template descriptor
 brts high build --descriptor examples/movie-disc.json --output /tmp/out
+
+# Generate a high-level JSON batch, run it, and resume it after a failure
+brts high build --descriptor examples/movie-disc.json --output /tmp/out --output-type JSON
+brts low batch-run --descriptor /tmp/out/orchestrate.json
+brts low batch-run --descriptor /tmp/out/orchestrate.json --resume
 
 # Preview the title menu defined by a high-level descriptor and style template
 brts high title-menu-simulate --descriptor examples/tv-series-disc-sci-fi.json --output /tmp/title-menu.jpg

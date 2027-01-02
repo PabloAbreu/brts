@@ -28,6 +28,8 @@ import lombok.Setter;
 
 import java.util.List;
 
+import org.brts.lowlevel.titlemenu.descriptor.BackgroundSource;
+
 /**
  * High-level descriptor for a TV series Blu-ray disc.
  * <p>
@@ -45,7 +47,8 @@ import java.util.List;
  *   "episodesGlob": "/videos/season1/*.mkv",
  *   "audioLanguages": ["eng"],
  *   "subtitleLanguages": ["eng", "fra"],
- *   "generateEpisodeMenu": true
+ *   "generateEpisodeMenu": true,
+ *   "menuBackgroundSource": {"videoPath": "/videos/menu-background.mkv"}
  * }
  * }</pre>
  */
@@ -84,7 +87,7 @@ public class TvSeriesDiscDescriptor extends HighLevelDiscDescriptor {
 	/** If true, an episode-selection menu is auto-generated. */
 	private boolean generateEpisodeMenu = true;
 
-	/** Path to a video file used as the title menu background. Required when generateEpisodeMenu is true. */
-	private String menuBackgroundVideoPath;
+	/** Background media source used by the generated episode-selection title menu. */
+	private BackgroundSource menuBackgroundSource;
 
 }

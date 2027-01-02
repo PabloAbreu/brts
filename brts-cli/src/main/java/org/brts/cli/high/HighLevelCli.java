@@ -68,8 +68,8 @@ public class HighLevelCli {
 		HighLevelDiscDescriptor descriptor;
 
 		@AssertTrue(message = "--output-type IMMEDIATE is not supported for high-level builds")
-		public boolean isBashOutputRequired() {
-			return outputType == OutputType.BASH;
+		public boolean isDeferredOutputRequired() {
+			return outputType != OutputType.IMMEDIATE;
 		}
 
 	}
@@ -94,7 +94,9 @@ public class HighLevelCli {
 					opts.getLaunchGenerator(getInvocator()));
 			HighLevelOrchestrator highOrch = new HighLevelOrchestrator(middleOrch);
 
-			highOrch.orchestrate(opts.descriptor, opts.outputDir);
+			highOrch.orchestrate(opts.descriptor, opts.outputDir,
+					opts.outputType == OrchestratorOptions.OutputType.JSON ? HighLevelOrchestrator.OutputFormat.JSON
+							: HighLevelOrchestrator.OutputFormat.BASH);
 			System.out.println("High-level orchestration complete. Check " + opts.outputDir);
 		}
 

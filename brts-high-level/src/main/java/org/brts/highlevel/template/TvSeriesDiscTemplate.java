@@ -25,7 +25,6 @@ package org.brts.highlevel.template;
 
 import org.brts.highlevel.descriptor.TvSeriesDiscDescriptor;
 import org.brts.highlevel.style.StyleTemplate;
-import org.brts.lowlevel.titlemenu.descriptor.BackgroundSource;
 import org.brts.middle.descriptor.DiscDescriptor;
 import org.brts.middle.descriptor.TitleDescriptor;
 import org.brts.middle.descriptor.TitleMenuConfig;
@@ -66,15 +65,11 @@ public class TvSeriesDiscTemplate implements DiscTemplate<TvSeriesDiscDescriptor
 			style.applyTo(disc);
 		}
 
-		boolean hasBackground = descriptor.getMenuBackgroundVideoPath() != null
+		boolean hasBackground = descriptor.getMenuBackgroundSource() != null
 				|| (style != null && style.hasTitleMenuBackground());
 		if (descriptor.isGenerateEpisodeMenu() && hasBackground) {
 			TitleMenuConfig menuConfig = new TitleMenuConfig();
-			if (descriptor.getMenuBackgroundVideoPath() != null) {
-				BackgroundSource bgSource = new BackgroundSource();
-				bgSource.setVideoPath(descriptor.getMenuBackgroundVideoPath());
-				menuConfig.setBackgroundSource(bgSource);
-			}
+			menuConfig.setBackgroundSource(descriptor.getMenuBackgroundSource());
 			if (style != null) {
 				style.applyTo(menuConfig);
 			}

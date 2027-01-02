@@ -34,6 +34,7 @@ import org.brts.highlevel.descriptor.MovieDiscDescriptor.MovieFeature;
 import org.brts.highlevel.descriptor.TvSeriesDiscDescriptor;
 import org.brts.highlevel.style.StyleTemplate;
 import org.brts.highlevel.style.StyleTemplateLoader;
+import org.brts.lowlevel.titlemenu.descriptor.BackgroundSource;
 import org.brts.middle.descriptor.DiscDescriptor;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -111,12 +112,32 @@ class StyledDiscTemplateTest {
 		assertThat(disc.getStyle()).isNull();
 	}
 
+	@Test
+	void tvSeriesImageBackgroundWinsOverTemplate() throws IOException {
+		TvSeriesDiscDescriptor descriptor = tvSeries(null);
+		BackgroundSource source = new BackgroundSource();
+		source.setImagePath("/images/menu-bg.png");
+		source.setDurationSeconds(12.0);
+		source.setAudioPath("/audio/menu-music.ac3");
+		descriptor.setMenuBackgroundSource(source);
+
+		DiscDescriptor disc = new TvSeriesDiscTemplate().expand(descriptor, sciFi);
+
+		assertThat(disc.getTitleMenuConfig().getBackgroundSource()).isSameAs(source);
+		assertThat(disc.getTitleMenuConfig().getBackgroundSource().getImagePath()).isEqualTo("/images/menu-bg.png");
+		assertThat(disc.getTitleMenuConfig().getBackgroundSource().getAudioPath()).isEqualTo("/audio/menu-music.ac3");
+	}
+
 	private static TvSeriesDiscDescriptor tvSeries(String backgroundVideo) {
 		TvSeriesDiscDescriptor d = new TvSeriesDiscDescriptor();
 		d.setDiscTitle("Series S01");
 		d.setOutputDirectory("/tmp/out");
 		d.setEpisodeFiles(List.of("/e/01.mkv", "/e/02.mkv"));
-		d.setMenuBackgroundVideoPath(backgroundVideo);
+		if (backgroundVideo != null) {
+			BackgroundSource source = new BackgroundSource();
+			source.setVideoPath(backgroundVideo);
+			d.setMenuBackgroundSource(source);
+		}
 		return d;
 	}
 

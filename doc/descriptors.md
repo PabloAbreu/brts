@@ -464,6 +464,12 @@ preflight definitions remains compatible with descriptors having no preflight. A
 `--resume` always runs preflight and then starts from the first ordinary step.
 
 The middle-level orchestrator writes such a descriptor as `orchestrate.json` with `--output-type JSON`.
+For `high build --output-type JSON`, the root `OUTPUT/orchestrate.json` is a copy of
+`OUTPUT/middle-level/orchestrate.json`: it is a flat batch of the middle-level steps, not a
+batch invoking another batch. Generated invocation path arguments are absolute, although paths
+inside referenced descriptors can have their own resolution rules. Run either copy using the
+standard `low batch-run --descriptor` command. Resume with the same descriptor path: progress is
+tracked separately for the root and middle-level copies.
 
 ## Middle-level descriptors
 
@@ -477,7 +483,15 @@ descriptors and orchestration script needed to produce the final files.
 High-level descriptors describe an entire disc from a template
 (`templateType`), with globbing over input files and disc-wide metadata. The
 high-level orchestrator resolves this into middle-level descriptors plus an
-orchestration script.
+orchestration script or JSON batch.
+
+`high build` defaults to `--output-type BASH`; it also supports `JSON`, but not `IMMEDIATE`.
+With JSON output, it writes the expanded middle-level descriptor to `OUTPUT/middle-level/disc.json`
+and the flat batch copies described in [Batch-run descriptor](#batch-run-descriptor). The
+high-level descriptor's optional `"dryRun": true` (default `false`) skips middle-level
+orchestration and JSON batch generation while still writing the expanded descriptor. Existing
+files are not deleted, so any batch left in the output directory may be stale. This is a
+descriptor field, not the separate `high disc-shrink --dry-run` option.
 
 `templateType: "MOVIE"` — [`examples/movie-disc.json`](../examples/movie-disc.json):
 
@@ -542,7 +556,7 @@ in it is relative to the folder:
 | `titleMenu.backgroundSource` | title menu screen background (video, image or composition, optional `audioPath`) |
 
 The template background is used when the descriptor provides none
-(`menuBackgroundVideoPath` wins for TV series). MOVIE discs get a title menu
+(`menuBackgroundSource` wins for TV series). MOVIE discs get a title menu
 only when a style template with a title menu background is set and there is
 more than one title.
 

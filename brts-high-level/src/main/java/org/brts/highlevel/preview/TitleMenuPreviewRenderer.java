@@ -113,7 +113,7 @@ public class TitleMenuPreviewRenderer {
 		if (menuConfig == null || menuConfig.getBackgroundSource() == null) {
 			throw new IllegalArgumentException(
 					"No title-menu background is available. Configure a title-menu background "
-							+ "in the style template or provide a TV-series menuBackgroundVideoPath.");
+							+ "in the style template or provide a TV-series menuBackgroundSource.");
 		}
 		if (disc.getTitles() == null || disc.getTitles().isEmpty()) {
 			throw new IllegalArgumentException("The high-level descriptor must produce at least one title to preview");
@@ -192,11 +192,8 @@ public class TitleMenuPreviewRenderer {
 				style.applyTo(menu);
 			}
 		}
-		if (descriptor instanceof TvSeriesDiscDescriptor tv && tv.getMenuBackgroundVideoPath() != null
-				&& !tv.getMenuBackgroundVideoPath().isBlank()) {
-			BackgroundSource source = new BackgroundSource();
-			source.setVideoPath(tv.getMenuBackgroundVideoPath());
-			menu.setBackgroundSource(source);
+		if (descriptor instanceof TvSeriesDiscDescriptor tv && tv.getMenuBackgroundSource() != null) {
+			menu.setBackgroundSource(tv.getMenuBackgroundSource());
 		}
 		if (menu.getStyle() != null && disc.getStyle() != null) {
 			menu.setStyle(menu.getStyle().mergeOver(disc.getStyle()));
