@@ -25,13 +25,12 @@ package org.brts.common.mkv;
 
 import static org.bytedeco.ffmpeg.global.avcodec.*;
 import static org.bytedeco.ffmpeg.global.avformat.*;
-import static org.bytedeco.ffmpeg.global.avutil.av_q2d;
+import static org.bytedeco.ffmpeg.global.avutil.AV_NOPTS_VALUE;
 
 import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -40,7 +39,7 @@ import java.util.Map;
 import java.util.Set;
 
 import org.brts.common.utils.AnnexBUtils;
-import org.brts.common.utils.StringUtils;
+import org.brts.common.utils.BrtsFileConfig;
 import org.bytedeco.ffmpeg.avcodec.AVPacket;
 import org.bytedeco.ffmpeg.avformat.AVFormatContext;
 import org.bytedeco.ffmpeg.avformat.AVStream;
@@ -56,8 +55,6 @@ import lombok.extern.slf4j.Slf4j;
 public class FfmpegDemuxer implements EsDemuxer {
 
 	private static final byte[] ANNEX_B_START_CODE = { 0x00, 0x00, 0x00, 0x01 };
-
-	private static final byte[] SSA_DIALOGUE = "Dialogue: ".getBytes(StandardCharsets.UTF_8);
 
 	@Override
 	public Map<Integer, Path> demux(Path mkvPath, Path outputDir) throws IOException {
@@ -78,6 +75,8 @@ public class FfmpegDemuxer implements EsDemuxer {
 		Map<Integer, OutputStream> outputsByStreamIndex = new HashMap<>();
 		Map<Integer, Integer> trackNoByStreamIndex = new HashMap<>();
 		Map<Integer, Integer> h264NalLenSizeByStreamIndex = new HashMap<>();
+		Map<Integer, MkvAssWriter> subtitleWriters = new HashMap<>();
+		boolean assCrlf = BrtsFileConfig.getInstance().parseBooleanProperty("brts.mkv.demuxer.ass.crlf", false);
 
 		try {
 			ret = avformat_find_stream_info(fmtCtx, (AVDictionary) null);
@@ -106,6 +105,9 @@ public class FfmpegDemuxer implements EsDemuxer {
 					int nalLenSize = parseNalLengthSizeFromAvcc(extradata);
 					h264NalLenSizeByStreamIndex.put(i, nalLenSize);
 					writeAvcParameterSets(extradata, os);
+				} else if (codecId == AV_CODEC_ID_ASS || codecId == AV_CODEC_ID_SSA) {
+					subtitleWriters.put(i, new MkvAssWriter(os, getExtradata(stream), codecId == AV_CODEC_ID_ASS,
+							assCrlf, mkvPath + " track " + trackNo));
 				} else if (isTextSubtitleCodec(codecId)) {
 					byte[] extradata = getExtradata(stream);
 					if (extradata.length > 0) {
@@ -133,8 +135,21 @@ public class FfmpegDemuxer implements EsDemuxer {
 						if (codecId == AV_CODEC_ID_H264) {
 							int nalLenSize = h264NalLenSizeByStreamIndex.getOrDefault(streamIndex, 4);
 							writeH264AsAnnexB(data, nalLenSize, os);
+						} else if (codecId == AV_CODEC_ID_HDMV_PGS_SUBTITLE) {
+							String context = mkvPath + " track " + trackNoByStreamIndex.get(streamIndex) + " packet "
+									+ packetCount;
+							long pts = pgsTimestamp(packet.pts(), stream, context);
+							Long dts = packet.dts() == AV_NOPTS_VALUE ? null
+									: pgsTimestamp(packet.dts(), stream, context);
+							PgsSupPacketWriter.write(os, ByteBuffer.wrap(data), pts, dts, context);
 						} else if (codecId == AV_CODEC_ID_ASS || codecId == AV_CODEC_ID_SSA) {
-							writeSsaPacket(packet, stream, data, os);
+							String context = mkvPath + " track " + trackNoByStreamIndex.get(streamIndex) + " packet "
+									+ packetCount;
+							Long start = packet.pts() == AV_NOPTS_VALUE ? null
+									: subtitleNanos(packet.pts(), stream, context);
+							long duration = packet.duration() > 0 ? subtitleNanos(packet.duration(), stream, context)
+									: 0;
+							subtitleWriters.get(streamIndex).packet(data, start, duration, context);
 						} else {
 							os.write(data);
 						}
@@ -147,6 +162,9 @@ public class FfmpegDemuxer implements EsDemuxer {
 				av_packet_free(packet);
 			}
 
+			for (MkvAssWriter writer : subtitleWriters.values()) {
+				writer.finish();
+			}
 			log.info("Demuxed {} packets from {} tracks in {}", packetCount, result.size(), mkvPath.getFileName());
 			return result;
 		} finally {
@@ -160,6 +178,12 @@ public class FfmpegDemuxer implements EsDemuxer {
 			}
 			avformat_close_input(fmtCtx);
 		}
+	}
+
+	static long pgsTimestamp(long timestamp, AVStream stream, String context) throws IOException {
+		return timestamp == AV_NOPTS_VALUE ? 0
+				: PgsSupPacketWriter.rescale(timestamp, (long) stream.time_base().num() * 90_000,
+						stream.time_base().den(), context);
 	}
 
 	private static byte[] toByteArray(BytePointer data, int size) {
@@ -251,47 +275,9 @@ public class FfmpegDemuxer implements EsDemuxer {
 		}
 	}
 
-	private void writeSsaPacket(AVPacket packet, AVStream stream, byte[] data, OutputStream os) throws IOException {
-		if (StringUtils.startsWith(data, SSA_DIALOGUE)) {
-			os.write(data);
-			return;
-		}
-
-		int pos = StringUtils.pos(data, (byte) ',', 2);
-		if (pos < 0) {
-			os.write(data);
-			return;
-		}
-
-		long startMs = toMillis(packet.pts(), stream);
-		long durationMs = packet.duration() > 0 ? toMillis(packet.duration(), stream) : 0;
-		long endMs = startMs + durationMs;
-
-		os.write(SSA_DIALOGUE);
-		os.write('0');
-		os.write(',');
-		os.write(timestampFrom(startMs).getBytes(StandardCharsets.UTF_8));
-		os.write(',');
-		os.write(timestampFrom(endMs).getBytes(StandardCharsets.UTF_8));
-		os.write(data, pos, data.length - pos);
-		os.write('\n');
-	}
-
-	private static long toMillis(long value, AVStream stream) {
-		if (value <= 0) {
-			return 0;
-		}
-		double ms = value * av_q2d(stream.time_base()) * 1000.0;
-		return (long) ms;
-	}
-
-	private static String timestampFrom(long timecode) {
-		long totalSeconds = timecode / 1000;
-		long hours = totalSeconds / 3600;
-		long minutes = (totalSeconds % 3600) / 60;
-		long seconds = totalSeconds % 60;
-		long milliseconds = (timecode % 1000) / 10;
-		return String.format("%d:%02d:%02d.%02d", hours, minutes, seconds, milliseconds);
+	static long subtitleNanos(long value, AVStream stream, String context) throws IOException {
+		return MkvAssWriter.nanos(value, (long) stream.time_base().num() * 1_000_000_000L, stream.time_base().den(),
+				context);
 	}
 
 	private static boolean isTextSubtitleCodec(int codecId) {
@@ -325,6 +311,9 @@ public class FfmpegDemuxer implements EsDemuxer {
 		}
 		if (codecId == AV_CODEC_ID_PCM_BLURAY || codecId == AV_CODEC_ID_PCM_S16BE || codecId == AV_CODEC_ID_PCM_S24BE) {
 			return "lpcm";
+		}
+		if (codecId == AV_CODEC_ID_HDMV_PGS_SUBTITLE) {
+			return "pgs";
 		}
 		if (codecId == AV_CODEC_ID_SUBRIP) {
 			return "srt";

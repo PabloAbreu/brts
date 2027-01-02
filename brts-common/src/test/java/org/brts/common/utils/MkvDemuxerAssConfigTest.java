@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.brts.common.mkv.MkvDemuxer;
+import org.brts.common.mkv.FfmpegDemuxer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -71,7 +72,10 @@ class MkvDemuxerAssConfigTest {
 			Map<Integer, Path> crlf = new MkvDemuxer().demux(mkv, dir.resolve("crlf"));
 			String actual = Files.readString(crlf.get(1));
 			assertThat(actual).contains("\r\n", "Bonjour élan\\Nline two");
+			assertThat(actual).containsOnlyOnce("[Events]").containsOnlyOnce("Format: Layer, Start, End");
 			assertThat(actual.replace("\r\n", "")).doesNotContain("\r", "\n");
+			String ffmpegCrlf = Files.readString(new FfmpegDemuxer().demux(mkv, dir.resolve("ffmpeg-crlf")).get(1));
+			assertThat(ffmpegCrlf).isEqualTo(actual);
 
 			System.setProperty(PROPERTY, "false");
 			BrtsFileConfig.resetForTests();
@@ -79,6 +83,8 @@ class MkvDemuxerAssConfigTest {
 			String defaultAss = Files.readString(original.get(1));
 			assertThat(defaultAss).contains("\n");
 			assertThat(defaultAss.replace("\r\n", "\n")).isEqualTo(actual.replace("\r\n", "\n"));
+			String ffmpegLf = Files.readString(new FfmpegDemuxer().demux(mkv, dir.resolve("ffmpeg-lf")).get(1));
+			assertThat(ffmpegLf).isEqualTo(defaultAss);
 			assertThat(Files.readAllBytes(crlf.get(2))).isEqualTo(Files.readAllBytes(original.get(2)));
 		} finally {
 			restore("brts.conf", oldConf);

@@ -4,6 +4,12 @@ All notable changes to BRTS after version `0.0.2` are documented here. Related w
 
 This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Native and FFmpeg MKV extraction now reconstruct standalone ASS/SSA event headers and container timings, preserve layers and original event order, and remove terminal NUL padding. Missing styles and durations receive warning-backed defaults instead of silently producing unparseable subtitles.
+- The ASS CRLF extraction setting now applies to both internal demuxers.
+
 ## [0.0.3] - 2026-11-27
 
 ### Added

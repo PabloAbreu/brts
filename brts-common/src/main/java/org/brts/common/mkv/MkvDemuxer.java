@@ -48,7 +48,7 @@ import lombok.extern.slf4j.Slf4j;
  * For H.264 (AVC) tracks stored in MKV's "avcC" codec-private format, the demuxer prepends the SPS/PPS from the codec
  * private data and converts length-prefixed NAL units to Annex B start codes (00 00 00 01).
  * <p>
- * For other codecs (audio, HEVC, PGS, text subtitles), raw frame data is written sequentially.
+ * Native PGS is written as timestamped SUP records. Other binary codecs are copied sequentially.
  * <p>
  * Usage:
  *
@@ -92,6 +92,7 @@ public class MkvDemuxer implements EsDemuxer {
 		Map<Integer, Path> result = new LinkedHashMap<>();
 		Map<Integer, PendingSrtCue> pendingSrtCues = new HashMap<>();
 		Map<Integer, Integer> srtCueCounter = new HashMap<>();
+		Map<Integer, MkvAssWriter> subtitleWriters = new HashMap<>();
 
 		try (FileDataSource dataSource = new FileDataSource(mkvPath.toAbsolutePath().toString())) {
 			MatroskaFile mkv = new MatroskaFile(dataSource);
@@ -137,19 +138,18 @@ public class MkvDemuxer implements EsDemuxer {
 					Path outFile = outputDir.resolve("track_" + trackNo + "." + ext);
 					result.put(trackNo, outFile);
 					OutputStream os = new BufferedOutputStream(Files.newOutputStream(outFile), 1 << 16);
-					if (assCrlf && "S_TEXT/ASS".equals(t.getCodecID())) {
-						os = new CrlfOutputStream(os);
-					}
 					outputs.put(trackNo, os);
 
 					// For H.264 tracks, write SPS/PPS from codec private data first
 					if ("V_MPEG4/ISO/AVC".equals(t.getCodecID())) {
 						writeAvcParameterSets(t.getCodecPrivate(), os);
-					} else if (("S_TEXT/ASS".equals(t.getCodecID()) || "S_TEXT/SSA".equals(t.getCodecID()))
-							&& t.getCodecPrivate() != null && t.getCodecPrivate().hasRemaining()) {
-						byte[] buf = new byte[t.getCodecPrivate().remaining()];
-						t.getCodecPrivate().get(buf);
-						os.write(buf);
+					} else if ("S_TEXT/ASS".equals(t.getCodecID()) || "S_TEXT/SSA".equals(t.getCodecID())) {
+						ByteBuffer cp = t.getCodecPrivate() == null ? ByteBuffer.allocate(0)
+								: t.getCodecPrivate().duplicate();
+						byte[] buf = new byte[cp.remaining()];
+						cp.get(buf);
+						subtitleWriters.put(trackNo, new MkvAssWriter(os, buf, "S_TEXT/ASS".equals(t.getCodecID()),
+								assCrlf, mkvPath + " track " + trackNo));
 					} else
 						log.debug("Demuxing track {} (codec={}, ext={}) → {} . codec private data :\n {}", trackNo,
 								t.getCodecID(), ext, outFile.getFileName(),
@@ -177,25 +177,23 @@ public class MkvDemuxer implements EsDemuxer {
 						// Convert length-prefixed NALUs to Annex B
 						int nalLenSize = nalLengthSizeMap.getOrDefault(trackNo, 4);
 						writeAnnexBFrame(data, nalLenSize, os);
+					} else if ("S_HDMV/PGS".equals(codecID)) {
+						String context = mkvPath + " track " + trackNo + " frame " + frameCount;
+						long pts = PgsSupPacketWriter.matroskaPts(frame.getTimecode(), mkv.getTimecodeScale(), context);
+						PgsSupPacketWriter.write(os, data, pts, null, context);
 					} else if (codecID.equals("S_TEXT/ASS") || codecID.equals("S_TEXT/SSA")) {
-						// Text subtitles: write raw UTF-8 text
 						byte[] buf = new byte[data.remaining()];
 						data.get(buf);
-						if (!StringUtils.startsWith(buf, SSA_DIALOGUE)) {
-							os.write(SSA_DIALOGUE);
-							int pos = StringUtils.pos(buf, (byte) ',', 2);
-							os.write('0');
-							os.write(',');
-							long start = frame.getTimecode();
-							long end = start + frame.getDuration();
-							os.write(timestampFrom(start).getBytes());
-							os.write(',');
-							os.write(timestampFrom(end).getBytes());
-							os.write(buf, pos, buf.length - pos);
-							os.write('\n');
-						} else {
-							os.write(buf);
+						String context = mkvPath + " track " + trackNo + " frame " + frameCount;
+						long start = MkvAssWriter.nanos(frame.getTimecode(), mkv.getTimecodeScale(), 1, context);
+						long duration = frame.getDuration() > 0
+								? MkvAssWriter.nanos(frame.getDuration(), mkv.getTimecodeScale(), 1, context)
+								: track.getDefaultDuration();
+						if (frame.getDuration() <= 0 && duration > 0) {
+							log.warn("Missing subtitle block duration in {}; using track default {} ns", context,
+									duration);
 						}
+						subtitleWriters.get(trackNo).packet(buf, start, duration, context);
 					} else if (codecID.equals("S_TEXT/UTF8")) {
 						byte[] buf = new byte[data.remaining()];
 						data.get(buf);
@@ -234,6 +232,9 @@ public class MkvDemuxer implements EsDemuxer {
 					writeSrtCue(os, cue.number, cue.startMs, cue.endMs, cue.text, null);
 				}
 
+				for (MkvAssWriter writer : subtitleWriters.values()) {
+					writer.finish();
+				}
 				log.info("Demuxed {} frames from {} tracks in {}", frameCount, outputs.size(), mkvPath.getFileName());
 			} finally {
 				for (OutputStream os : outputs.values()) {
@@ -244,18 +245,6 @@ public class MkvDemuxer implements EsDemuxer {
 
 		return result;
 	}
-
-	private String timestampFrom(long timecode) {
-		long totalSeconds = timecode / 1000;
-		long hours = totalSeconds / 3600;
-		long minutes = (totalSeconds % 3600) / 60;
-		long seconds = totalSeconds % 60;
-		long milliseconds = timecode % 1000;
-		milliseconds = milliseconds / 10;// displayed with 2 digits, so convert
-		return String.format("%d:%02d:%02d.%02d", hours, minutes, seconds, milliseconds);
-	}
-
-	private static final byte[] SSA_DIALOGUE = "Dialogue: ".getBytes();
 
 	/** Normalizes LF, CRLF and lone CR without altering other UTF-8 bytes, including across writes. */
 	static final class CrlfOutputStream extends FilterOutputStream {

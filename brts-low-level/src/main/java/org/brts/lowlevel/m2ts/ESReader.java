@@ -85,11 +85,15 @@ public class ESReader implements Closeable {
 	 */
 	private int numReorderDelay;
 
+	private long[] supPts;
+	private Long[] supDts;
+
 	ESReader(M2tsDescriptor.StreamEntry entry, Path file) throws IOException {
 		this.entry = entry;
 		this.codingType = M2tsParser.mapStreamType(entry.getStreamTypeByte());
 		this.esData = Files.readAllBytes(file);
-		this.frameOffsets = detectFrameBoundaries();
+		this.frameOffsets = codingType == StreamCodingType.PRESENTATION_GRAPHICS && esData.length >= 2
+				&& esData[0] == 'P' && esData[1] == 'G' ? readSup(file) : detectFrameBoundaries();
 		if (codingType == StreamCodingType.H264_AVC && !frameOffsets.isEmpty()) {
 			computeH264PtsDts();
 		}
@@ -242,6 +246,61 @@ public class ESReader implements Closeable {
 	// -----------------------------------------------------------------
 	// B-frame timing accessors
 	// -----------------------------------------------------------------
+
+	/** SUP timestamps are relative to the input timeline, not rebased to the first subtitle cue. */
+	boolean hasSupTiming() {
+		return supPts != null;
+	}
+
+	long getSupPts(int i) {
+		return supPts[i];
+	}
+
+	Long getSupDts(int i) {
+		return supDts[i];
+	}
+
+	private List<int[]> readSup(Path file) throws IOException {
+		List<int[]> frames = new ArrayList<>();
+		List<Long> pts = new ArrayList<>();
+		List<Long> dts = new ArrayList<>();
+		long wrap = 0;
+		long previous = -1;
+		int pos = 0;
+		while (pos < esData.length) {
+			if (esData.length - pos < 13 || esData[pos] != 'P' || esData[pos + 1] != 'G')
+				throw new IOException("Invalid SUP header in " + file + " at offset " + pos);
+			long rawPts = readSupU32(pos + 2);
+			long rawDts = readSupU32(pos + 6);
+			int length = ((esData[pos + 11] & 0xff) << 8) | (esData[pos + 12] & 0xff);
+			int type = esData[pos + 10] & 0xff;
+			if (type != 0x14 && type != 0x15 && type != 0x16 && type != 0x17 && type != 0x80)
+				throw new IOException("Invalid SUP segment type in " + file + " at offset " + pos);
+			if (length > esData.length - pos - 13)
+				throw new IOException("Truncated SUP segment in " + file + " at offset " + pos);
+			if (previous >= 0 && previous - rawPts > (1L << 31))
+				wrap += 1L << 32;
+			long thisPts = rawPts + wrap;
+			Long thisDts = rawDts == 0 ? null : rawDts + wrap;
+			if (thisDts != null && thisDts - thisPts > (1L << 31))
+				thisDts -= 1L << 32;
+			if (thisDts != null && thisDts > thisPts)
+				throw new IOException("SUP DTS exceeds PTS in " + file + " at offset " + pos);
+			frames.add(new int[] { pos + 10, length + 3 }); // SUP header is not PES payload
+			pts.add(thisPts);
+			dts.add(thisDts);
+			previous = rawPts;
+			pos += length + 13;
+		}
+		supPts = pts.stream().mapToLong(Long::longValue).toArray();
+		supDts = dts.toArray(Long[]::new);
+		return frames;
+	}
+
+	private long readSupU32(int offset) {
+		return ((esData[offset] & 0xffL) << 24) | ((esData[offset + 1] & 0xffL) << 16)
+				| ((esData[offset + 2] & 0xffL) << 8) | (esData[offset + 3] & 0xffL);
+	}
 
 	/**
 	 * Returns {@code true} iff this is an H.264 stream whose access units were found to be stored in a reordered

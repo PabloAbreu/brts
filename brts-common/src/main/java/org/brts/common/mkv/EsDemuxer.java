@@ -29,7 +29,8 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Demuxes a container into elementary stream files.
+ * Demuxes a container into elementary stream files. Native PGS outputs use timestamped standalone SUP records,
+ * including when their filename extension is {@code .pgs}.
  */
 public interface EsDemuxer {
 

@@ -284,11 +284,11 @@ public class M2tsWriter {
 				// both the non-B-frame (pts90) and B-frame (getDisplayPts + offset) paths
 				// produce the correct on-disc PTS key.
 				long currentSpn = totalTsPackets;
-				long chapterCheckPts = (videoReader != null && videoReader.hasBFrames())
+				long chapterCheckPts = (videoReader != null && !videoReader.isDone() && videoReader.hasBFrames())
 						? videoReader.getDisplayPts(videoReader.getFrameIndex()) + firstPts90kHz
 						: pts90;
 				if (chapterByPts.containsKey(chapterCheckPts)) {
-					long epPts = (videoReader != null && videoReader.hasBFrames())
+					long epPts = (videoReader != null && !videoReader.isDone() && videoReader.hasBFrames())
 							? videoReader.getPts(videoReader.getFrameIndex()) + firstPts90kHz
 							: pts90;
 					EpMap.EpMapEntry epEntry = new EpMap.EpMapEntry();
@@ -301,14 +301,28 @@ public class M2tsWriter {
 				// --- Mux one access unit (frame) per stream ---
 				anyRemaining = false;
 				for (ESReader reader : readers) {
-					if (!reader.isDone()) {
+					while (!reader.isDone()) {
+						// Drain all due SUP segments together; keep future cues on their source timeline.
+						if (reader.hasSupTiming()) {
+							int index = reader.getFrameIndex();
+							Long decode = reader.getSupDts(index);
+							long due = decode == null ? reader.getSupPts(index) : decode;
+							if (due + firstPts90kHz > pts90) {
+								anyRemaining = true;
+								break;
+							}
+						}
 						// Capture the decode-index before advancing it via nextFrame()
 						int decodeIdx = reader.getFrameIndex();
 						byte[] frame = reader.nextFrame();
 						if (frame != null && frame.length > 0) {
 							long thisPts;
 							Long thisDts; // null → PTS-only PES header
-							if (reader.hasBFrames()) {
+							if (reader.hasSupTiming()) {
+								thisPts = reader.getSupPts(decodeIdx) + firstPts90kHz;
+								Long dts = reader.getSupDts(decodeIdx);
+								thisDts = dts == null ? null : dts + firstPts90kHz;
+							} else if (reader.hasBFrames()) {
 								// ESReader computes PTS/DTS relative to t=0; add the
 								// initial
 								// PTS offset so they align with the master pts90 clock.
@@ -332,6 +346,8 @@ public class M2tsWriter {
 						}
 						if (!reader.isDone())
 							anyRemaining = true;
+						if (!reader.hasSupTiming())
+							break;
 					}
 				}
 
