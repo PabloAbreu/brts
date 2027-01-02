@@ -42,6 +42,7 @@ import org.brts.common.utils.composition.ImageReference;
 import org.brts.lowlevel.descriptor.ClipDescriptor;
 import org.brts.lowlevel.descriptor.PlaylistDescriptor;
 import org.brts.lowlevel.mkv.MkvToPlaylistDescriptor;
+import org.brts.lowlevel.model.bdmv.MovieObjects;
 import org.brts.lowlevel.pgs.PgsRenderConfig;
 import org.brts.lowlevel.popupmenu.PopupMenuConfig;
 import org.brts.lowlevel.popupmenu.PopupMenuConfig.BackgroundLayer;
@@ -101,6 +102,44 @@ class MiddleLevelOrchestratorTest {
 		mediaInfo.setTracks(trackList);
 
 		return new SimpleTitleBuilder.TitleBuildResult(clipDescriptor, playlistDescriptor, mediaInfo);
+	}
+
+	@Test
+	void orchestrate_assignsDistinctPlaylistNamesMatchingClipsAndNavigation() throws IOException {
+		when(titleBuilder.build(any(TitleDescriptor.class))).thenAnswer(invocation -> {
+			TitleDescriptor title = invocation.getArgument(0);
+			return createMockTitleResult(String.format("%05d", title.getTitleId()), 1, 0);
+		});
+
+		DiscDescriptor disc = new DiscDescriptor();
+		disc.setDiscName("TestDisc");
+		disc.setOutputFolder(tempDir.toString());
+		List<TitleDescriptor> titles = new ArrayList<>();
+		for (int titleId = 1; titleId <= 5; titleId++) {
+			TitleDescriptor title = new TitleDescriptor();
+			title.setTitleId(titleId);
+			title.setSourceMkv("/media/episode-" + titleId + ".mkv");
+			titles.add(title);
+		}
+		disc.setTitles(titles);
+
+		orchestrator.orchestrate(disc, tempDir);
+
+		MovieObjects movieObjects = mapper.readValue(tempDir.resolve("descriptors/MovieObject.json").toFile(),
+				MovieObjects.class);
+		List<String> playlistNames = new ArrayList<>();
+		for (int titleId = 1; titleId <= 5; titleId++) {
+			String clipName = String.format("%05d", titleId);
+			MkvToPlaylistDescriptor descriptor = mapper.readValue(
+					tempDir.resolve("descriptors/" + clipName + "-mkv-descriptor.json").toFile(),
+					MkvToPlaylistDescriptor.class);
+			assertThat(descriptor.getClipName()).isEqualTo(clipName);
+			assertThat(descriptor.getPlaylistName()).isEqualTo(clipName);
+			assertThat(movieObjects.getMovieObjects().get(titleId - 1).getNavigationCommands().get(0).getOperand1())
+					.isEqualTo(Integer.parseInt(descriptor.getPlaylistName()));
+			playlistNames.add(descriptor.getPlaylistName());
+		}
+		assertThat(playlistNames).containsExactly("00001", "00002", "00003", "00004", "00005");
 	}
 
 	@Test

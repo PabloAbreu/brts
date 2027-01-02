@@ -164,6 +164,7 @@ public class MiddleLevelOrchestrator {
 			MkvToPlaylistDescriptor mkvDescriptor = new MkvToPlaylistDescriptor();
 			mkvDescriptor.setInput(title.getSourceMkv());
 			mkvDescriptor.setClipName(clipName);
+			mkvDescriptor.setPlaylistName(clipName);
 			if (disc.getPgsConfig() != null) {
 				mkvDescriptor.setPgsConfig(disc.getPgsConfig());
 			}

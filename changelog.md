@@ -7,6 +7,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- Multi-title disc builds now assign each episode its own playlist name matching its clip, preventing playlist overwrites and broken menu navigation to later episodes.
 - Native and FFmpeg MKV extraction now reconstruct standalone ASS/SSA event headers and container timings, preserve layers and original event order, and remove terminal NUL padding. Missing styles and durations receive warning-backed defaults instead of silently producing unparseable subtitles.
 - The ASS CRLF extraction setting now applies to both internal demuxers.
 
